@@ -89,6 +89,8 @@ pub use std_caps::{
     STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_MEMORY, STD_HANDLE_STDERR, STD_HANDLE_STDIN,
     STD_HANDLE_STDOUT,
 };
+pub use temen_bytecode::vm::BytecodeGotCall;
+pub use temen_bytecode::Code as BytecodeCode;
 #[cfg(feature = "callprof")]
 pub use temen_bytecode::{callprof_reset, callprof_snapshot};
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -107,7 +109,8 @@ pub use temen_snapshot::runtime::{
 };
 pub use tierup::{
     build_pagestate_table, build_pte_table_from_info, Footprint, Hotness, LeafEmitter, LeafOffer,
-    ModuleEmitter, ModuleOffer, OpParks, PageMapInfo, ProgramEmit, TierUpConfig, UnitSig,
+    LinkedEmitter, LinkedOffer, ModuleEmitter, ModuleOffer, OpParks, PageMapInfo, ProgramEmit,
+    TierUpConfig, UnitSig,
 };
 
 /// Closed set of execution engines (Decision 5).

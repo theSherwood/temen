@@ -633,6 +633,16 @@ impl BytecodeFnTable {
     }
 
     #[inline]
+    pub fn linked_codes(&self) -> &[Arc<Code>] {
+        &self.linked_codes
+    }
+
+    #[inline]
+    pub fn linked_gots(&self) -> &[BytecodeGot] {
+        &self.linked_gots
+    }
+
+    #[inline]
     pub fn linked_got(&self, unit_id: u32) -> Option<&BytecodeGot> {
         self.linked_gots.get(unit_id as usize)
     }
@@ -4131,10 +4141,18 @@ fn step_cold_op(
             let a_start = args_start as usize;
             let a_len = args_len as usize;
             let is_base_unlinked = cur_unit_id == 0 && fn_table.is_none_or(|t| !t.is_linked());
-            if is_base_unlinked {
+            let tierup_slot = if is_base_unlinked {
+                Some(func)
+            } else {
+                fn_table
+                    .filter(|t| t.is_linked())
+                    .and_then(|t| t.linked_got(cur_unit_id))
+                    .map(|g| g.ref_func_base.wrapping_add(func))
+            };
+            if let Some(slot) = tierup_slot {
                 if let Some(ref tu) = state.tierup {
-                    if tu.should_tierup(func) {
-                        let callee_rt = code
+                    if tu.should_tierup(slot) {
+                        let callee_rt = cur_code
                             .func_reg_types
                             .get(func as usize)
                             .map(Vec::as_slice)
@@ -4155,7 +4173,7 @@ fn step_cold_op(
                         });
                         return Some(Step::TierUp {
                             module: tu.module,
-                            func,
+                            func: slot,
                             args,
                         });
                     }
@@ -4186,10 +4204,10 @@ fn step_cold_op(
                 invoke_flags: 0,
             });
             state.push_frame_unit(frame_idx, cur_unit_code.clone());
-            if is_base_unlinked {
+            if let Some(slot) = tierup_slot {
                 if let Some(ref mut tu) = state.tierup {
-                    if tu.samples_interp(func) {
-                        tu.enter_interp(state.frames.len(), func);
+                    if tu.samples_interp(slot) {
+                        tu.enter_interp(state.frames.len(), slot);
                     }
                 }
             }
@@ -4215,10 +4233,19 @@ fn step_cold_op(
             let a_start = args_start as usize;
             let a_len = args_len as usize;
             let is_base_unlinked = target_unit_id == 0 && fn_table.is_none_or(|t| !t.is_linked());
-            if is_base_unlinked {
+            let tierup_slot = if is_base_unlinked {
+                Some(func)
+            } else {
+                fn_table
+                    .filter(|t| t.is_linked())
+                    .and_then(|t| t.linked_got(target_unit_id))
+                    .map(|g| g.ref_func_base.wrapping_add(func))
+            };
+            let target_code: &Code = target_unit_code.as_deref().unwrap_or(code);
+            if let Some(slot) = tierup_slot {
                 if let Some(ref tu) = state.tierup {
-                    if tu.should_tierup(func) {
-                        let callee_rt = code
+                    if tu.should_tierup(slot) {
+                        let callee_rt = target_code
                             .func_reg_types
                             .get(func as usize)
                             .map(Vec::as_slice)
@@ -4239,7 +4266,7 @@ fn step_cold_op(
                         });
                         return Some(Step::TierUp {
                             module: tu.module,
-                            func,
+                            func: slot,
                             args,
                         });
                     }
@@ -4252,7 +4279,6 @@ fn step_cold_op(
             if is_base_unlinked {
                 crate::callprof::hit(func);
             }
-            let target_code: &Code = target_unit_code.as_deref().unwrap_or(code);
             let callee = &target_code.funcs[func as usize];
             let new_base = base + f.num_regs as usize;
             state.ensure_regs(new_base + callee.num_regs as usize);
@@ -4271,10 +4297,10 @@ fn step_cold_op(
                 invoke_flags: 0,
             });
             state.push_frame_unit(frame_idx, target_unit_code);
-            if is_base_unlinked {
+            if let Some(slot) = tierup_slot {
                 if let Some(ref mut tu) = state.tierup {
-                    if tu.samples_interp(func) {
-                        tu.enter_interp(state.frames.len(), func);
+                    if tu.samples_interp(slot) {
+                        tu.enter_interp(state.frames.len(), slot);
                     }
                 }
             }
@@ -4635,12 +4661,47 @@ fn step_cold_op(
             match target {
                 BytecodeGotCall::LibFunc { lib_idx, func_idx } => {
                     safepoint!(pc);
-                    if state.frames.len() >= max_call_depth {
-                        return Some(Step::Finished(ContextExit::Trapped(Trap::StackOverflow)));
-                    }
                     let Some(target_code) = tbl.pic_call_target_code(lib_idx) else {
                         return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
                     };
+                    let tierup_slot = tbl
+                        .is_linked()
+                        .then(|| tbl.linked_got(lib_idx))
+                        .flatten()
+                        .map(|g| g.ref_func_base.wrapping_add(func_idx));
+                    if let Some(slot) = tierup_slot {
+                        if let Some(ref tu) = state.tierup {
+                            if tu.should_tierup(slot) {
+                                let callee_rt = target_code
+                                    .func_reg_types
+                                    .get(func_idx as usize)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let args = pack_tierup_args(
+                                    callee_rt,
+                                    &state.regs,
+                                    base,
+                                    &f.arg_regs,
+                                    a_start,
+                                    a_len,
+                                );
+                                state.pending = Some(PendingResult {
+                                    base_reg: base,
+                                    dst_reg: dst,
+                                    count: nresults,
+                                    op_pc: pc,
+                                });
+                                return Some(Step::TierUp {
+                                    module: tu.module,
+                                    func: slot,
+                                    args,
+                                });
+                            }
+                        }
+                    }
+                    if state.frames.len() >= max_call_depth {
+                        return Some(Step::Finished(ContextExit::Trapped(Trap::StackOverflow)));
+                    }
                     let callee_num_regs = target_code.funcs[func_idx as usize].num_regs;
                     let new_base = base + f.num_regs as usize;
                     state.ensure_regs(new_base + callee_num_regs as usize);
@@ -4664,6 +4725,13 @@ fn step_cold_op(
                         invoke_flags: 0,
                     });
                     state.push_frame_unit(frame_idx, frame_code);
+                    if let Some(slot) = tierup_slot {
+                        if let Some(ref mut tu) = state.tierup {
+                            if tu.samples_interp(slot) {
+                                tu.enter_interp(state.frames.len(), slot);
+                            }
+                        }
+                    }
                 }
                 BytecodeGotCall::Import { domain_import_slot } => {
                     let n = a_len.min(MAX_CAP_ARGS);

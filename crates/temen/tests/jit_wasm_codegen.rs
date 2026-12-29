@@ -292,6 +292,7 @@ fn run_guest(unit_src: &str, mode: Mode) -> Result<Vec<i64>, Trap> {
         root: ProgramEmit::default(),
         leaf: None,
         modules: None,
+        linked: None,
     };
     let mut run = CoopPump::new_with_tierup(
         compile_bytecode(&guest_m).expect("in bytecode subset"),

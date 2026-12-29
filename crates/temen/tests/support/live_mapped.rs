@@ -343,6 +343,7 @@ fn frame(g: &Guest, tail: &[i64], tier: bool) -> (Outcome, Vec<u8>, u32) {
             root_fallback: None,
             leaf: None,
             modules: None,
+            linked: None,
         }
     } else {
         Default::default()

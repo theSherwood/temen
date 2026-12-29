@@ -55,6 +55,7 @@ block 0 (v0: i64) {
         },
         leaf: None,
         modules: None,
+        linked: None,
     };
     let mut pump =
         CoopPump::new_with_tierup(eng, 0, &[5], RunConfig::default(), tierup).expect("pump");
@@ -149,6 +150,7 @@ block 3 (vret: i64) {
         },
         leaf: None,
         modules: None,
+        linked: None,
     };
     let mut pump =
         CoopPump::new_with_tierup(eng, 0, &[], RunConfig::default(), tierup).expect("pump");
@@ -211,6 +213,7 @@ block 0 () {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
     )
     .expect("pump_unpaged");
@@ -247,6 +250,7 @@ block 0 () {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
     )
     .expect("pump_paged");
@@ -337,6 +341,7 @@ block 0 (v0: i64) {
             true
         })),
         modules: None,
+        linked: None,
     };
 
     let mut pump =
@@ -635,6 +640,7 @@ block 0 () {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
     )
     .expect("pump");
@@ -681,6 +687,7 @@ block 0 (x: i64) {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
     )
     .expect("pump");
@@ -1286,6 +1293,7 @@ block 0 (vx: i64) {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -1368,6 +1376,7 @@ block 0 (vx: i64) {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
         spill_words: 16,
         run: Arc::new(|call| {
@@ -1470,6 +1479,7 @@ block 0 () {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -1552,6 +1562,7 @@ block 0 () {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(|call| {
@@ -1646,6 +1657,7 @@ block 0 () {
             })),
             leaf: Some(Arc::new(|_| true)),
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -1702,6 +1714,7 @@ block 0 () {
             })),
             leaf: Some(Arc::new(|_| false)),
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -1785,6 +1798,7 @@ block 0 (a: i64, b: i64, c: i64) {
         },
         leaf: None,
         modules: None,
+        linked: None,
     };
     let mut pump = CoopPump::new_with_tierup(
         eng,
@@ -1835,6 +1849,7 @@ block 0 (a: i64, b: i64, c: i64) {
             root_fallback: None,
             leaf: None,
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -2049,6 +2064,7 @@ block 0 () {
                     },
                 })
             })),
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -2158,6 +2174,7 @@ block 0 () {
                     },
                 })
             })),
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -2329,6 +2346,7 @@ block 0 (vb: i64, vc: i64, vm: i64) {
             true
         })),
         modules: None,
+        linked: None,
     };
     let mut pump =
         CoopPump::new_with_tierup(eng.clone(), 0, &args, make_cfg(helper_eng.clone()), tierup)
@@ -2406,6 +2424,7 @@ block 0 () {
                 true
             })),
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(|call| match call.target {
@@ -2613,6 +2632,7 @@ block 2 (vinst2: i32, vrec2: i64) {
                     },
                 })
             })),
+            linked: None,
         };
         let mut pump =
             CoopPump::new_with_tierup(root_eng.clone(), 0, &[grant_jit], make_cfg(), tierup)
@@ -2677,6 +2697,7 @@ block 2 (vinst2: i32, vrec2: i64) {
                         },
                     })
                 })),
+                linked: None,
             },
             spill_words: 0,
             run: Arc::new(|call| {
@@ -2752,6 +2773,7 @@ block 1 (i: i64) {
         root_fallback: None,
         leaf: Some(Arc::new(|_| true)),
         modules: None,
+        linked: None,
     };
 
     // Part A: Explicitly durable domain (`durable_run: Some(true)`) must never enter wasm-JIT

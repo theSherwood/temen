@@ -72,6 +72,29 @@ pub struct LeafOffer<'a> {
     pub parks: bool,
 }
 
+/// Host's emitter for Stage 4 compile-once PIC [`crate::LinkedProgram`] domains (`#3515` Slice 2).
+pub type LinkedEmitter = Arc<dyn Fn(&LinkedOffer<'_>) -> Option<ProgramEmit> + Send + Sync>;
+
+/// A Stage 4 PIC linked domain offered to [`LinkedEmitter`] the first time a root or §14 child
+/// executes it in [`crate::CoopPump`].
+pub struct LinkedOffer<'a> {
+    /// Program index named by [`crate::PumpStep::TierUp`] events (`0` for root, `>= 1` for child).
+    pub module: u32,
+    pub digest: [u8; 32],
+    /// Live per-domain [`temen_bytecode::BytecodeFnTable`] carrying `linked_codes()` and
+    /// `linked_gots()` for all linked libraries.
+    pub fn_table: &'a temen_bytecode::BytecodeFnTable,
+    /// Merged powerbox manifest imports retained across all linked libraries.
+    pub merged_imports: &'a [temen_ir::Import],
+    /// Merged type section across all linked libraries.
+    pub merged_types: &'a [temen_ir::TypeEntry],
+    /// True if this domain holds a `GrantKind::Jit` capability (dynamic §22 slots may be installed).
+    pub holds_jit: bool,
+    /// Aligned 1:1 with `merged_imports`: true iff the domain's live powerbox binding for that
+    /// import is guaranteed synchronous (`OpParks::Never`, non-rebindable, non-pipe).
+    pub import_sync: Vec<bool>,
+}
+
 /// Configuration for browser wasm-JIT tier-up on [`crate::CoopPump`] and [`crate::ParallelRun`].
 #[derive(Clone, Default)]
 pub struct TierUpConfig {
@@ -84,6 +107,8 @@ pub struct TierUpConfig {
     pub leaf: Option<LeafEmitter>,
     /// Optional emitter for granted §14 child modules (`#2248`).
     pub modules: Option<ModuleEmitter>,
+    /// Optional emitter for Stage 4 compile-once PIC linked programs (`#3515` Slice 2).
+    pub linked: Option<LinkedEmitter>,
 }
 
 /// Memory footprint of a cooperative process tree (`CoopPump::footprint`).
@@ -320,6 +345,64 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
     } else {
         Parks::Never
     }
+}
+
+/// Classify each retained domain import as strictly synchronous (`true`) or potentially parking /
+/// rebindable / unserviceable inside a non-JSPI `call_interp` bounce (`false`).
+pub(crate) fn import_sync_flags(
+    pb: &Powerbox,
+    caps: &dyn CapHandler,
+    imports: &[temen_ir::Import],
+) -> Vec<bool> {
+    if imports.len() != pb.import_bindings.len() {
+        return vec![false; imports.len()];
+    }
+    imports
+        .iter()
+        .zip(pb.import_bindings.iter())
+        .map(|(imp, slot)| {
+            if imp.mode == temen_ir::ImportMode::Rebindable {
+                return false;
+            }
+            let Some((handle, ops)) = slot.as_ref() else {
+                return false;
+            };
+            let Some(entry) = resolve_cap(pb, *handle) else {
+                return false;
+            };
+            match &entry.kind {
+                CapKind::AddressSpace { .. }
+                | CapKind::PureOffer(_)
+                | CapKind::Code(_)
+                | CapKind::Attester(_) => true,
+                CapKind::Budget(_) => ops.iter().all(|&op| op <= 3),
+                CapKind::Host {
+                    type_id,
+                    inner_handle,
+                    ..
+                } => match *type_id {
+                    cap_id::ADDRESS_SPACE
+                    | cap_id::EXIT
+                    | cap_id::CLOCK
+                    | cap_id::POST
+                    | cap_id::CODE
+                    | cap_id::ATTESTER
+                    | temen_ir::CAP_ATTEST_TYPE_ID => true,
+                    cap_id::BUDGET => ops.iter().all(|&op| op <= 3),
+                    cap_id::STREAM => ops
+                        .iter()
+                        .all(|&op| op <= 2 && !stream_op_parks(pb, caps, op)),
+                    _ => {
+                        let p = caps
+                            .import_parks(*inner_handle, *type_id, &imp.name)
+                            .unwrap_or_else(|| caps.handler_parks(*inner_handle, *type_id));
+                        p == OpParks::Never
+                    }
+                },
+                _ => false,
+            }
+        })
+        .collect()
 }
 
 fn image_pages(pb: &Powerbox, census: &ImageCensus) -> bool {

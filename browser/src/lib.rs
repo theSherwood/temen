@@ -1526,20 +1526,30 @@ fn grant_onramp_caps_runtime_target(
             kind: temen_runtime::GrantKind::LinkedProgram(std::sync::Arc::clone(prog)),
         });
     }
-    // Mirror `temen-run`'s unconditional `stderr` grant for orchestrator roots that stage child
-    // modules (e.g. a system runner forwarding `stderr` to a child vat whose libc imports it),
-    // placed after the standard grants so single-module handle indices and import probes stay
-    // unchanged.
-    if (!staged.children.is_empty() || !staged.linked_children.is_empty())
-        && !grants.iter().any(|g| g.name == "stderr")
-    {
-        grants.push(temen_runtime::InitialGrant {
-            name: "stderr".to_string(),
-            kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::STREAM,
-                inner_handle: temen_runtime::STD_HANDLE_STDERR,
-            },
-        });
+    // Mirror `temen-run`'s unconditional `stderr` and `jit` grants for orchestrator roots that
+    // stage child modules (e.g. a system runner forwarding `stderr` to a child vat whose libc
+    // imports it, or forwarding `jit` to a Stage 4 PIC child vat invoking `Jit.compile_linked`
+    // such as embedded JACL REPL/config vats; `#3515` Slice 2), placed after the standard grants
+    // so single-module handle indices and import probes stay unchanged.
+    if !staged.children.is_empty() || !staged.linked_children.is_empty() {
+        if !grants.iter().any(|g| g.name == "stderr") {
+            grants.push(temen_runtime::InitialGrant {
+                name: "stderr".to_string(),
+                kind: temen_runtime::GrantKind::Host {
+                    type_id: temen_ir::cap_id::STREAM,
+                    inner_handle: temen_runtime::STD_HANDLE_STDERR,
+                },
+            });
+        }
+        if !grants.iter().any(|g| g.name == "jit") {
+            grants.push(temen_runtime::InitialGrant {
+                name: "jit".to_string(),
+                kind: temen_runtime::GrantKind::Jit(
+                    temen_runtime::JitGrantConfig::new(ONRAMP_JIT_TABLE_LOG2)
+                        .with_durable_mode(temen_runtime::JitDurableMode::AssumeConfined),
+                ),
+            });
+        }
     }
 
     let mut cfg = temen_runtime::RunConfig {
@@ -1980,6 +1990,7 @@ fn coop_open_fs(c: &'static ProgramCache, image: &[u8], argv: &[&[u8]], shared: 
         root: temen_runtime::ProgramEmit::default(),
         leaf: Some(leaf_emitter(leaves.clone(), false, shared)),
         modules: Some(module_emitter(leaves.clone(), shared, false)),
+        linked: None,
     };
     let run = temen_runtime::CoopPump::new_with_tierup(eng.clone(), 0, &[], cfg, tierup);
     let leaf = leaves
@@ -3403,6 +3414,7 @@ impl OnrampSession {
                 root: temen_runtime::ProgramEmit::default(),
                 leaf: Some(leaf_emitter(programs.clone(), false, shared)),
                 modules: Some(module_emitter(programs.clone(), shared, false)),
+                linked: None,
             },
             None => temen_runtime::TierUpConfig::default(),
         };
@@ -4160,6 +4172,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
                     wc.shared,
                 )),
                 modules: Some(module_emitter(leaves.clone(), wc.shared, false)),
+                linked: None,
             };
             let rt = rt_for(&wc.m, &wc.engine)?;
             match temen_runtime::CoopPump::new_with_tierup(
@@ -4215,6 +4228,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
             root: r.program_emit(),
             leaf: None,
             modules: Some(module_emitter(programs.clone(), wc.shared, false)),
+            linked: None,
         };
         let run = temen_runtime::CoopPump::new_with_tierup(
             wc.engine.clone(),
@@ -7694,6 +7708,8 @@ enum Pending {
         module: u32,
         func: u32,
         argv: Vec<i64>,
+        param_types: Vec<u8>,
+        result_types: Vec<u8>,
         mapped: u64,
         memory: Option<u32>,
     },
@@ -7745,6 +7761,31 @@ impl Pending {
     }
 }
 
+/// One instantiated Stage 4 PIC library inside a [`LinkedProgramEmit`] (`#3515` Slice 2).
+pub(crate) struct LinkedPicLibInst {
+    key: EmitKey,
+    lib: std::sync::Arc<temen_wasm_jit::PicWasmLib>,
+    got: Box<[u64]>,
+    fbase: u32,
+    nfuncs: u32,
+}
+
+/// Emitted Stage 4 PIC linked program bundle for one cooperative `module` index (`#3515` Slice 2):
+/// per-library compile-once PIC wasm + per-domain linear-memory GOTs + batched B2 bounce shims.
+pub(crate) struct LinkedProgramEmit {
+    table_size: u32,
+    libs: Vec<LinkedPicLibInst>,
+    shims_wasm: std::sync::Arc<[u8]>,
+    /// Per global dispatch slot `0..total_funcs`: `(param_type_codes, result_type_codes)` using
+    /// `scalar_type_code` (`0=i32, 1=i64, 2=f32, 3=f64`).
+    slot_types: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Stage 4 PIC linked programs emitted during a cooperative session, keyed by `module` index.
+pub(crate) type LinkedPrograms = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<LinkedProgramEmit>>>,
+>;
+
 /// The live cooperative tier-up session — `temen_runtime::CoopPump` plus the host-facing
 /// operand/capture state.
 struct CoopTierupRun {
@@ -7756,6 +7797,8 @@ struct CoopTierupRun {
     vm_fs: Option<temen_fs::MemFsHandle>,
     /// #1896/#1954/#2248 — the programs this run emitted besides its own region emit, by program.
     programs: Programs,
+    /// #3515 Slice 2 — Stage 4 PIC linked programs emitted by this run, by program index.
+    linked_programs: LinkedPrograms,
     /// #2910: the active emitted event (TIERUP / RESUME / JIT_INVOKE), if any.
     pending: Option<Pending>,
     /// #1954: the host-completed cap names declared at open, in order.
@@ -7935,6 +7978,7 @@ impl CoopTierupRun {
             pb: None,
             vm_fs: None,
             programs: Programs::default(),
+            linked_programs: LinkedPrograms::default(),
             pending: None,
             caps: Vec::new(),
             hub: None,
@@ -7976,14 +8020,24 @@ impl CoopTierupRun {
         self.programs.lock().ok()?.get(&module).cloned().flatten()
     }
 
+    fn linked_program(&self, module: u32) -> Option<std::sync::Arc<LinkedProgramEmit>> {
+        self.linked_programs.lock().ok()?.get(&module).cloned()
+    }
+
     /// #2910: page-checked mode of the active pending event (never stale across event transitions).
     fn event_paged(&self) -> bool {
         match &self.pending {
             Some(Pending::TierUp { module, .. } | Pending::Resume { module, .. }) => {
+                if self.linked_program(*module).is_some() {
+                    return true;
+                }
                 self.program(*module).map_or(self.paged, |p| p.key.paged)
             }
             Some(Pending::JitInvoke { .. }) => self.paged,
-            None => self.program(0).map_or(self.paged, |p| p.key.paged),
+            None => {
+                self.linked_program(0).is_some()
+                    || self.program(0).map_or(self.paged, |p| p.key.paged)
+            }
         }
     }
 
@@ -8414,6 +8468,246 @@ fn emit_module(
         .then(|| (wasm.into(), program_emit(eligible.into(), paged)))
 }
 
+type PicWasmCacheMap =
+    std::collections::HashMap<([u8; 32], bool, u8), std::sync::Arc<temen_wasm_jit::PicWasmLib>>;
+
+static PIC_WASM_CACHE: std::sync::Mutex<Option<PicWasmCacheMap>> = std::sync::Mutex::new(None);
+
+fn compile_pic_lib_wasm_cached(
+    code: &temen_runtime::BytecodeCode,
+    shared: bool,
+    page_log2: u8,
+) -> Option<([u8; 32], std::sync::Arc<temen_wasm_jit::PicWasmLib>)> {
+    let pm = code.pic_meta.as_ref()?;
+    let key = (pm.unit_digest, shared, page_log2);
+    {
+        let guard = PIC_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref().and_then(|m| m.get(&key)) {
+            return Some((pm.unit_digest, std::sync::Arc::clone(hit)));
+        }
+    }
+    let m = temen_encode::decode_unit(&pm.raw_unit_ir).ok()?;
+    let compiled = std::sync::Arc::new(
+        temen_wasm_jit::compile_library_wasm(
+            &m,
+            shared,
+            page_log2,
+            temen_posix::NON_BOUNCEABLE_IMPORTS,
+        )
+        .ok()?,
+    );
+    let mut guard = PIC_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(Default::default)
+        .insert(key, std::sync::Arc::clone(&compiled));
+    Some((pm.unit_digest, compiled))
+}
+
+/// `#3515` Slice 2 — a session's emitter for Stage 4 compile-once PIC `LinkedProgram` domains
+/// (roots and §14 children). Each library `.temeno` compiles to position-independent wasm **once**
+/// in [`PIC_WASM_CACHE`] and is instantiated per-domain with its own linear-memory GOT and shared
+/// `WebAssembly.Table`.
+pub(crate) fn linked_emitter(
+    linked_programs: LinkedPrograms,
+    shared: bool,
+) -> temen_runtime::LinkedEmitter {
+    std::sync::Arc::new(move |o: &temen_runtime::LinkedOffer| {
+        let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
+        let codes = o.fn_table.linked_codes();
+        let gots = o.fn_table.linked_gots();
+        if codes.is_empty() || codes.len() != gots.len() {
+            return None;
+        }
+        // Compile largest libraries first so the peak transient `decode_unit` allocation runs
+        // before smaller libraries' emitted wasm sits in linear memory, letting later decodes
+        // reuse the freed slab instead of growing `WebAssembly.Memory` high-water mark.
+        let mut order: Vec<usize> = (0..codes.len()).collect();
+        order.sort_by_key(|&i| {
+            std::cmp::Reverse(
+                codes[i]
+                    .pic_meta
+                    .as_ref()
+                    .map_or(0, |pm| pm.raw_unit_ir.len()),
+            )
+        });
+        let mut compiled_slots: Vec<
+            Option<([u8; 32], std::sync::Arc<temen_wasm_jit::PicWasmLib>)>,
+        > = vec![None; codes.len()];
+        for i in order {
+            compiled_slots[i] = Some(compile_pic_lib_wasm_cached(&codes[i], shared, page_log2)?);
+        }
+        let compiled_libs: Vec<([u8; 32], std::sync::Arc<temen_wasm_jit::PicWasmLib>)> =
+            compiled_slots.into_iter().map(Option::unwrap).collect();
+        let mut import_sigs: std::collections::HashMap<u32, temen_ir::FuncType> =
+            std::collections::HashMap::new();
+        for (idx, imp) in o.merged_imports.iter().enumerate() {
+            if let temen_ir::ImportShape::Func(ty_idx) = imp.shape {
+                if let Some(temen_ir::TypeEntry::Func(ft)) = o.merged_types.get(ty_idx as usize) {
+                    import_sigs.insert(idx as u32, ft.clone());
+                }
+            }
+        }
+        let mut call_targets: Vec<Vec<temen_wasm_jit::PicGotCallTarget>> =
+            Vec::with_capacity(gots.len());
+        for got in gots {
+            let targets = got
+                .call_syms
+                .iter()
+                .map(|c| match *c {
+                    temen_runtime::BytecodeGotCall::LibFunc { lib_idx, func_idx } => {
+                        temen_wasm_jit::PicGotCallTarget::LibFunc {
+                            lib_idx: lib_idx as usize,
+                            func_idx,
+                        }
+                    }
+                    temen_runtime::BytecodeGotCall::Import { domain_import_slot } => {
+                        let name_ok = o
+                            .merged_imports
+                            .get(domain_import_slot as usize)
+                            .is_some_and(|imp| {
+                                !temen_posix::NON_BOUNCEABLE_IMPORTS.contains(&imp.name.as_str())
+                            });
+                        let sync_ok = o
+                            .import_sync
+                            .get(domain_import_slot as usize)
+                            .copied()
+                            .unwrap_or(false);
+                        temen_wasm_jit::PicGotCallTarget::Import {
+                            domain_import_slot,
+                            bounceable: name_ok && sync_ok,
+                        }
+                    }
+                })
+                .collect();
+            call_targets.push(targets);
+        }
+        let lib_inputs: Vec<(
+            &temen_wasm_jit::PicWasmLib,
+            u32,
+            &[temen_wasm_jit::PicGotCallTarget],
+        )> = compiled_libs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, lib))| {
+                (
+                    lib.as_ref(),
+                    gots[i].ref_func_base,
+                    call_targets[i].as_slice(),
+                )
+            })
+            .collect();
+        let guest_table_size = o.fn_table.len() as u32;
+        let elig = temen_wasm_jit::compute_linked_pic_eligibility(
+            &lib_inputs,
+            &import_sigs,
+            guest_table_size,
+            o.holds_jit,
+        );
+        if !elig.eligible.contains(&true) {
+            return None;
+        }
+        let table_mask = guest_table_size.saturating_sub(1);
+        let total_table_size = guest_table_size + elig.import_bounce_slots.len() as u32;
+
+        // Build per-library linear-memory GOT words (`[data_base, tls_base, data_top, ref_func_base,
+        // table_mask, data_syms..., ref_syms..., call_syms...]`).
+        let mut lib_insts: Vec<LinkedPicLibInst> = Vec::with_capacity(codes.len());
+        for (i, ((digest, lib), got)) in compiled_libs.iter().zip(gots.iter()).enumerate() {
+            let mut words: Vec<u64> =
+                Vec::with_capacity(temen_wasm_jit::pic_got_word_count(&lib.layout));
+            words.push(got.data_base);
+            words.push(got.tls_base);
+            words.push(got.data_top);
+            words.push(u64::from(got.ref_func_base));
+            words.push(u64::from(table_mask));
+            words.extend_from_slice(&got.data_syms);
+            words.extend(got.ref_syms.iter().map(|&s| u64::from(s)));
+            for &c in &got.call_syms {
+                let slot = match c {
+                    temen_runtime::BytecodeGotCall::LibFunc { lib_idx, func_idx } => gots
+                        .get(lib_idx as usize)
+                        .map_or(u32::MAX, |tg| tg.ref_func_base.wrapping_add(func_idx)),
+                    temen_runtime::BytecodeGotCall::Import { domain_import_slot } => elig
+                        .import_slot_map
+                        .get(&domain_import_slot)
+                        .copied()
+                        .unwrap_or(u32::MAX),
+                };
+                words.push(u64::from(slot));
+            }
+            let key = EmitKey {
+                digest: *digest,
+                entry: u32::from(page_log2),
+                leaf: false,
+                parks: false,
+                paged: true,
+                shared,
+            };
+            lib_insts.push(LinkedPicLibInst {
+                key,
+                lib: std::sync::Arc::clone(lib),
+                got: words.into_boxed_slice(),
+                fbase: gots[i].ref_func_base,
+                nfuncs: lib.emitted.len() as u32,
+            });
+        }
+
+        // Emit ONE batched B2 bounce-shim module for all unemitted bounceable library functions
+        // plus any bounceable retained domain imports (placed at `>= guest_table_size`).
+        let mut shim_entries: Vec<(u32, u32, &[temen_ir::ValType], &[temen_ir::ValType])> =
+            Vec::with_capacity(elig.func_bounce_slots.len() + elig.import_bounce_slots.len());
+        for &slot in &elig.func_bounce_slots {
+            let sig = &elig.sigs[slot as usize];
+            shim_entries.push((slot, slot, &sig.params, &sig.results));
+        }
+        for (table_slot, domain_import_slot, sig) in &elig.import_bounce_slots {
+            shim_entries.push((
+                *table_slot,
+                temen_wasm_jit::PIC_IMPORT_BOUNCE_BASE | *domain_import_slot,
+                &sig.params,
+                &sig.results,
+            ));
+        }
+        let shims_wasm: std::sync::Arc<[u8]> = if shim_entries.is_empty() {
+            std::sync::Arc::from([])
+        } else {
+            temen_wasm_jit::emit_named_trampoline_bundle(&shim_entries, shared)
+                .ok()?
+                .into()
+        };
+
+        let slot_types: Vec<(Vec<u8>, Vec<u8>)> = elig
+            .sigs
+            .iter()
+            .map(|ft| {
+                let p = ft
+                    .params
+                    .iter()
+                    .map(|t| scalar_type_code(*t).unwrap_or(1))
+                    .collect();
+                let r = ft
+                    .results
+                    .iter()
+                    .map(|t| scalar_type_code(*t).unwrap_or(1))
+                    .collect();
+                (p, r)
+            })
+            .collect();
+
+        let mut map = linked_programs.lock().ok()?;
+        map.insert(
+            o.module,
+            std::sync::Arc::new(LinkedProgramEmit {
+                table_size: total_table_size,
+                libs: lib_insts,
+                shims_wasm,
+                slot_types,
+            }),
+        );
+        Some(program_emit(elig.eligible.into(), true))
+    })
+}
+
 /// `temen_coop_open`'s `leaf`: no root leaf — the run tiers up regions of its own emit only.
 pub const COOP_LEAF_OFF: i32 = 0;
 /// `temen_coop_open`'s `mode` (#1954): run the whole root program as one emitted leaf when it can
@@ -8426,6 +8720,10 @@ pub const COOP_LEAF_SUSPENDS: i32 = 2;
 /// interpreted — the whole on-ramp run, pumped a slice at a time — and nothing to emit is no reason
 /// to refuse. Combines with a leaf mode.
 pub const COOP_NO_REGIONS: i32 = 4;
+/// `temen_coop_open`'s `mode` flag (`#3515` Slice 2): enable wasm-JIT tier-up for spawned §14 child
+/// domains (monolithic and Stage 4 PIC linked programs) even when combined with [`COOP_NO_REGIONS`]
+/// so an interpreted sparse-window orchestrator root can accelerate its graphical/compute children.
+pub const COOP_CHILD_TIERUP: i32 = 8;
 
 /// Open a cooperative tier-up run over the guest module `[mod_ptr, mod_len)` (stdin optional,
 /// `shared` = SharedArrayBuffer memory). Returns `0`/`STATUS_OK` on success, a negative `STATUS_*`
@@ -8462,6 +8760,7 @@ pub extern "C" fn temen_coop_open(
     let set = |s: i32| unsafe { LAST_STATUS = s };
     let leaf = mode & (COOP_LEAF_ROOT | COOP_LEAF_SUSPENDS);
     let regions = mode & COOP_NO_REGIONS == 0;
+    let child_tierup = mode & COOP_CHILD_TIERUP != 0;
     temen_coop_close();
     // SAFETY: the host guarantees `[mod_ptr, mod_len)` is a live `temen_alloc`ation it just filled.
     let bytes = unsafe { core::slice::from_raw_parts(mod_ptr, mod_len) };
@@ -8482,9 +8781,10 @@ pub extern "C" fn temen_coop_open(
     let staged = take_staged();
 
     // #3515: Stage 4 PIC root executable (`.temeno` / object-dialect `.temen` linked dynamically
-    // against compile-once libraries staged via `temen_onramp_stage_pic_lib`). Runs over
-    // `CoopPump::new_linked` with lazy `Region::Sparse` backing (Slice 1; wasm-JIT tier-up is
-    // Slice 2).
+    // against compile-once libraries staged via `temen_onramp_stage_pic_lib`). With regions or
+    // `COOP_CHILD_TIERUP` enabled, wires `linked_emitter` + sparse `root_window` (`Region::sparse_paged`
+    // on `wasm32`) for compile-once PIC wasm-JIT tier-up (Slice 2); with `COOP_NO_REGIONS` alone,
+    // runs interpreter-only over lazy `Region::Sparse` (Slice 1).
     let prog = match (!temen_encode::is_object_wire(bytes))
         .then(|| cached_program(bytes))
         .transpose()
@@ -8514,8 +8814,8 @@ pub extern "C" fn temen_coop_open(
             rt.cfg.module_digest = Some(linked.digest());
             rt.cfg.limits.fuel = u64::MAX;
             rt.cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+            let declared = linked.memory_size_log2().unwrap_or(0);
             if let Some(l) = staged.memory_size_log2 {
-                let declared = linked.memory_size_log2().unwrap_or(0);
                 rt.cfg.memory_size_log2 = Some(l.max(declared));
             }
             if !init.is_empty() {
@@ -8523,6 +8823,60 @@ pub extern "C" fn temen_coop_open(
             }
             let (nparams, entry_ret_ty) = linked.entry_arity().unwrap_or((0, None));
             let entry_args = vec![0i64; nparams];
+            if regions || child_tierup {
+                let programs = Programs::default();
+                let linked_programs = LinkedPrograms::default();
+                let back = if regions && linked.memory_size_log2().is_some() {
+                    let win_log2 = JIT_RUN_WIN_LOG2.max(declared);
+                    let Some(b) = root_window(1u64 << win_log2) else {
+                        set(STATUS_UNSUPPORTED);
+                        return -STATUS_UNSUPPORTED;
+                    };
+                    rt.cfg.external_region = Some(std::sync::Arc::clone(&b));
+                    Some(b)
+                } else {
+                    None
+                };
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+                {
+                    rt.cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
+                }
+                let tierup = temen_runtime::TierUpConfig {
+                    root: temen_runtime::ProgramEmit::default(),
+                    root_fallback: None,
+                    leaf: None,
+                    modules: Some(module_emitter(programs.clone(), shared != 0, false)),
+                    linked: Some(linked_emitter(linked_programs.clone(), shared != 0)),
+                };
+                return match temen_runtime::CoopPump::new_linked_with_tierup(
+                    &linked,
+                    &entry_args,
+                    rt.cfg,
+                    tierup,
+                ) {
+                    Ok(run) => {
+                        install_coop_session(CoopTierupRun {
+                            owner: Owner::Own(back),
+                            pb: Some(rt.pb),
+                            vm_fs: rt.vm_fs,
+                            programs,
+                            linked_programs,
+                            caps,
+                            hub: Some(hub),
+                            shared: shared != 0,
+                            entry_ret_ty,
+                            frame: rt.caps.frame,
+                            ..CoopTierupRun::over(run)
+                        });
+                        set(STATUS_OK);
+                        0
+                    }
+                    Err(_) => {
+                        set(STATUS_TRAP);
+                        -STATUS_TRAP
+                    }
+                };
+            }
             return match temen_runtime::CoopPump::new_linked(&linked, &entry_args, rt.cfg) {
                 Ok(run) => {
                     install_coop_session(CoopTierupRun {
@@ -8610,7 +8964,7 @@ pub extern "C" fn temen_coop_open(
             cfg.init_mem = Some(init.clone());
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
-        if tierup.leaf.is_some() || tierup.modules.is_some() {
+        if tierup.leaf.is_some() || tierup.modules.is_some() || tierup.linked.is_some() {
             cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
         }
         let entry_args = vec![0i64; m0.funcs.first().map_or(0, |f| f.params.len())];
@@ -8633,6 +8987,7 @@ pub extern "C" fn temen_coop_open(
         };
         let m = prog.outlined();
         let leaves = Programs::default();
+        let linked_programs = LinkedPrograms::default();
         let tierup = temen_runtime::TierUpConfig {
             root: temen_runtime::ProgramEmit::default(),
             root_fallback: None,
@@ -8642,6 +8997,7 @@ pub extern "C" fn temen_coop_open(
                 shared != 0,
             )),
             modules: Some(module_emitter(leaves.clone(), shared != 0, false)),
+            linked: Some(linked_emitter(linked_programs.clone(), shared != 0)),
         };
         let Some((eng, rt)) = rt_for(&m, prog.outlined_engine()) else {
             return -STATUS_UNSUPPORTED;
@@ -8664,6 +9020,7 @@ pub extern "C" fn temen_coop_open(
                     pb: Some(rt.pb),
                     vm_fs: rt.vm_fs,
                     programs: leaves,
+                    linked_programs,
                     caps: caps.clone(),
                     hub: Some(hub.clone()),
                     shared: shared != 0,
@@ -8681,24 +9038,35 @@ pub extern "C" fn temen_coop_open(
         }
     }
     // #1954/#2668: no regions — the interpreted run, over `CoopPump`'s lazy `Region::Sparse`
-    // backing (dropping any flat buffer allocated for a declined leaf attempt above).
+    // backing (dropping any flat buffer allocated for a declined leaf attempt above). With
+    // `COOP_CHILD_TIERUP` (`#3515` Slice 2), spawned §14 children still get `modules` + `linked`
+    // wasm-JIT tier-up over sparse `root_window`s while the root stays interpreted.
     if !regions {
         drop(flat_back);
         let Some((eng, rt)) = rt_for(m0, prog.engine()) else {
             return -STATUS_UNSUPPORTED;
         };
         let entry_ret_ty = m0.funcs.first().and_then(|f| f.results.first().copied());
-        return match open_run(
-            eng,
-            rt.cfg,
-            prog.digest,
-            temen_runtime::TierUpConfig::default(),
-            None,
-        ) {
+        let programs = Programs::default();
+        let linked_programs = LinkedPrograms::default();
+        let tierup = if child_tierup {
+            temen_runtime::TierUpConfig {
+                root: temen_runtime::ProgramEmit::default(),
+                root_fallback: None,
+                leaf: None,
+                modules: None,
+                linked: Some(linked_emitter(linked_programs.clone(), shared != 0)),
+            }
+        } else {
+            temen_runtime::TierUpConfig::default()
+        };
+        return match open_run(eng, rt.cfg, prog.digest, tierup, None) {
             Ok(run) => install(CoopTierupRun {
                 owner: Owner::Own(None),
                 pb: Some(rt.pb),
                 vm_fs: rt.vm_fs,
+                programs,
+                linked_programs,
                 caps: caps.clone(),
                 hub: Some(hub.clone()),
                 shared: shared != 0,
@@ -8743,11 +9111,13 @@ pub extern "C" fn temen_coop_open(
     }
     // #2248: the granted modules this run's children run are emitted as it meets them.
     let programs = Programs::default();
+    let linked_programs = LinkedPrograms::default();
     let tierup = temen_runtime::TierUpConfig {
         root: e.program_emit(),
         root_fallback: None,
         leaf: None,
         modules: Some(module_emitter(programs.clone(), shared != 0, false)),
+        linked: Some(linked_emitter(linked_programs.clone(), shared != 0)),
     };
     let entry_ret_ty = e.m.funcs.first().and_then(|f| f.results.first().copied());
     let run = match open_run(
@@ -8768,6 +9138,7 @@ pub extern "C" fn temen_coop_open(
         pb: Some(rt.pb),
         vm_fs: rt.vm_fs,
         programs,
+        linked_programs,
         caps: caps.clone(),
         hub: Some(hub.clone()),
         shared: shared != 0,
@@ -8824,10 +9195,16 @@ fn coop_pump(budget: Option<u64>) -> i32 {
             mapped,
             memory,
         } => {
+            let (param_types, result_types) = s
+                .linked_program(module)
+                .and_then(|lp| lp.slot_types.get(func as usize).cloned())
+                .unwrap_or_default();
             s.pending = Some(Pending::TierUp {
                 module,
                 func,
                 argv: argv.into_vec(),
+                param_types,
+                result_types,
                 mapped,
                 memory,
             });
@@ -9179,6 +9556,143 @@ pub extern "C" fn temen_coop_program_key_ptr() -> *const u8 {
     core::ptr::addr_of!(PROGRAM_KEY) as *const u8
 }
 
+/// `#3515` Slice 2: number of Stage 4 compile-once PIC libraries in linked program `module` (`0` when
+/// `module` is not a Stage 4 PIC linked program).
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_count(module: u32) -> u32 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .map_or(0, |lp| lp.libs.len() as u32)
+}
+
+/// `#3515` Slice 2: total `WebAssembly.Table` size (guest power-of-two table + synthetic
+/// host-import bounce slots) for Stage 4 PIC linked program `module`.
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_table_size(module: u32) -> u32 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .map_or(0, |lp| lp.table_size)
+}
+
+/// `#3515` Slice 2: content-addressed compile-once cache key for library `lib` of Stage 4 PIC
+/// linked program `module` (written to [`temen_coop_program_key_ptr`], returns byte length or `0`).
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_lib_key(module: u32, lib: u32) -> usize {
+    let key = unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .and_then(|lp| lp.libs.get(lib as usize).map(|l| l.key.bytes()));
+    // SAFETY: single-threaded wasm; the slot is written only here and in `temen_coop_program_key`.
+    unsafe { *core::ptr::addr_of_mut!(PROGRAM_KEY) = key.unwrap_or([0; EMIT_KEY_LEN]) };
+    key.map_or(0, |_| EMIT_KEY_LEN)
+}
+
+/// `#3515` Slice 2: emitted PIC wasm byte pointer for library `lib` of Stage 4 PIC linked program
+/// `module`.
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_lib_wasm_ptr(module: u32, lib: u32) -> *const u8 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .and_then(|lp| lp.libs.get(lib as usize).map(|l| l.lib.wasm.as_ptr()))
+        .unwrap_or(core::ptr::null())
+}
+
+/// `#3515` Slice 2: byte length of [`temen_coop_program_pic_lib_wasm_ptr`].
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_lib_wasm_len(module: u32, lib: u32) -> usize {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .and_then(|lp| lp.libs.get(lib as usize).map(|l| l.lib.wasm.len()))
+        .unwrap_or(0)
+}
+
+/// `#3515` Slice 2: engine linear-memory byte pointer to library `lib`'s per-domain GOT table
+/// (written into the library instance's exported `"got"` global).
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_lib_got_ptr(module: u32, lib: u32) -> *const u8 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .and_then(|lp| {
+            lp.libs
+                .get(lib as usize)
+                .map(|l| l.got.as_ptr() as *const u8)
+        })
+        .unwrap_or(core::ptr::null())
+}
+
+/// `#3515` Slice 2: starting global `WebAssembly.Table` slot (`ref_func_base`) for library `lib`.
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_lib_fbase(module: u32, lib: u32) -> u32 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .and_then(|lp| lp.libs.get(lib as usize).map(|l| l.fbase))
+        .unwrap_or(0)
+}
+
+/// `#3515` Slice 2: local function count for library `lib` of Stage 4 PIC linked program `module`.
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_lib_nfuncs(module: u32, lib: u32) -> u32 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .and_then(|lp| lp.libs.get(lib as usize).map(|l| l.nfuncs))
+        .unwrap_or(0)
+}
+
+/// `#3515` Slice 2: batched B2 bounce-shim wasm bytes (for unemitted library functions and
+/// bounceable retained domain imports) for Stage 4 PIC linked program `module`.
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_shims_ptr(module: u32) -> *const u8 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .map_or(core::ptr::null(), |lp| lp.shims_wasm.as_ptr())
+}
+
+/// `#3515` Slice 2: byte length of [`temen_coop_program_pic_shims_ptr`].
+#[no_mangle]
+pub extern "C" fn temen_coop_program_pic_shims_len(module: u32) -> usize {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.linked_program(module))
+        .map_or(0, |lp| lp.shims_wasm.len())
+}
+
+/// `#3515` Slice 2: per-arg scalar type codes (`0=i32, 1=i64, 2=f32, 3=f64`) for the pending
+/// `COOP_RUN_TIERUP` when marshalling non-`i64` scalar signatures (null on legacy all-`i64`
+/// tier-up modules).
+#[no_mangle]
+pub extern "C" fn temen_coop_tierup_param_types_ptr() -> *const u8 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(core::ptr::null(), |s| {
+        match &s.pending {
+            Some(Pending::TierUp { param_types, .. }) if !param_types.is_empty() => {
+                param_types.as_ptr()
+            }
+            _ => core::ptr::null(),
+        }
+    })
+}
+
+/// `#3515` Slice 2: per-result scalar type codes for the pending `COOP_RUN_TIERUP` (null on legacy
+/// all-`i64` tier-up modules).
+#[no_mangle]
+pub extern "C" fn temen_coop_tierup_result_types_ptr() -> *const u8 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(core::ptr::null(), |s| {
+        match &s.pending {
+            Some(Pending::TierUp { result_types, .. }) if !result_types.is_empty() => {
+                result_types.as_ptr()
+            }
+            _ => core::ptr::null(),
+        }
+    })
+}
+
+/// `#3515` Slice 2: length of [`temen_coop_tierup_result_types_ptr`] (`0` on legacy all-`i64`
+/// tier-up modules or void functions).
+#[no_mangle]
+pub extern "C" fn temen_coop_tierup_result_types_len() -> usize {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| match &s.pending {
+        Some(Pending::TierUp { result_types, .. }) => result_types.len(),
+        _ => 0,
+    })
+}
+
 /// #2087: how many leaf images this engine has emitted rather than reused: what a driver's tests count
 /// to see a later build reuse them.
 #[no_mangle]
@@ -9312,6 +9826,8 @@ block 0 (vf: i32, vx: i64) {
             module: 1,
             func: 0,
             argv: Vec::new(),
+            param_types: Vec::new(),
+            result_types: Vec::new(),
             mapped: 0,
             memory: None,
         });
@@ -9329,6 +9845,8 @@ block 0 (vf: i32, vx: i64) {
             module: 1,
             func: 0,
             argv: Vec::new(),
+            param_types: Vec::new(),
+            result_types: Vec::new(),
             mapped: 0,
             memory: None,
         });
@@ -10119,6 +10637,7 @@ int main(void) {
                 root: temen_runtime::ProgramEmit::default(),
                 leaf: Some(leaf),
                 modules: None,
+                linked: None,
             })
             .unwrap_or_default();
         // 16 MiB: room for the libc's heap, and within the cap every platform backs flat.

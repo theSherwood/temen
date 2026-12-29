@@ -219,6 +219,7 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
                 root_fallback: None,
                 leaf: None,
                 modules: None,
+                linked: None,
             };
             (wasm, tierup)
         }
@@ -240,6 +241,7 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
                     true
                 })),
                 modules: None,
+                linked: None,
             };
             (a.wasm, tierup)
         }

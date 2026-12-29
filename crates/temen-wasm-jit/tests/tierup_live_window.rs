@@ -194,6 +194,7 @@ fn tiered_frame(
         root_fallback: None,
         leaf: None,
         modules: None,
+        linked: None,
     };
     let mut cfg = RunConfig {
         external_region: Some(back),

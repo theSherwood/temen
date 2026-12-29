@@ -143,6 +143,14 @@ const WIN_GLOBAL_IDX: u32 = 2;
 /// 3 and exported as `"pagestate"`. Read into `table_l` alongside `mapped_l` (`emit_mem_state_load`).
 const PAGESTATE_GLOBAL_IDX: u32 = 3;
 
+mod pic;
+pub use pic::{
+    compile_library_wasm, compute_linked_pic_eligibility, pic_got_word_count, LinkedPicEligibility,
+    PicGotCallTarget, PicLibSummary, PicWasmLib, PIC_GOT_DATA_BASE_OFF, PIC_GOT_DATA_TOP_OFF,
+    PIC_GOT_HEADER_BYTES, PIC_GOT_HEADER_WORDS, PIC_GOT_REF_FUNC_BASE_OFF, PIC_GOT_TABLE_MASK_OFF,
+    PIC_GOT_TLS_BASE_OFF, PIC_IMPORT_BOUNCE_BASE,
+};
+
 mod softmmu;
 pub use softmmu::{
     build_identity_pte_table, default_softmmu_page_log2, softmmu_pte_addr_mask, SOFTMMU_PAGE_LOG2,
@@ -871,21 +879,26 @@ fn vextadd_sub(shape: VShape, signed: bool) -> Option<u32> {
 
 /// Flat value types for `f` (`1:1` with flat `ValIdx`).
 fn func_value_types(m: &Module, f: &Func) -> Result<Vec<ValType>, Error> {
+    func_value_types_inner(m, f, false)
+}
+
+fn func_value_types_inner(m: &Module, f: &Func, pic: bool) -> Result<Vec<ValType>, Error> {
     let mut types = Vec::new();
     for b in &f.blocks {
-        append_block_value_types(m, f, b, &mut types, |_| {})?;
+        append_block_value_types(m, f, b, &mut types, pic, |_| {})?;
     }
     Ok(types)
 }
 
 /// Append one block's value types (params then each instruction's results) onto flat `tys`.
-/// `defined` hears after each instruction the total flat value count so far. Only the v1 subset is
-/// typed; anything else is `Unsupported` (fail-closed).
+/// `defined` hears after each instruction the total flat value count so far. Only the v1 subset
+/// (plus Stage 4 PIC ops when `pic` is true) is typed; anything else is `Unsupported` (fail-closed).
 fn append_block_value_types(
     m: &Module,
     f: &Func,
     b: &Block,
     tys: &mut Vec<ValType>,
+    pic: bool,
     mut defined: impl FnMut(usize),
 ) -> Result<(), Error> {
     tys.extend_from_slice(f.params_of(b));
@@ -896,6 +909,16 @@ fn append_block_value_types(
             Inst::Load { op, .. } if *op != LoadOp::V128 => {
                 let _ = load_op(*op)?;
             }
+            Inst::CallSym { import, .. } if pic => {
+                let Some(ft) = pic::call_sym_sig(m, *import) else {
+                    return Err(Error::Unsupported("non-func call.sym in PIC library"));
+                };
+                for &t in ft.params.iter().chain(&ft.results) {
+                    let _ = valtype_byte(t)?;
+                }
+            }
+            Inst::DataSym { .. } | Inst::DataSelf { .. } | Inst::DataTop | Inst::RefSym { .. }
+                if pic => {}
             Inst::CapCall { .. }
             | Inst::CallImport { .. }
             | Inst::CallImportDyn { .. }
@@ -954,11 +977,12 @@ fn block_slots(
     tys: &mut Vec<ValType>,
     pinned: impl Iterator<Item = usize>,
     scratch: &mut SlotScratch,
+    pic: bool,
 ) -> Result<Vec<u32>, Error> {
     let start = tys.len();
     let SlotScratch { ends, free } = scratch;
     ends.clear();
-    append_block_value_types(m, f, b, tys, |n| ends.push(n - start))?;
+    append_block_value_types(m, f, b, tys, pic, |n| ends.push(n - start))?;
     let n = tys.len() - start;
     free.iter_mut().for_each(Vec::clear);
     let mut next = [0u32; NTYPES];
@@ -1065,6 +1089,7 @@ fn lay_out_locals(
     m: &Module,
     f: &Func,
     first: u32,
+    pic: bool,
     laid_out: impl Fn(usize) -> bool,
 ) -> Result<Locals, Error> {
     let fn_results: Vec<usize> = m.funcs.iter().map(|ff| ff.results.len()).collect();
@@ -1083,6 +1108,7 @@ fn lay_out_locals(
             &mut types,
             pinned.map(|&v| v as usize),
             &mut scratch,
+            pic,
         )?;
         local_of.extend_from_slice(&slots);
     }
@@ -1244,7 +1270,12 @@ fn term_in_subset(t: &Terminator) -> bool {
 /// subset — reusing [`func_value_types`] (which errors on any out-of-subset instruction) as the
 /// single source of truth, plus a type check (all values i32/i64) and the terminator check.
 fn func_in_subset(m: &Module, f: &Func) -> bool {
-    func_value_types(m, f).is_ok_and(|types| types.iter().all(|t| valtype_byte(*t).is_ok()))
+    func_in_subset_inner(m, f, false)
+}
+
+pub(crate) fn func_in_subset_inner(m: &Module, f: &Func, pic: bool) -> bool {
+    func_value_types_inner(m, f, pic)
+        .is_ok_and(|types| types.iter().all(|t| valtype_byte(*t).is_ok()))
         && f.blocks.iter().all(|b| term_in_subset(&b.term))
 }
 
@@ -1923,6 +1954,7 @@ pub fn compile_module_b2_with_ref_slots(
         &[],
         ref_slots.unwrap_or(&[]),
         false,
+        None,
     )
 }
 
@@ -2806,6 +2838,7 @@ fn compile_module_tierup_inner(
         &gc_reach,
         &[],
         assume_aligned,
+        None,
     )?;
     Ok((wasm, emit))
 }
@@ -2955,11 +2988,12 @@ fn emit_module(
         gc_reach,
         &[],
         false,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_module_inner(
+pub(crate) fn emit_module_inner(
     m: &Module,
     shared_memory: bool,
     emitted: &[usize],
@@ -2972,7 +3006,9 @@ fn emit_module_inner(
     gc_reach: &[bool],
     ref_slots: &[u32],
     assume_aligned: bool,
+    pic: Option<&pic::PicEmitCtx<'_>>,
 ) -> Result<Vec<u8>, Error> {
+    let shared_table = reserved_table_log2.is_some() || pic.is_some();
     // #1120 Slice 2b intra-function split: `split_plan[fi] = Some(block_group)` ⇒ emit function `fi` as
     // its wrapper (at its normal index) plus K appended block-group functions. Empty ⇒ no splitting (the
     // behavior of every non-splitting caller). A per-block group id `block_group[b]` in `0..K`.
@@ -3052,6 +3088,18 @@ fn emit_module_inner(
                     types.push(key);
                 }
             }
+            if pic.is_some() {
+                for inst in f.insts_of(b) {
+                    if let Inst::CallSym { import, .. } = inst {
+                        let ft = pic::call_sym_sig(m, *import)
+                            .ok_or(Error::Unsupported("non-func call.sym in PIC library"))?;
+                        let key = indirect_type_bytes(ft)?;
+                        if !types.contains(&key) {
+                            types.push(key);
+                        }
+                    }
+                }
+            }
             // #1110: a `Call`/`ReturnCall` to a sibling-emitted function lowers to a `call_indirect`
             // through the shared table, so its env-prepended signature must be declared too (exactly as
             // an explicit indirect target's is above). The mask uses `table_size`, so `needs_table` in
@@ -3088,7 +3136,7 @@ fn emit_module_inner(
     let mut extra_type_idx: Vec<u32> = Vec::new();
     let mut extra_bodies: Vec<Vec<u8>> = Vec::new();
     let mut trap_stub_widx: Option<u32> = None;
-    if needs_table && reserved_table_log2.is_none() {
+    if needs_table && !shared_table {
         let mut next_widx = IMPORTED_FUNCS + emitted.len() as u32;
         for fi in 0..m.funcs.len() {
             if wasm_of[fi].is_none() && interp_leaf[fi] {
@@ -3194,6 +3242,7 @@ fn emit_module_inner(
                 gc_reach,
                 ref_slots,
                 softmmu_helpers,
+                pic,
             )?);
         }
     }
@@ -3240,9 +3289,9 @@ fn emit_module_inner(
     section(&mut out, 1, &sec);
 
     // Import section (2): env.memory, env.trap (type 0), env.call_interp (type 1); plus — in
-    // shared-reserved (B2) mode — the shared funcref table.
+    // shared-reserved (B2) or Stage 4 PIC mode — the shared funcref table.
     let mut sec = Vec::new();
-    let n_imports = 3 + reserved_table_log2.is_some() as u64;
+    let n_imports = 3 + shared_table as u64;
     uleb(&mut sec, n_imports);
     import_name(&mut sec, "env", "memory");
     sec.push(0x02); // memory
@@ -3260,12 +3309,13 @@ fn emit_module_inner(
     import_name(&mut sec, "env", "call_interp");
     sec.push(0x00); // func
     uleb(&mut sec, 1); // type index 1
-    if reserved_table_log2.is_some() {
+    if shared_table {
         import_name(&mut sec, "env", "__indirect_function_table");
         sec.push(0x01); // table
         sec.push(0x70); // funcref elemtype
         sec.push(0x00); // limits flag 0x00 = min only
-        uleb(&mut sec, table_size as u64);
+                        // PIC libraries are domain-size-independent: declare `min = 0` so any domain table fits.
+        uleb(&mut sec, if pic.is_some() { 0 } else { table_size as u64 });
     }
     section(&mut out, 2, &sec);
 
@@ -3283,7 +3333,7 @@ fn emit_module_inner(
     }
     section(&mut out, 3, &sec);
 
-    if needs_table && reserved_table_log2.is_none() {
+    if needs_table && !shared_table {
         let mut sec = Vec::new(); // table section (4): one funcref table, min = table_size
         uleb(&mut sec, 1);
         sec.push(0x70); // funcref elemtype
@@ -3293,9 +3343,10 @@ fn emit_module_inner(
     }
 
     {
-        // Global section (6): fuel (0), mapped/va_limit (1), win (2), pagestate/PTE base (3).
+        // Global section (6): fuel (0), mapped/va_limit (1), win (2), pagestate/PTE base (3),
+        // plus `got` (4) in Stage 4 PIC library modules.
         let mut sec = Vec::new();
-        uleb(&mut sec, 4);
+        uleb(&mut sec, 4 + pic.is_some() as u64);
         // The fuel global (index 0).
         sec.push(0x7e); // i64
         sec.push(0x01); // mutable
@@ -3320,11 +3371,19 @@ fn emit_module_inner(
         sec.push(OP_I32_CONST);
         sleb32(&mut sec, 0);
         sec.push(OP_END);
+        if pic.is_some() {
+            // The `got` global (index 4): linear-memory base of this library's per-domain GOT.
+            sec.push(0x7f); // i32
+            sec.push(0x01); // mutable
+            sec.push(OP_I32_CONST);
+            sleb32(&mut sec, 0);
+            sec.push(OP_END);
+        }
         section(&mut out, 6, &sec);
     }
 
-    let mut sec = Vec::new(); // export section (7): "f{temen_idx}" + fuel, mapped, win, pagestate
-    let n_exports = emitted.len() as u64 + 4;
+    let mut sec = Vec::new(); // export section (7): "f{temen_idx}" + fuel, mapped, win, pagestate[, got]
+    let n_exports = emitted.len() as u64 + 4 + pic.is_some() as u64;
     uleb(&mut sec, n_exports);
     for &fi in emitted {
         let name = format!("f{fi}");
@@ -3344,9 +3403,15 @@ fn emit_module_inner(
         sec.push(0x03); // global export kind
         uleb(&mut sec, idx as u64);
     }
+    if pic.is_some() {
+        uleb(&mut sec, 3);
+        sec.extend_from_slice(b"got");
+        sec.push(0x03); // global export kind
+        uleb(&mut sec, pic::GOT_GLOBAL_IDX as u64);
+    }
     section(&mut out, 7, &sec);
 
-    if needs_table && reserved_table_log2.is_none() {
+    if needs_table && !shared_table {
         // Element section (9): one active segment filling the identity table `[0, funcs.len())`.
         // Each real slot resolves to the function's wasm index: an emitted function (`wasm_of`), a
         // cross-tier **trampoline** (`tramp_of`, an address-taken interp-leaf), or the `()->()` trap
@@ -3372,23 +3437,10 @@ fn emit_module_inner(
         section(&mut out, 9, &sec);
     }
 
-    code_section(&mut out, bodies);
-
-    // Name section (custom id 0, "name", function-names subsection) — names each emitted wasm function by
-    // its **export symbol name** (`lua_checkstack`, `JS_CallInternal` …), plus the cross-tier trampolines
-    // (`xtramp_gfN`) and the `()->()` trap stub (`TRAP_STUB`). Diagnostic-only and cheap: a V8 wasm stack
-    // trace — e.g. an emitted run's decline (issue #865) — then names the culprit function instead of a
-    // bare `wasm-function[N]`. `wasm_of[fi]` is the final wasm index (it already accounts for the function
-    // imports), so it is the name-section funcidx directly; `env.trap`/`env.call_interp` are always
-    // imports 0/1.
-    //
-    // Name precedence (#907): a DWARF source name (a `-g` build's `debug_info.func_names`, the reserved
-    // level-2 rung) → the function's export symbol name → the guest index `gf{fi}`. Every defined function
-    // is exported by its symbol name (translate's `exports` = one entry per defined function), so the real
-    // names already ship in every `.temen` via the semantic exports table — no `-g` flag, no format change,
-    // no extra bytes. `gf{fi}` remains only for an *unexported* emitted function (a synthesized helper /
-    // trampoline). Built once into maps: a real module's `exports` runs to thousands of entries.
-    {
+    // Build the custom `"name"` section payload BEFORE assembling the code section so we can
+    // `reserve_exact` the combined code+name size in one allocation (avoiding a 2× `Vec` doubling
+    // on `out` when appending the trailing name section after a multi-MiB code section).
+    let name_payload = {
         use std::collections::HashMap;
         let dwarf: HashMap<u32, &str> = m
             .debug_info
@@ -3443,8 +3495,12 @@ fn emit_module_inner(
         payload.push(0x01); // subsection 1: function names
         uleb(&mut payload, names_sub.len() as u64);
         payload.extend_from_slice(&names_sub);
-        section(&mut out, 0, &payload);
-    }
+        payload
+    };
+
+    let name_total = 1 + uleb_len(name_payload.len() as u64) + name_payload.len();
+    code_section_with_tail(&mut out, bodies, name_total);
+    section(&mut out, 0, &name_payload);
 
     Ok(out)
 }
@@ -3575,11 +3631,26 @@ pub fn emit_slot_trampoline_bundle(
     slots: &[(u32, &[ValType], &[ValType])],
     shared_memory: bool,
 ) -> Result<Vec<u8>, Error> {
+    let entries: Vec<(u32, u32, &[ValType], &[ValType])> = slots
+        .iter()
+        .map(|&(slot, params, results)| (slot, slot, params, results))
+        .collect();
+    emit_named_trampoline_bundle(&entries, shared_memory)
+}
+
+/// Like [`emit_slot_trampoline_bundle`], with explicit `(table_slot, bounce_target, params,
+/// results)` pairs so each export `"t{table_slot}"` bounces to `env.call_interp(bounce_target,
+/// args_ptr)` (used by Stage 4 PIC host-import bounce shims where `table_slot >= table_size` and
+/// `bounce_target = PIC_IMPORT_BOUNCE_BASE | domain_import_slot`).
+pub fn emit_named_trampoline_bundle(
+    slots: &[(u32, u32, &[ValType], &[ValType])],
+    shared_memory: bool,
+) -> Result<Vec<u8>, Error> {
     let scalar =
         |t: &ValType| matches!(t, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64);
     let mut names: Vec<String> = Vec::with_capacity(slots.len());
     let mut kept: Vec<(u32, usize, &[ValType], &[ValType])> = Vec::with_capacity(slots.len());
-    for &(target, params, results) in slots {
+    for &(table_slot, bounce_target, params, results) in slots {
         if !params.iter().all(scalar)
             || !results.iter().all(scalar)
             || params.len() > XCALL_MAX_SLOTS
@@ -3588,8 +3659,8 @@ pub fn emit_slot_trampoline_bundle(
             continue;
         }
         let idx = names.len();
-        names.push(format!("t{target}"));
-        kept.push((target, idx, params, results));
+        names.push(format!("t{table_slot}"));
+        kept.push((bounce_target, idx, params, results));
     }
     if kept.is_empty() {
         return Ok(Vec::new());
@@ -3752,12 +3823,16 @@ fn uleb_len(mut v: u64) -> usize {
 /// nimony phase) is hundreds of MB, and the emit runs inside the browser's 1 GiB linear memory —
 /// the staged copy is what tipped the real-browser nifler gate into `rust_oom`.
 fn code_section(out: &mut Vec<u8>, bodies: Vec<Vec<u8>>) {
+    code_section_with_tail(out, bodies, 0);
+}
+
+fn code_section_with_tail(out: &mut Vec<u8>, bodies: Vec<Vec<u8>>, tail_bytes: usize) {
     let payload_len = uleb_len(bodies.len() as u64)
         + bodies
             .iter()
             .map(|b| uleb_len(b.len() as u64) + b.len())
             .sum::<usize>();
-    out.reserve(1 + uleb_len(payload_len as u64) + payload_len);
+    out.reserve_exact(1 + uleb_len(payload_len as u64) + payload_len + tail_bytes);
     out.push(10);
     uleb(out, payload_len as u64);
     uleb(out, bodies.len() as u64);
@@ -4071,6 +4146,7 @@ fn emit_func(
     gc_reach: &[bool],
     ref_slots: &[u32],
     softmmu: Option<softmmu::SoftMmuHelpers>,
+    pic: Option<&pic::PicEmitCtx<'_>>,
 ) -> Result<Vec<u8>, Error> {
     let n_params = 2 + f.params.len() as u32; // win, env, then the Temen params
 
@@ -4081,7 +4157,7 @@ fn emit_func(
         decl: mut local_types,
         captured,
         pinned,
-    } = lay_out_locals(m, f, n_params, |_| true)?;
+    } = lay_out_locals(m, f, n_params, pic.is_some(), |_| true)?;
     let next_l = n_params + local_types.len() as u32;
     local_types.push(ValType::I32);
     let ea_l = n_params + local_types.len() as u32;
@@ -4203,6 +4279,7 @@ fn emit_func(
                     cross_module,
                     None, // monolithic emit: no block-group split
                     gc_reach,
+                    pic,
                 )?;
             }
             Layout::End => {
@@ -4267,7 +4344,7 @@ fn emit_split_group(
         decl: mut local_types,
         captured,
         pinned,
-    } = lay_out_locals(m, f, n_params, |b| split.block_group[b] == group)?;
+    } = lay_out_locals(m, f, n_params, false, |b| split.block_group[b] == group)?;
     let next_l = n_params + local_types.len() as u32;
     local_types.push(ValType::I32);
     let ea_l = n_params + local_types.len() as u32;
@@ -4407,6 +4484,7 @@ fn emit_split_group(
             &[],
             Some(split),
             gc_reach,
+            None,
         )?;
     }
     code.push(OP_END); // close the trap default arm
@@ -4788,6 +4866,7 @@ pub fn compile_split_fn(
                 &[],
                 &[],
                 softmmu_helpers,
+                None,
             )?);
         }
     }
@@ -5476,6 +5555,26 @@ fn emit_spill_pop(cx: &FnCtx, code: &mut Vec<u8>) {
     uleb(code, ENV_SPILL_SP_OFF as u64);
 }
 
+/// Load a 64-bit word from the library's linear-memory GOT at `byte_off` (`global.get $got`).
+#[inline]
+fn emit_pic_got_i64(code: &mut Vec<u8>, byte_off: u32) {
+    code.push(0x23); // global.get
+    uleb(code, pic::GOT_GLOBAL_IDX as u64);
+    code.push(0x29); // i64.load align=3 offset=byte_off
+    code.push(0x03);
+    uleb(code, byte_off as u64);
+}
+
+/// Load the low 32-bit word of a 64-bit GOT slot at `byte_off` (`global.get $got`).
+#[inline]
+fn emit_pic_got_i32(code: &mut Vec<u8>, byte_off: u32) {
+    code.push(0x23); // global.get
+    uleb(code, pic::GOT_GLOBAL_IDX as u64);
+    code.push(0x28); // i32.load align=2 offset=byte_off
+    code.push(0x02);
+    uleb(code, byte_off as u64);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_block_body(
     m: &Module,
@@ -5492,6 +5591,7 @@ fn emit_block_body(
     cross_module: &[bool],
     split: Option<&SplitCtx>,
     gc_reach: &[bool],
+    pic: Option<&pic::PicEmitCtx<'_>>,
 ) -> Result<(), Error> {
     let is_xmod = |i: usize| cross_module.get(i).copied().unwrap_or(false);
     let block_start = cx.block_starts[k];
@@ -6020,9 +6120,19 @@ fn emit_block_body(
                             get(code, cx, *a);
                             emit_slot_store(code, callee.params[i]);
                         }
-                        // env.call_interp(func_temen_idx, args_ptr = env + ENV_SCRATCH_OFF).
-                        code.push(OP_I32_CONST);
-                        sleb32(code, *func as i32);
+                        // env.call_interp(func_slot, args_ptr = env + ENV_SCRATCH_OFF).
+                        // In a Stage 4 PIC library, global dispatch slot = `got.ref_func_base + func`.
+                        if pic.is_some() {
+                            emit_pic_got_i32(code, pic::PIC_GOT_REF_FUNC_BASE_OFF);
+                            if *func != 0 {
+                                code.push(OP_I32_CONST);
+                                sleb32(code, *func as i32);
+                                code.push(0x6a); // i32.add
+                            }
+                        } else {
+                            code.push(OP_I32_CONST);
+                            sleb32(code, *func as i32);
+                        }
                         code.push(OP_LOCAL_GET);
                         uleb(code, 1); // env
                         code.push(OP_I32_CONST);
@@ -6061,19 +6171,100 @@ fn emit_block_body(
                 next_val += n_results;
             }
             // A funcref is the function's dispatch-table slot as plain `i32` data (§3c / #2326):
-            // base modules use `func` directly, while §22 units map `func` through `cx.ref_slots`
-            // so a unit's `ref.func N` names its own function N rather than module 0's.
+            // base modules use `func` directly, §22 units map `func` through `cx.ref_slots`, and
+            // Stage 4 PIC libraries compute `got.ref_func_base + func`.
             Inst::RefFunc { func } => {
-                let slot = cx.ref_slots.get(*func as usize).copied().unwrap_or(*func);
-                code.push(OP_I32_CONST);
-                sleb32(code, slot as i32);
+                if pic.is_some() {
+                    emit_pic_got_i32(code, pic::PIC_GOT_REF_FUNC_BASE_OFF);
+                    if *func != 0 {
+                        code.push(OP_I32_CONST);
+                        sleb32(code, *func as i32);
+                        code.push(0x6a); // i32.add
+                    }
+                } else {
+                    let slot = cx.ref_slots.get(*func as usize).copied().unwrap_or(*func);
+                    code.push(OP_I32_CONST);
+                    sleb32(code, slot as i32);
+                }
                 set_result(cx, code, k, &mut next_val);
             }
+            // Stage 4 PIC library instructions (`#3515` Slice 2): load relocated addresses/slots
+            // from the library's host-populated linear-memory GOT (`global.get $got`).
+            Inst::DataSelf { offset, tls } if pic.is_some() => {
+                emit_pic_got_i64(
+                    code,
+                    if *tls {
+                        pic::PIC_GOT_TLS_BASE_OFF
+                    } else {
+                        pic::PIC_GOT_DATA_BASE_OFF
+                    },
+                );
+                if *offset != 0 {
+                    code.push(OP_I64_CONST);
+                    sleb64(code, *offset as i64);
+                    code.push(0x7c); // i64.add
+                }
+                set_result(cx, code, k, &mut next_val);
+            }
+            Inst::DataTop if pic.is_some() => {
+                emit_pic_got_i64(code, pic::PIC_GOT_DATA_TOP_OFF);
+                set_result(cx, code, k, &mut next_val);
+            }
+            Inst::DataSym { name, addend, tls } if pic.is_some() => {
+                let p = pic.expect("checked pic.is_some()");
+                let off = p
+                    .data_sym_off(f.sym(*name), *tls)
+                    .ok_or(Error::Unsupported("missing PIC data_sym GOT entry"))?;
+                emit_pic_got_i64(code, off);
+                if *addend != 0 {
+                    code.push(OP_I64_CONST);
+                    sleb64(code, *addend);
+                    code.push(0x7c); // i64.add
+                }
+                set_result(cx, code, k, &mut next_val);
+            }
+            Inst::RefSym { name } if pic.is_some() => {
+                let p = pic.expect("checked pic.is_some()");
+                let off = p
+                    .ref_sym_off(f.sym(*name))
+                    .ok_or(Error::Unsupported("missing PIC ref_sym GOT entry"))?;
+                emit_pic_got_i32(code, off);
+                set_result(cx, code, k, &mut next_val);
+            }
+            Inst::CallSym { import, args, .. } if pic.is_some() => {
+                let p = pic.expect("checked pic.is_some()");
+                let off = p
+                    .call_sym_off(*import)
+                    .ok_or(Error::Unsupported("missing PIC call_sym GOT entry"))?;
+                let ft = pic::call_sym_sig(m, *import)
+                    .ok_or(Error::Unsupported("non-func call.sym in PIC library"))?;
+                let n_results = ft.results.len();
+                code.push(OP_LOCAL_GET);
+                uleb(code, 0); // win
+                code.push(OP_LOCAL_GET);
+                uleb(code, 1); // env
+                for a in f.vals(*args) {
+                    get(code, cx, *a);
+                }
+                // Trusted host-populated GOT slot (unmasked so bounceable host-import shims at
+                // `>= table_size` remain unreachable from guest `call.dyn`, `INVARIANTS.md` #2).
+                emit_pic_got_i32(code, off);
+                code.push(0x11); // call_indirect
+                uleb(code, indirect_type_index(types, ft)? as u64);
+                uleb(code, 0); // table index 0
+                emit_after_call(cx, code);
+                for i in (0..n_results).rev() {
+                    code.push(OP_LOCAL_SET);
+                    uleb(code, cx.local_of[next_val + i] as u64);
+                }
+                next_val += n_results;
+            }
             // Indirect call through the funcref table (§3c). Push win/env/args, then the masked table
-            // index (`idx & (table_size - 1)` — exactly `dispatch_indirect`'s `idx & (len - 1)`), and
-            // `call.dyn` the declared signature: wasm's built-in signature check is the type-id
-            // check (a mismatch traps `IndirectCallType`); a null padding slot traps too (an empty
-            // interpreter slot). No fuel debit here — the callee debits on entry to its own loop.
+            // index (`idx & (table_size - 1)` — or `idx & got.table_mask` in a PIC library —
+            // matching `dispatch_indirect`'s `idx & (len - 1)`), and `call.dyn` the declared
+            // signature: wasm's built-in signature check is the type-id check (a mismatch traps
+            // `IndirectCallType`); a null padding slot traps too (an empty interpreter slot). No
+            // fuel debit here — the callee debits on entry to its own loop.
             Inst::CallIndirect { ty, idx, args } => {
                 let args = f.vals(*args);
                 let ft = sig_of(&m.types, *ty); // #922: resolve interned call type index
@@ -6099,8 +6290,12 @@ fn emit_block_body(
                     get(code, cx, *a);
                 }
                 get(code, cx, *idx);
-                code.push(OP_I32_CONST);
-                sleb32(code, (table_size - 1) as i32);
+                if pic.is_some() {
+                    emit_pic_got_i32(code, pic::PIC_GOT_TABLE_MASK_OFF);
+                } else {
+                    code.push(OP_I32_CONST);
+                    sleb32(code, (table_size - 1) as i32);
+                }
                 code.push(0x71); // i32.and → mask into the table
                 code.push(0x11); // call.dyn
                 uleb(code, indirect_type_index(types, ft)? as u64);
@@ -6526,8 +6721,17 @@ fn emit_block_body(
                         get(code, cx, *a);
                         emit_slot_store(code, callee.params[i]);
                     }
-                    code.push(OP_I32_CONST);
-                    sleb32(code, *func as i32);
+                    if pic.is_some() {
+                        emit_pic_got_i32(code, pic::PIC_GOT_REF_FUNC_BASE_OFF);
+                        if *func != 0 {
+                            code.push(OP_I32_CONST);
+                            sleb32(code, *func as i32);
+                            code.push(0x6a); // i32.add
+                        }
+                    } else {
+                        code.push(OP_I32_CONST);
+                        sleb32(code, *func as i32);
+                    }
                     code.push(OP_LOCAL_GET);
                     uleb(code, 1); // env
                     code.push(OP_I32_CONST);
@@ -6563,8 +6767,12 @@ fn emit_block_body(
                 get(code, cx, *a);
             }
             get(code, cx, *idx);
-            code.push(OP_I32_CONST);
-            sleb32(code, (table_size - 1) as i32);
+            if pic.is_some() {
+                emit_pic_got_i32(code, pic::PIC_GOT_TABLE_MASK_OFF);
+            } else {
+                code.push(OP_I32_CONST);
+                sleb32(code, (table_size - 1) as i32);
+            }
             code.push(0x71); // i32.and → mask into the table
             code.push(OP_RETURN_CALL_INDIRECT);
             uleb(
