@@ -3853,7 +3853,7 @@ block 0 () {{
   vlb = i64.const 6
   vbud = self.resolve vpb vlb
 
-  vir = i64.const 36864
+  vir = i64.const 32768
   vir_len = i64.const {child_len}
   ; Mint a module BEFORE freeze using ModuleLoader.from_bytes (cap 7, op 0).
   vmod1 = call.cap 7 0 (i64, i64) -> (i32) vldr (vir, vir_len)
@@ -3862,9 +3862,9 @@ block 0 () {{
   _tick = call.cap 100 0 () -> (i64) vfrz ()
 
   ; After thaw: spawn & join child 1 from pre-freeze minted handle `vmod1`.
-  vrec = i64.const 40960
-  vrec_mod = i64.const 40968
-  vrec_bud = i64.const 40972
+  vrec = i64.const 49152
+  vrec_mod = i64.const 49160
+  vrec_bud = i64.const 49164
   i32.store vrec_bud vbud
   i32.store vrec_mod vmod1
   vc1 = call.cap 6 0 (i64) -> (i32) vinst (vrec)
@@ -3888,13 +3888,15 @@ block 0 () {{
     push_str(&mut parent, 28688, b"inst");
     push_str(&mut parent, 28704, b"freeze");
     push_str(&mut parent, 28720, b"budget");
+    // Keep RO `child_bytes` ([32768, 49152)) and RW `SpawnRec` ([49152, 65536)) on distinct
+    // 16 KiB pages so Apple Silicon hosts never mprotect the writable SpawnRec read-only.
     parent.data.push(Data {
-        offset: 36864,
+        offset: 32768,
         readonly: true,
         bytes: child_bytes.clone(),
     });
     parent.data.push(Data {
-        offset: 40960,
+        offset: 49152,
         readonly: false,
         bytes: SpawnRec {
             size_log2: 16,
