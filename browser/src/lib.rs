@@ -1526,6 +1526,21 @@ fn grant_onramp_caps_runtime_target(
             kind: temen_runtime::GrantKind::LinkedProgram(std::sync::Arc::clone(prog)),
         });
     }
+    // Mirror `temen-run`'s unconditional `stderr` grant for orchestrator roots that stage child
+    // modules (e.g. a system runner forwarding `stderr` to a child vat whose libc imports it),
+    // placed after the standard grants so single-module handle indices and import probes stay
+    // unchanged.
+    if (!staged.children.is_empty() || !staged.linked_children.is_empty())
+        && !grants.iter().any(|g| g.name == "stderr")
+    {
+        grants.push(temen_runtime::InitialGrant {
+            name: "stderr".to_string(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::STREAM,
+                inner_handle: temen_runtime::STD_HANDLE_STDERR,
+            },
+        });
+    }
 
     let mut cfg = temen_runtime::RunConfig {
         caps: std::sync::Arc::new(router),
@@ -10511,6 +10526,7 @@ data 65536 "child_a"
 data 65568 "child_b"
 data 65600 "budget"
 data 65632 "instantiator"
+data 65664 "stderr"
 export 0 func "_start" 0
 func () -> (i64) {
 block 0 () {
@@ -10526,6 +10542,10 @@ block 0 () {
   vc_p = i64.const 65568
   vc_n = i64.const 7
   vmodb = self.resolve vc_p vc_n
+  ; Verify orchestrator root with staged children also receives `stderr` to forward to children.
+  ve_p = i64.const 65664
+  ve_n = i64.const 6
+  vstderr = self.resolve ve_p ve_n
   ; Build 64-byte SpawnRec at 65792: size_log2=0, pager=-1, modh, budget, grants=0, args=0, region=-1, pad=0, child_off=0
   vrec = i64.const 65792
   vz32 = i32.const 0
@@ -10550,10 +10570,15 @@ block 0 () {
   ; Join child_a and child_b (cap_kind 6 = Instantiator, op 1 = join -> (status, value))
   vsa, vra = call.cap 6 1 (i32) -> (i64, i64) vinst (vha)
   vsb, vrb = call.cap 6 1 (i32) -> (i64, i64) vinst (vhb)
-  ; Encode both results: ra * 1000 + rb = 16 * 1000 + 106 = 16106
+  ; Encode both results plus stderr presence: (stderr >= 0) * 100000 + ra * 1000 + rb = 116106
+  vhas_err32 = i32.ge_s vstderr vz32
+  vhas_err = i64.extend_i32_u vhas_err32
+  ve_scale = i64.const 100000
+  ve_part = i64.mul vhas_err ve_scale
   vk = i64.const 1000
   vt = i64.mul vra vk
-  vsum = i64.add vt vrb
+  vsum0 = i64.add ve_part vt
+  vsum = i64.add vsum0 vrb
   return vsum
 }
 }
@@ -10609,8 +10634,8 @@ block 0 () {
         assert_eq!(temen_coop_run(), COOP_RUN_DONE);
         assert_eq!(
             temen_coop_value(),
-            16_106,
-            "child_a (16) and child_b (106) must share library code with isolated mutable data"
+            116_106,
+            "child_a (16), child_b (106), and deferred stderr grant (100000) must all succeed"
         );
         temen_coop_close();
     }
