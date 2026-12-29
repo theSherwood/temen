@@ -423,6 +423,7 @@ fn arm_tierup(m: &Module) -> TierUpConfig {
         root_fallback: None,
         leaf: None,
         modules: None,
+        linked: None,
     }
 }
 

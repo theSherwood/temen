@@ -20,7 +20,7 @@ import { foreignMemory, headerOf } from './foreign-mem.js';
 // key (undefined) disables caching for that call. Bounded so a session that Runs many distinct modules
 // can't grow it without limit.
 const jitModuleCache = new Map();
-export const JIT_MODULE_CACHE_MAX = 16;
+export const JIT_MODULE_CACHE_MAX = 64;
 export function cacheGet(key) {
   return key === undefined ? undefined : jitModuleCache.get(key);
 }
@@ -47,8 +47,9 @@ const f64buf = new DataView(new ArrayBuffer(8));
 export const tierupJitArg = (slot, tc) => tc === 0 ? Number(BigInt.asIntN(32, slot))
   : tc === 1 ? slot
   : (f64buf.setBigInt64(0, slot, true), tc === 2 ? f64buf.getFloat32(0, true) : f64buf.getFloat64(0, true));
-export const tierupJitRes = (ret, tc) => tc === 0 || tc === 1 ? BigInt(ret)
-  : (tc === 2 ? f64buf.setFloat32(0, ret, true) : f64buf.setFloat64(0, ret, true), f64buf.getBigInt64(0, true));
+export const tierupJitRes = (ret, tc) => tc === 0 ? BigInt(ret >>> 0)
+  : tc === 1 ? BigInt(ret)
+  : (f64buf.setBigInt64(0, 0n, true), tc === 2 ? f64buf.setFloat32(0, ret, true) : f64buf.setFloat64(0, ret, true), f64buf.getBigInt64(0, true));
 
 // The **cooperative tier-up driver** (#926 slice 2; since #1026 the ONE fallback tier when the
 // whole-program emit declines): the single-thread, no-Worker host loop for an InterpDriven guest —
@@ -1061,10 +1062,61 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     return [key, module];
   };
   // Program `m` over `tier`. A session keeps its tiers' leaves, by key, for its next runs.
+  // `#3515` Slice 2: Stage 4 compile-once PIC linked programs instantiate one shared
+  // `WebAssembly.Table` across all libraries of domain `m`, reusing each library's compiled
+  // `WebAssembly.Module` from `jitModuleCache` and pointing each instance's `"got"` global at its
+  // per-domain linear-memory GOT.
   const programFor = async (tier, m) => {
     const d = await driveOf(tier);
     let p = d.programs.get(m);
-    if (p === undefined && ex.temen_coop_program_wasm_len(m) === 0) p = tier.program();
+    if (p !== undefined) return p;
+    const picCount = ex.temen_coop_program_pic_count ? ex.temen_coop_program_pic_count(m) : 0;
+    if (picCount > 0) {
+      const tableSize = ex.temen_coop_program_pic_table_size(m);
+      const table = new WebAssembly.Table({ initial: tableSize, element: 'anyfunc' });
+      const picImports = { env: { ...tier.imports().env, __indirect_function_table: table } };
+      for (let lib = 0; lib < picCount; lib++) {
+        const wlen = ex.temen_coop_program_pic_lib_wasm_len(m, lib);
+        if (wlen === 0) continue;
+        const kn = ex.temen_coop_program_pic_lib_key(m, lib);
+        const kp = Number(ex.temen_coop_program_key_ptr());
+        const key = `pic:${Array.from(u8().subarray(kp, kp + kn), (b) => b.toString(16).padStart(2, '0')).join('')}`;
+        let mod = cacheGet(key);
+        if (mod === undefined) {
+          const wptr = Number(ex.temen_coop_program_pic_lib_wasm_ptr(m, lib));
+          mod = await WebAssembly.compile(u8().slice(wptr, wptr + wlen));
+          cachePut(key, mod);
+          jitCacheStats.compiles++;
+        } else {
+          jitCacheStats.hits++;
+        }
+        const inst = (await WebAssembly.instantiate(mod, picImports)).exports;
+        inst.got.value = Number(ex.temen_coop_program_pic_lib_got_ptr(m, lib));
+        tier.register(inst);
+        const fbase = ex.temen_coop_program_pic_lib_fbase(m, lib);
+        const nfuncs = ex.temen_coop_program_pic_lib_nfuncs(m, lib);
+        for (let fi = 0; fi < nfuncs; fi++) {
+          const fn = inst['f' + fi];
+          if (fn !== undefined) table.set(fbase + fi, fn);
+        }
+      }
+      const slen = ex.temen_coop_program_pic_shims_len(m);
+      if (slen > 0) {
+        const sptr = Number(ex.temen_coop_program_pic_shims_ptr(m));
+        const smod = await WebAssembly.compile(u8().slice(sptr, sptr + slen));
+        const sinst = (await WebAssembly.instantiate(smod, picImports)).exports;
+        tier.register(sinst);
+        for (const [name, fn] of Object.entries(sinst)) {
+          if (name.startsWith('t') && typeof fn === 'function') {
+            table.set(Number(name.slice(1)), fn);
+          }
+        }
+      }
+      p = { picTable: table };
+      d.programs.set(m, p);
+      return p;
+    }
+    if (ex.temen_coop_program_wasm_len(m) === 0) p = tier.program();
     if (p === undefined) {
       const [key, module] = await compiled(m);
       const leaf = isLeaf(m);
@@ -1100,9 +1152,15 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
 
   const deliver = (ret) => {
     const rets = ret === undefined ? [] : Array.isArray(ret) ? ret : [ret];
+    const rn = ex.temen_coop_tierup_result_types_len ? ex.temen_coop_tierup_result_types_len() : 0;
+    const rtypes = rn > 0
+      ? new Uint8Array(memory.buffer, Number(ex.temen_coop_tierup_result_types_ptr()), rn).slice()
+      : null;
     const rlen = Math.max(1, rets.length) * 8;
     const rptr = Number(ex.temen_alloc(rlen));
-    for (let i = 0; i < rets.length; i++) i64()[(rptr >> 3) + i] = BigInt(rets[i]);
+    for (let i = 0; i < rets.length; i++) {
+      i64()[(rptr >> 3) + i] = rtypes ? tierupJitRes(rets[i], rtypes[i]) : BigInt(rets[i]);
+    }
     ex.temen_coop_deliver(rptr, rets.length);
     ex.temen_dealloc(rptr, rlen);
   };
@@ -1272,7 +1330,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
           tier.saveTls();
           const rets = ret === undefined ? [] : Array.isArray(ret) ? ret : [ret];
           const rn = ex.temen_coop_jit_result_types_len();
-          const rtypes = new Uint8Array(memory.buffer, Number(ex.temen_coop_jit_result_types_ptr()), rn);
+          const rtypes = new Uint8Array(memory.buffer, Number(ex.temen_coop_jit_result_types_ptr()), rn).slice();
           const rlen = Math.max(1, rets.length) * 8;
           const rptr = Number(ex.temen_alloc(rlen));
           for (let i = 0; i < rets.length; i++) i64()[(rptr >> 3) + i] = tierupJitRes(rets[i], rtypes[i]);
@@ -1297,10 +1355,16 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       const leaf = isLeaf(m);
       if (leaf) counts.leaves++;
       const program = await programFor(tier, m);
+      const targetFn = program.picTable ? program.picTable.get(func) : program['f' + func];
       const argvPtr = Number(ex.temen_coop_argv_ptr());
       const n = ex.temen_coop_argv_len();
+      const ptPtr = ex.temen_coop_tierup_param_types_ptr ? Number(ex.temen_coop_tierup_param_types_ptr()) : 0;
+      const ptypes = ptPtr !== 0 && n > 0 ? new Uint8Array(memory.buffer, ptPtr, n) : null;
       const args = [];
-      for (let i = 0; i < n; i++) args.push(i64()[(argvPtr >> 3) + i]);
+      for (let i = 0; i < n; i++) {
+        const slot = i64()[(argvPtr >> 3) + i];
+        args.push(ptypes ? tierupJitArg(slot, ptypes[i]) : slot);
+      }
       // #717 host sync: the event's committed extent → every live "mapped" global, so the emitted
       // bounds checks admit exactly what the interpreter's page map does for this call.
       const tmapped = ex.temen_coop_mapped();
@@ -1315,7 +1379,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       // #1896: a leaf program runs under JSPI where there is one, so that a call in it can park — but
       // not a session's, which cannot.
       if (suspendsLeaves && leaf && !session) {
-        const entry = WebAssembly.promising(program['f' + func]);
+        const entry = WebAssembly.promising(targetFn);
         if (await settle(ex.temen_coop_task(), tier, () => entry(winOf(tier), tier.envCell, ...args))) {
           stopped = true;
           break;
@@ -1323,7 +1387,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         continue;
       }
       try {
-        const ret = program['f' + func](winOf(tier), tier.envCell, ...args);
+        const ret = targetFn(winOf(tier), tier.envCell, ...args);
         tier.commitFuel();
         tier.saveTls();
         // #2474: the work the call did, for the run's tier-up profile.

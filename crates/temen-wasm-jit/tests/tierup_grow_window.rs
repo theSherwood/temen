@@ -244,6 +244,7 @@ fn reserved_frame(m: &temen_ir::Module, emitted: Option<Emitted>, probe: i64) ->
             root_fallback: None,
             leaf: None,
             modules: None,
+            linked: None,
         })
         .unwrap_or_default();
 

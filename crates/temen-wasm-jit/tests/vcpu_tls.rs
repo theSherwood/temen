@@ -252,6 +252,7 @@ block 0 () {
             root_fallback: None,
             leaf: None,
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {

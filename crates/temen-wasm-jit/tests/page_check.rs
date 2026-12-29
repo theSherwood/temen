@@ -386,6 +386,7 @@ fn paged_tierup(eligible: Vec<bool>) -> TierUpConfig {
         root_fallback: None,
         leaf: None,
         modules: None,
+        linked: None,
     }
 }
 

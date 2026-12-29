@@ -177,6 +177,7 @@ pub fn nim_open(
         root: ProgramEmit::default(),
         leaf,
         modules: None,
+        linked: None,
     };
     let run = CoopPump::new_with_tierup(driver_eng, 0, &[], cfg, tierup).ok()?;
     Some((run, posix))

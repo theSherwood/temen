@@ -8280,6 +8280,23 @@ fn func_may_park_in_fiber(code: &temen_bytecode::Code, entry: u32) -> bool {
     false
 }
 
+/// High-bit tag matching `temen_wasm_jit::PIC_IMPORT_BOUNCE_BASE`: a synchronous bounce targeting a
+/// retained domain powerbox import (`domain_import_slot = target & !PIC_IMPORT_BOUNCE_TAG`).
+const PIC_IMPORT_BOUNCE_TAG: u32 = 0x8000_0000;
+
+/// Look up `(nparams, nresults)` for a retained domain import `domain_import_slot`.
+fn domain_import_arity(world: &DomainWorld, domain_import_slot: u32) -> Option<(usize, usize)> {
+    let img = world.image();
+    let imp = img.imports().get(domain_import_slot as usize)?;
+    let temen_ir::ImportShape::Func(ty_idx) = imp.shape else {
+        return None;
+    };
+    match img.types().get(ty_idx as usize) {
+        Some(temen_ir::TypeEntry::Func(ft)) => Some((ft.params.len(), ft.results.len())),
+        _ => None,
+    }
+}
+
 /// Shared bounce target resolver for both [`CoopPump::bounce`] and [`run_parallel_bounce`]
 /// (Invariant 15).
 fn resolve_bounce_exec(world: &DomainWorld, target: u32, io: &[i64]) -> Result<ExecState, Trap> {
@@ -8295,7 +8312,7 @@ fn resolve_bounce_exec(world: &DomainWorld, target: u32, io: &[i64]) -> Result<E
             .ok_or(Trap::IndirectCallType)?;
         let nparams = f.num_params as usize;
         let args = io.get(..nparams).ok_or(Trap::CapFault)?;
-        if unit_id == 0 {
+        if unit_id == 0 && !fn_table.is_linked() {
             ExecState::new_entry(code, func_idx, args)
         } else {
             ExecState::new_unit_entry(unit_code, unit_id, func_idx, args)
@@ -8313,6 +8330,10 @@ fn resolve_bounce_exec(world: &DomainWorld, target: u32, io: &[i64]) -> Result<E
 /// Shared bounce signature slot-count resolver for [`CoopPump::bounce_slots`] and
 /// [`crate::EmittedCall::bounce_slots`] (`#2688`, Invariant 15).
 pub(crate) fn resolve_bounce_slots(world: &DomainWorld, target: u32) -> Option<(u32, u32)> {
+    if target & PIC_IMPORT_BOUNCE_TAG != 0 {
+        let (p, r) = domain_import_arity(world, target & !PIC_IMPORT_BOUNCE_TAG)?;
+        return Some((p as u32, r as u32));
+    }
     let img = world.image();
     let code = img.code();
     if let Some(fn_table) = world.bytecode_fn_table() {
@@ -14704,6 +14725,11 @@ pub enum PumpStep {
 
 struct ProgramSlot {
     digest: [u8; 32],
+    /// `None` for unlinked monolithic modules (deduplicated by `digest`); `Some(domain_id)` for
+    /// Stage 4 PIC linked domains so sibling domains with distinct capabilities (`holds_jit`,
+    /// `import_sync`) or table sizes never alias each other's GOT / eligibility while threads
+    /// inside the same domain share one slot (compiled library `WebAssembly.Module`s stay shared).
+    domain_id: Option<temen_kernel::DomainId>,
     module_emit: Option<Option<crate::tierup::ProgramEmit>>,
 }
 
@@ -14784,7 +14810,18 @@ impl CoopPump {
     pub fn new_linked(
         prog: &crate::pic_link::LinkedProgram,
         args: &[i64],
+        cfg: RunConfig,
+    ) -> Result<CoopPump, Trap> {
+        Self::new_linked_with_tierup(prog, args, cfg, crate::tierup::TierUpConfig::default())
+    }
+
+    /// Construct a fresh embedder-pumped cooperative session over a Stage 4 compile-once PIC
+    /// [`crate::LinkedProgram`] with browser wasm-JIT tier-up (`#3515` Slice 2).
+    pub fn new_linked_with_tierup(
+        prog: &crate::pic_link::LinkedProgram,
+        args: &[i64],
         mut cfg: RunConfig,
+        tierup: crate::tierup::TierUpConfig,
     ) -> Result<CoopPump, Trap> {
         cfg.mode = RunMode::Cooperative;
         cfg.external_wake = true;
@@ -14795,7 +14832,7 @@ impl CoopPump {
             Some(entry_lib as u32),
             entry_func,
             args,
-            crate::tierup::TierUpConfig::default(),
+            tierup,
             false,
         )
     }
@@ -14828,6 +14865,7 @@ impl CoopPump {
             || tierup.root_fallback.is_some()
             || tierup.leaf.is_some()
             || tierup.modules.is_some()
+            || tierup.linked.is_some()
         {
             world.runtime.set_handoff(false);
         }
@@ -14841,6 +14879,10 @@ impl CoopPump {
                     .unwrap_or([0u8; 32])
             })
         };
+        let root_domain_id = world
+            .bytecode_fn_table()
+            .is_some_and(|t| t.is_linked())
+            .then_some(world.domain.id);
         let mut root_entry = CoopEntry::new(Arc::clone(&world), root_task, world.make_fuel_cell());
         let mut pump = CoopPump {
             root_world: world,
@@ -14852,6 +14894,7 @@ impl CoopPump {
             tierup,
             programs: vec![ProgramSlot {
                 digest: root_digest,
+                domain_id: root_domain_id,
                 module_emit: None,
             }],
             pending_tierup: None,
@@ -14916,7 +14959,8 @@ impl CoopPump {
         let has_tierup = !tierup.root.is_empty()
             || tierup.root_fallback.is_some()
             || tierup.leaf.is_some()
-            || tierup.modules.is_some();
+            || tierup.modules.is_some()
+            || tierup.linked.is_some();
         if has_tierup {
             // Serve handlers must run through `advance_serve_loop` so hot regions inside a
             // parent's handler surface `PumpStep::TierUp` on the parent's window (#744).
@@ -14981,6 +15025,10 @@ impl CoopPump {
                 .unwrap_or([0u8; 32])
         });
         drop(img);
+        let root_domain_id = world
+            .bytecode_fn_table()
+            .is_some_and(|t| t.is_linked())
+            .then_some(world.domain.id);
         let mut root_entry = CoopEntry::new(
             Arc::clone(&world),
             CarrierTask::new_root(&world, root_exec),
@@ -14996,6 +15044,7 @@ impl CoopPump {
             tierup,
             programs: vec![ProgramSlot {
                 digest: root_digest,
+                domain_id: root_domain_id,
                 module_emit: None,
             }],
             pending_tierup: None,
@@ -15006,6 +15055,41 @@ impl CoopPump {
         pump.attach_program(&mut root_entry, entry_func, args.to_vec(), true, false);
         pump.runnable.push_back(root_entry);
         Ok(pump)
+    }
+
+    fn register_linked_program_in(
+        programs: &mut Vec<ProgramSlot>,
+        digest: [u8; 32],
+        domain_id: temen_kernel::DomainId,
+        is_root: bool,
+    ) -> u32 {
+        if is_root {
+            if programs.is_empty() {
+                programs.push(ProgramSlot {
+                    digest,
+                    domain_id: Some(domain_id),
+                    module_emit: None,
+                });
+            } else {
+                programs[0].digest = digest;
+                programs[0].domain_id = Some(domain_id);
+            }
+            return 0;
+        }
+        if let Some(idx) = programs
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| (p.domain_id == Some(domain_id)).then_some(i))
+        {
+            return idx as u32;
+        }
+        let idx = programs.len() as u32;
+        programs.push(ProgramSlot {
+            digest,
+            domain_id: Some(domain_id),
+            module_emit: None,
+        });
+        idx
     }
 
     fn register_program_in(
@@ -15020,23 +15104,26 @@ impl CoopPump {
             if programs.is_empty() {
                 programs.push(ProgramSlot {
                     digest,
+                    domain_id: None,
                     module_emit: None,
                 });
             } else {
                 programs[0].digest = digest;
+                programs[0].domain_id = None;
             }
             return Some((0, digest, m));
         }
         if let Some(idx) = programs
             .iter()
             .enumerate()
-            .find_map(|(i, p)| (p.digest == digest).then_some(i))
+            .find_map(|(i, p)| (p.digest == digest && p.domain_id.is_none()).then_some(i))
         {
             return Some((idx as u32, digest, m));
         }
         let idx = programs.len() as u32;
         programs.push(ProgramSlot {
             digest,
+            domain_id: None,
             module_emit: None,
         });
         Some((idx, digest, m))
@@ -15073,6 +15160,59 @@ impl CoopPump {
         is_child_spawn: bool,
         allow_leaf: bool,
     ) {
+        // Stage 4 compile-once PIC `LinkedProgram` domain (root or §14 child, `#3515` Slice 2).
+        if let Some(fn_table) = entry.world.bytecode_fn_table().filter(|t| t.is_linked()) {
+            let digest = entry.world.module_digest.unwrap_or([0u8; 32]);
+            let mod_id =
+                Self::register_linked_program_in(programs, digest, entry.world.domain.id, is_root);
+            if entry.world.is_durable_run() {
+                return;
+            }
+            let Some(ref linked_emit) = tierup.linked else {
+                return;
+            };
+            let img = entry.world.image();
+            // Fail closed unless the domain's memory is directly addressable in engine linear
+            // memory (`one_span() && foreign_id().is_none()`): emitted PIC code reads both its
+            // SoftMMU PTE table and its linear-memory GOT from `env.memory`.
+            let mem_ok = img
+                .bytecode_mem
+                .as_ref()
+                .is_some_and(|bm| bm.one_span() && bm.foreign_id().is_none());
+            if !mem_ok {
+                return;
+            }
+            let slot = &mut programs[mod_id as usize];
+            let emit = slot
+                .module_emit
+                .get_or_insert_with(|| {
+                    let pb = entry.world.powerbox.lock_read();
+                    let import_sync = crate::tierup::import_sync_flags(
+                        &pb,
+                        entry.world.caps.as_ref(),
+                        img.imports(),
+                    );
+                    let holds_jit = pb
+                        .caps
+                        .live()
+                        .any(|(_, e)| matches!(e.kind, crate::powerbox::CapKind::Jit { .. }));
+                    drop(pb);
+                    linked_emit(&crate::tierup::LinkedOffer {
+                        module: mod_id,
+                        digest,
+                        fn_table: &fn_table,
+                        merged_imports: img.imports(),
+                        merged_types: img.types(),
+                        holds_jit,
+                        import_sync,
+                    })
+                })
+                .clone();
+            if let Some(emit) = emit.filter(|e| !e.is_empty()) {
+                entry.task.exec.set_tierup(mod_id, emit);
+            }
+            return;
+        }
         let prog = Self::register_program_in(programs, &entry.world, is_root);
         if entry.world.is_durable_run() {
             return;
@@ -15760,6 +15900,87 @@ impl CoopPump {
 
         if let Some(ref stats) = world.observe_stats {
             stats.add_bounce();
+        }
+        // Stage 4 PIC synchronous host-import bounce (`#3515` Slice 2): dispatch retained domain
+        // import `domain_import_slot` directly through `dispatch_cap_call` (Invariant 15).
+        if target & PIC_IMPORT_BOUNCE_TAG != 0 {
+            let domain_import_slot = target & !PIC_IMPORT_BOUNCE_TAG;
+            let mut tls_mut = tls;
+            let outcome = match domain_import_arity(&world, domain_import_slot) {
+                None => Err(Trap::CapFault),
+                Some((nparams, nresults)) => {
+                    if nparams > io.len() || nresults > io.len() {
+                        Err(Trap::CapFault)
+                    } else {
+                        let args: Vec<i64> = io[..nparams].to_vec();
+                        let mem_arc = world.guest_mem_arc();
+                        match crate::powerbox::dispatch_cap_call(
+                            &world,
+                            CarrierId(0),
+                            ctx,
+                            kind,
+                            0,
+                            temen_ir::CAP_IMPORT_TYPE_ID,
+                            domain_import_slot,
+                            &args,
+                            nresults as u8,
+                            &mut io[..nresults],
+                            &mut fuel,
+                            &mut tls_mut,
+                            false,
+                            mem_arc.as_deref(),
+                        ) {
+                            crate::powerbox::DispatchOutcome::Ready => Ok(Some(nresults)),
+                            crate::powerbox::DispatchOutcome::Trap(t) => Err(t),
+                            crate::powerbox::DispatchOutcome::Slow(slow) => match *slow {
+                                crate::powerbox::SlowDispatchOutcome::Result(res) => match res {
+                                    crate::CapResult::Ready0 => Ok(Some(0)),
+                                    crate::CapResult::Ready1(v) => {
+                                        if io.is_empty() {
+                                            Err(Trap::CapFault)
+                                        } else {
+                                            io[0] = v;
+                                            Ok(Some(1))
+                                        }
+                                    }
+                                    crate::CapResult::Ready2(a, b) => {
+                                        if io.len() < 2 {
+                                            Err(Trap::CapFault)
+                                        } else {
+                                            io[0] = a;
+                                            io[1] = b;
+                                            Ok(Some(2))
+                                        }
+                                    }
+                                    crate::CapResult::Kernel(CapOutcome::Ready(vals)) => {
+                                        if vals.len() > io.len() {
+                                            Err(Trap::CapFault)
+                                        } else {
+                                            io[..vals.len()].copy_from_slice(&vals);
+                                            Ok(Some(vals.len()))
+                                        }
+                                    }
+                                    crate::CapResult::Kernel(CapOutcome::Trap(t)) => Err(t),
+                                    _ => Err(Trap::CapFault),
+                                },
+                                _ => Err(Trap::CapFault),
+                            },
+                            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                            crate::powerbox::DispatchOutcome::InvokeJitFast { .. } => {
+                                Err(Trap::CapFault)
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(ref mut pj) = self.pending_jit {
+                pj.entry.fuel = fuel;
+                pj.entry.task.tls = tls_mut;
+            } else if let Some(ref mut pt) = self.pending_tierup {
+                pt.entry.fuel = fuel;
+                pt.entry.task.tls = tls_mut;
+            }
+            return outcome;
         }
         let bounce_exec = resolve_bounce_exec(&world, target, io)?;
 

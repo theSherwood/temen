@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**322 exports** in 38 families — 292 referenced from JS, 30 referenced by nothing, 69 behind a `cfg`.
+**335 exports** in 38 families — 305 referenced from JS, 30 referenced by nothing, 69 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -12,7 +12,7 @@
 | `bash` | 7 | 7 | 0 |
 | `callprof` | 4 | 4 | 4 |
 | `compat` | 1 | 1 | 0 |
-| `coop` | 79 | 73 | 0 |
+| `coop` | 92 | 86 | 0 |
 | `dap` | 8 | 8 | 0 |
 | `dealloc` | 1 | 1 | 0 |
 | `durable` | 4 | 4 | 0 |
@@ -144,6 +144,16 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_program_key`
 - `temen_coop_program_key_ptr`
 - `temen_coop_program_leaf`
+- `temen_coop_program_pic_count`
+- `temen_coop_program_pic_lib_fbase`
+- `temen_coop_program_pic_lib_got_ptr`
+- `temen_coop_program_pic_lib_key`
+- `temen_coop_program_pic_lib_nfuncs`
+- `temen_coop_program_pic_lib_wasm_len`
+- `temen_coop_program_pic_lib_wasm_ptr`
+- `temen_coop_program_pic_shims_len`
+- `temen_coop_program_pic_shims_ptr`
+- `temen_coop_program_pic_table_size`
 - `temen_coop_program_wasm_len`
 - `temen_coop_program_wasm_ptr`
 - `temen_coop_read` — *unreferenced*
@@ -168,6 +178,9 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_table_log2`
 - `temen_coop_task`
 - `temen_coop_tierup_mem`
+- `temen_coop_tierup_param_types_ptr`
+- `temen_coop_tierup_result_types_len`
+- `temen_coop_tierup_result_types_ptr`
 - `temen_coop_tierup_root`
 - `temen_coop_tierup_win_len` — *unreferenced*
 - `temen_coop_tierup_win_ptr`

@@ -8152,6 +8152,7 @@ block 0 (vx: i64) {
             },
             leaf: None,
             modules: None,
+            linked: None,
         };
         let mut pump =
             CoopPump::new_with_tierup(eng.clone(), 0, &[], cfg, tierup).expect("emitted pump");
@@ -8439,6 +8440,7 @@ block 0 () {
             root: Default::default(),
             leaf: Some(Arc::new(|o| o.module == 0 && o.parks)),
             modules: None,
+            linked: None,
         };
         let mut pump =
             CoopPump::new_with_tierup(leaf_eng.clone(), 0, &[], cfg, tierup).expect("root pump");
@@ -8585,6 +8587,7 @@ block 3 (vout: i64) {
             root: Default::default(),
             leaf: Some(Arc::new(|o| o.module == 1 && o.parks)),
             modules: None,
+            linked: None,
         };
         let mut pump =
             CoopPump::new_with_tierup(parent_eng, 0, &[], cfg, tierup).expect("multi pump");

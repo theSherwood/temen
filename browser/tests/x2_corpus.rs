@@ -488,6 +488,7 @@ fn x2_corpus_fork_join_in_a_call_propagates_tierup_from_bounce() {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -543,6 +544,7 @@ fn x2_corpus_tierup_and_jit_codegen_emitted_counts() {
                         },
                     })
                 })),
+                linked: None,
             },
             spill_words: 0,
             run: Arc::new(move |call| {
@@ -939,6 +941,7 @@ block 0 () {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -1092,6 +1095,7 @@ export 1 func "eval_run" 1
                 },
                 leaf: None,
                 modules: None,
+                linked: None,
             },
             spill_words: 0,
             run: Arc::new(move |call| {
@@ -1278,6 +1282,7 @@ block 2 (vpid: i64) {
                     },
                 })
             })),
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
@@ -1902,6 +1907,7 @@ block 2 (vn0: i32, vt: i32) {
             },
             leaf: None,
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| match call.target {
@@ -2021,6 +2027,7 @@ block 3 (vout: i64) {
                 },
                 leaf: None,
                 modules: None,
+                linked: None,
             },
             spill_words: 0,
             run: Arc::new(move |call| {
@@ -2177,6 +2184,7 @@ block 1 (v: i64) {
             root: ProgramEmit::default(),
             leaf: Some(Arc::new(|_| true)),
             modules: None,
+            linked: None,
         },
         spill_words: 0,
         run: Arc::new(move |call| {
