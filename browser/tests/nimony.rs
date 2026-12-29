@@ -311,8 +311,9 @@ fn the_committed_toolchain_decodes_and_holds_what_a_build_needs() {
         "nimony's library"
     );
     assert!(
-        at(&format!("{cache}config.nif")).is_some(),
-        "the frontend's options memo, without which a build checks every module again"
+        at(&format!("{cache}sysvq0asl.s.deps.nif"))
+            .is_some_and(|i| files[i].1.windows(11).any(|w| w == b"(optionkey ")),
+        "system's sem deps memo with its (optionkey ...), without which a build checks every module again"
     );
     assert!(
         at(&format!(
@@ -323,13 +324,33 @@ fn the_committed_toolchain_decodes_and_holds_what_a_build_needs() {
         "the card program's backend memo, without which its build lowers every module again"
     );
     // The plugins the library declares, built: `std/macros`' grammar declares parsegen and regex
-    // (#2049), `std/parfor`'s `||` is one (#2375). A program that reaches one would otherwise compile
-    // it first, minutes of build in the browser.
-    for plugin in ["parsegen", "regex", "parfor"] {
+    // (#2049), `std/parfor`'s `||<` is one (#2375). Upstream 0.6.5 names each plugin executable
+    // after its module suffix (`semos.pluginExePath`), so two same-named plugins cannot collide.
+    for (plugin, src) in [
+        ("parsegen", "src/nifler2/deps/parsegen.nim"),
+        ("regex", "lib/std/deps/regex.nim"),
+        ("parfor", "lib/std/deps/parfor.nim"),
+    ] {
+        let needle = format!(",{src}");
+        let stem = files
+            .iter()
+            .find_map(|(name, bytes)| {
+                let rest = name.strip_prefix(&cache)?;
+                if !rest.contains('/')
+                    && rest.ends_with(".p.nif")
+                    && bytes
+                        .windows(needle.len())
+                        .any(|w| w == needle.as_bytes())
+                {
+                    return rest.split('.').next();
+                }
+                None
+            })
+            .unwrap_or_else(|| panic!("the {plugin} plugin's .p.nif ({src})"));
         assert!(
-            at(&format!("{cache}{plugin}"))
+            at(&format!("{cache}{stem}"))
                 .is_some_and(|i| temen_encode::wire::is_module_blob(files[i].1)),
-            "the {plugin} plugin, built"
+            "the {plugin} plugin ({stem}), built"
         );
     }
     assert!(

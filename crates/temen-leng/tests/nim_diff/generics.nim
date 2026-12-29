@@ -12,7 +12,7 @@ type
 proc boxed[T](x: T): Box[T] = Box[T](val: x)
 proc get[T](b: Box[T]): T = b.val
 proc swapped[A, B](p: Pair[A, B]): Pair[B, A] = Pair[B, A](first: p.second, second: p.first)
-proc maxOf[T: SomeInteger](xs: openArray[T]): T =
+proc maxOf[T: SomeInteger and Comparable](xs: openArray[T]): T =
   result = xs[0]
   for x in xs:
     if x > result: result = x

@@ -36,10 +36,10 @@ toolchain itself; no build uses it.
 
 Applied to a COPY of the pinned sources at build time (`scripts/nim-toolchain.sh`), and to the
 submodule for the native build and then reverted (`scripts/ci/provision-nimony.sh`); the vendored
-`nimony/` submodule is never left modified. Against the submodule pin (4a965c9b). Drop it when
+`nimony/` submodule is never left modified. Against the submodule pin (fdd23d29). Drop it when
 upstream nimony has a Temen backend — it is written to be upstreamed as is.
 diff --git a/src/gear2/modnames.nim b/src/gear2/modnames.nim
-index 580e27ea..cc1bd779 100644
+index b5b9ed2a..79dc4016 100644
 --- a/src/gear2/modnames.nim
 +++ b/src/gear2/modnames.nim
 @@ -41,6 +41,7 @@ const
@@ -49,24 +49,24 @@ index 580e27ea..cc1bd779 100644
 +  BackendDirTemen* = "t"   ## `nimony t`
  
  proc moduleSuffix*(path: string; searchPaths: openArray[string]): string =
-   # `getCurrentDir`/`relativePath` are `.raises`, but the only reason they can
+   ## A file under a search path is named relative to the closest one and the
 diff --git a/src/nimony/deps.nim b/src/nimony/deps.nim
-index 32744dca..3afa63ee 100644
+index 4cef48ff..70bfb406 100644
 --- a/src/nimony/deps.nim
 +++ b/src/nimony/deps.nim
-@@ -82,6 +82,7 @@ proc backendTag(config: NifConfig): string =
+@@ -96,6 +96,7 @@ func backendTag(config: NifConfig): string =
    of backendNative: BackendDirNative
    of backendWasm: BackendDirWasm
    of backendJs: BackendDirJs
 +  of backendTemen: BackendDirTemen
  
- proc backendDirName(config: NifConfig; f: FilePair): string =
+ func backendDirName(config: NifConfig; f: FilePair): string =
    ## Name (relative to the nimcache) of the per-main-module directory that
-@@ -149,6 +150,21 @@ proc jsFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
+@@ -175,6 +176,21 @@ func jsFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
    else:
      base / baseName.addFileExt("js")
  
-+proc temenFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
++func temenFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
 +  ## temen-link's whole-program output; the naming rules of `exeFile`
 +  ## (`--out`/`--outdir` overrides, else nimcache) with a fixed `.temen` ext.
 +  let baseName = f.nimFile.splitFile.name
@@ -81,18 +81,18 @@ index 32744dca..3afa63ee 100644
 +  else:
 +    base / baseName.addFileExt("temen")
 +
- proc genFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
+ func genFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
    case config.backend
    of backendC: config.cFile(f, backendDir)
-@@ -156,6 +172,7 @@ proc genFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
+@@ -182,6 +198,7 @@ func genFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
    of backendNative: config.asmFile(f, backendDir)
    of backendWasm: config.lengcFile(f, backendDir)  # jorogumo `w` reads Leng directly
    of backendJs: config.lengcFile(f, backendDir)    # jorogumo `j` reads the same file
 +  of backendTemen: config.lengcFile(f, backendDir)  # so does temen-link
- proc objFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
+ func objFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
    let base = if backendDir.len > 0: config.nifcachePath / backendDir else: config.nifcachePath
    base / f.modname & ".o"
-@@ -1157,6 +1174,11 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: string; passC,
+@@ -1406,6 +1423,11 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
      let wholeProgTool = "jorogumo"
      var webRenderer = "j"
      if wasm: webRenderer = "w"
@@ -103,8 +103,8 @@ index 32744dca..3afa63ee 100644
 +    let temen = c.config.backend == backendTemen
      let useOptimizer = c.config.optLevel in {optSpeed, optSize}
      let native = c.config.backend == backendNative
-     # A native program that uses the `.compile`/`{.build…}` pragma (in ANY module)
-@@ -1197,6 +1219,17 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: string; passC,
+     # A native program that uses the `.compile`/`{.build…}` pragma (in any module)
+@@ -1450,6 +1472,17 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
          b.withTree "input":
            b.addIntLit 0
            b.addIntLit 0
@@ -122,7 +122,7 @@ index 32744dca..3afa63ee 100644
      elif native:
        # Native backend: arkham (Leng -> typed asm-NIF) replaces lengc. Output is
        # passed as the single token `-o:<path>` (the colon form; `addFilename`
-@@ -1545,6 +1578,22 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: string; passC,
+@@ -1876,6 +1909,22 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
                b.addStrLit c.config.wasmFile(c.rootNode.files[0], backend)
              else:
                b.addStrLit c.config.jsFile(c.rootNode.files[0], backend)
@@ -145,16 +145,16 @@ index 32744dca..3afa63ee 100644
        elif customLinkerName.len > 0 or (not native and not nativeSysLink):
          # Manifest-based link. The plain C/LLVM backend links through the default
          # `link` command (== `niflink`); a `{.bundle.}` module overrides it with
-@@ -1682,7 +1731,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: string; passC,
+@@ -2013,7 +2062,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
        # source) don't depend on the user's project. A plain native build has no
        # such TUs (arkham/nifasm go straight to machine code); only a native build
        # that uses the `.compile` pragma (`nativeSysLink`) compiles them.
 -      if (not native) or nativeSysLink:
 +      if (not native and not temen) or nativeSysLink:
          for cfile in c.toBuild:
-           let obj = sharedObjFile(cfile, ccKey)
+           let obj = sharedObjFile(c.config, cfile, ccKey)
            if not objFiles.containsOrIncl(obj):
-@@ -1706,7 +1755,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: string; passC,
+@@ -2040,7 +2089,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
                  discard
  
        for i, v in pairs c.nodes:
@@ -163,7 +163,7 @@ index 32744dca..3afa63ee 100644
            let obj = c.config.objFile(v.files[0], backend)
            if not objFiles.containsOrIncl(obj):
              b.withTree "do":
-@@ -1744,7 +1793,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: string; passC,
+@@ -2078,7 +2127,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
          else:
            lengcInput = c.config.lengcFile(v.files[0], backend)
  
@@ -172,7 +172,7 @@ index 32744dca..3afa63ee 100644
            discard  # no per-module codegen: the single whole-program node
                     # (see "Link executable" above) consumes the .c.nif
          elif native:
-@@ -2052,7 +2101,12 @@ proc addBackendKey(b: var Builder; c: DepContext; passC, passL: string) =
+@@ -2431,7 +2480,12 @@ proc addBackendKey(b: var Builder; c: DepContext; passC, passL: string) =
        b.addStrLit c.config.linker
      b.withTree "passc":
        b.addStrLit passC
@@ -186,7 +186,32 @@ index 32744dca..3afa63ee 100644
      b.withTree "passl":
        b.addStrLit passL
      if c.config.layoutFile.len > 0:
-@@ -2433,13 +2487,23 @@ proc buildGraph*(config: sink NifConfig; project: string;
+@@ -2801,9 +2855,13 @@ proc buildGraph*(config: sink NifConfig; project: string;
+       quoteShell(cfgNif)
+     parseNifConfig cfgNif, config
+ 
+-  if config.stdcachePath.len == 0 and (cmd != DoDoc or config.stdcacheRoot.len > 0):
++  if config.stdcachePath.len == 0 and
++      ((cmd != DoDoc and not config.isDefined("temen")) or config.stdcacheRoot.len > 0):
+     # Without `--stdcache`, `nimony doc` keeps everything in its own nimcache:
+     # its `.pc.nif`/`.sc.nif` carry the comments, which no other build wants.
++    # Temen builds (`nimony t` and `nimony c -d:temen`) likewise keep every
++    # artifact in `nimcache/` so the self-hosted lane and browser bundle stay
++    # self-contained without an external shared cache or `lockf`.
+     config.stdcachePath = stdCacheDir(config, moduleFlags)
+   if config.stdcachePath.len > 0:
+     onRaiseQuit createDir(path(config.stdcachePath))
+@@ -2880,7 +2938,8 @@ proc buildGraph*(config: sink NifConfig; project: string;
+     c = initDepContext(config, project, true, forceRebuild, moduleFlags, cmd)
+     let backend = c.config.nifcachePath / c.config.backendDirName(c.rootNode.files[0])
+     onRaiseQuit createDir(path(backend))
+-    onRaiseQuit createDir(path(sharedObjDir(c.config)))
++    if c.config.backend != backendTemen:
++      onRaiseQuit createDir(path(sharedObjDir(c.config)))
+     if c.hasStdNodes:
+       onRaiseQuit createDir(path(c.config.stdBackendDir))
+       exec stdCommand & progArg(flags, 51, 100, closes = false) &
+@@ -2894,13 +2953,23 @@ proc buildGraph*(config: sink NifConfig; project: string;
        exeOutPath = c.config.wasmFile(c.rootNode.files[0], c.config.backendDirName(c.rootNode.files[0]))
      elif c.config.backend == backendJs:
        exeOutPath = c.config.jsFile(c.rootNode.files[0], c.config.backendDirName(c.rootNode.files[0]))
@@ -208,10 +233,10 @@ index 32744dca..3afa63ee 100644
 +    let rerun = backendChanged and
 +      (c.config.backend != backendTemen or semos.fileExists(beMemoFile))
 +    execBackend nifmakeBase & (if rerun: " --rerun" else: "") &
-         jobsArg(config) & " run " & progArg(flags, 50, 100) & quoteShell(buildFinalFilename),
+         jobsArg(config) & " run " & progArg(flags, 51, 100) & quoteShell(buildFinalFilename),
        beMemoFile, beMemo, backendChanged
  
-@@ -2490,5 +2554,13 @@ proc buildGraph*(config: sink NifConfig; project: string;
+@@ -2961,6 +3030,14 @@ proc buildGraph*(config: sink NifConfig; project: string;
          # around it — node runs the file as it stands.
          exec "node " &
               quoteShell(c.config.jsFile(c.rootNode.files[0], backend)) & executableArgs
@@ -219,14 +244,15 @@ index 32744dca..3afa63ee 100644
 +        # A Temen module runs under a Temen host (`temen-run`), not natively. A
 +        # nimony that runs on one runs it as a native nimony runs its executable.
 +        when defined(temen):
-+          exec c.config.temenFile(c.rootNode.files[0], backend) & executableArgs
++          exec quoteShell(onRaiseQuit(absolutePath(c.config.temenFile(c.rootNode.files[0], backend)))) & executableArgs
 +        else:
 +          quit "nimony t -r: run " & c.config.temenFile(c.rootNode.files[0], backend) &
 +               " under a Temen host"
        else:
-         exec c.config.exeFile(c.rootNode.files[0], backend) & executableArgs
+         # absolute: a bare `--out:name` is no path to the shell
+         exec quoteShell(onRaiseQuit(absolutePath(c.config.exeFile(c.rootNode.files[0], backend)))) & executableArgs
 diff --git a/src/nimony/macro_plugin.nim b/src/nimony/macro_plugin.nim
-index 36ba3047..3156ae76 100644
+index 6b81d92d..b6ca46c7 100644
 --- a/src/nimony/macro_plugin.nim
 +++ b/src/nimony/macro_plugin.nim
 @@ -12,12 +12,12 @@ import std/[syncio, os, osproc, tables, hashes, assertions, strutils]
@@ -235,36 +261,26 @@ index 36ba3047..3156ae76 100644
  
 -import ".." / lib / [nifpools, bitabs, nifindexes, symparser]
 +import ".." / lib / [nifpools, bitabs, nifindexes, symparser, tooldirs]
- import ".." / lib / nifreader
+ import ".." / lib / [nifreader, nifchecksums]
  from ".." / lib / nifcoreparse import parse
  import ".." / models / [tags]
  import nimony_model, decls, programs
--from semos import shellArgs
-+from semos import shellArgs, hostBackend
+-from semos import shellArgs, hostExeName, hostBuildArgs, stdcacheArg, writeFileIfChanged
++from semos import shellArgs, hostExeName, hostBuildArgs, hostBackend, nimonyDir, stdcacheArg, writeFileIfChanged
+ from ".." / lengc / mangler import mangleToC
  
  type
-   MacroPlugin* = object
-@@ -277,7 +277,9 @@ proc macroFileStem(macroSym: SymId): string =
-       result.add '_'
- 
- proc getMacroPluginPath*(nifcachePath: string; macroSym: SymId): string =
--  result = nifcachePath / macroFileStem(macroSym)
-+  # With an extension: a `t` build's `-o:` adds `.temen` to a path that has
-+  # none (`deps.temenFile`), and the plugin would not be where this looks.
-+  result = nifcachePath / macroFileStem(macroSym) & ".plugin"
-   when defined(windows):
-     result.add ".exe"
- 
-@@ -291,7 +293,7 @@ proc macroPluginExists*(nifcachePath: string; macroSym: SymId): bool =
+@@ -306,7 +306,8 @@ proc findMacroPluginPath*(nifcachePath, stdcachePath: string;
  
  proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymId;
                           info: NifLineInfo;
--                         hostCommandLineArgs: string): string =
-+                         commandLineArgs, hostCommandLineArgs: string): string =
+-                         hostCommandLineArgs: seq[string]; stdcacheRoot: string): string =
++                         commandLineArgs, hostCommandLineArgs: seq[string];
++                         stdcacheRoot: string): string =
    ## Build the plugin module straight from NIF (no Nim text round-trip), write
    ## it as a `.p.nif`, and have Nimony compile it through `s` (the NIF-input
    ## entry point — same one CTFE uses in `semos.runEval`).
-@@ -310,7 +312,16 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
+@@ -325,7 +326,14 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
    # target triple (`parseCommonOption` decides what a compile-time-eval
    # process may see). The `macro_*` prefix keeps it out of any target-side
    # artifact collection.
@@ -272,17 +288,15 @@ index 36ba3047..3156ae76 100644
 +  #
 +  # The cache is isolated only for that difference. A build without one (no
 +  # target triple: a build for the platform the compiler runs on, as a native
-+  # `c` build is, and a `t` build on Temen) builds the plugin as compile-time
-+  # evaluation builds its program
-+  # (`semos.runProgram`): in the outer cache, with the outer command line, so
-+  # nifmake's per-command signatures match and the library the outer build
-+  # compiled is reused rather than compiled again.
++  # `c` build is, and a `t` build on Temen) builds the plugin in the outer
++  # cache, with the outer command line, so the library the outer build compiled
++  # is reused rather than compiled again.
 +  let shared = hostCommandLineArgs == commandLineArgs
 +  let pluginCache = if shared: nifcachePath else: nifcachePath / pluginBaseName & ".host"
    try:
      createDir path(pluginCache)
    except:
-@@ -328,9 +339,15 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
+@@ -344,9 +352,15 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
    # `nimony s` opens `<progfile>.p.deps.nif` unconditionally — write an empty
    # `(stmts)` (the plugin module has no external NIF dependencies of its own,
    # only stdlib imports which Nimony discovers via its normal search path).
@@ -298,21 +312,23 @@ index 36ba3047..3156ae76 100644
    deps.addParRi()
    try:
      writeFile(depsFile, toString(deps, true))
-@@ -338,7 +355,9 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
+@@ -354,8 +368,10 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
      echo "Macro plugin: failed to write ", depsFile
      return ""
  
 -  let nimonyExe = getAppDir() / "nimony"
+-  let srcLibPath = getAppDir().parentDir() / "src" / "lib"
 +  # `findTool`, as `semos` finds nimony: on Temen `getAppDir()` is empty, and a
 +  # bare `nimony` is not a command there.
 +  let nimonyExe = findTool("nimony")
-   let srcLibPath = getAppDir().parentDir() / "src" / "lib"
- 
-   # Pre-populate the isolated plugin cache with a HOST-bits stdlib. `nimony s`
-@@ -349,21 +368,22 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
-   # closure the plugin needs (incl. the NimNode/NIF-reader machinery). The
-   # native link of this setup may fail (harmless — we only need the `.s.nif`/
-   # `.c.nif`), and `nimony c` is incremental so repeat calls are cheap.
++  let srcLibPath = nimonyDir() / "src" / "lib"
+   # A macro plugin is a host program, not part of the target. Build it with
+   # the native backend wherever the host supports it: that skips the C compiler
+   # round-trip and makes it libc-free even when the outer target is not.
+@@ -369,22 +385,23 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
+   # `emitImportStdMacros`); compiling those pulls in the whole host-bits stdlib
+   # closure the plugin needs (incl. the NimNode/NIF-reader machinery).
+   # `nimony c` is incremental so repeat calls are cheap.
 -  let setupFile = pluginCache / "macro_setup.nim"
 -  try:
 -    writeFile(setupFile, "import std/[syncio, macros]\n")
@@ -320,11 +336,12 @@ index 36ba3047..3156ae76 100644
 -    echo "Macro plugin: failed to write ", setupFile
 -    return ""
 -  let setupCmd = quoteShell(nimonyExe) & shellArgs(hostCommandLineArgs) &
+-                 backendArgs &
 -                 " --path:" & quoteShell(srcLibPath) &
 -                 " --nimcache:" & quoteShell(pluginCache) &
 -                 " c " & quoteShell(setupFile)
 -  try:
--    discard execCmdEx(setupCmd)   # ignore exit: a failed native link still leaves the .s.nif/.c.nif
+-    discard execCmdEx(setupCmd)   # ignore exit: a failed link still leaves the .s.nif/.c.nif
 -  except:
 -    echo "Macro plugin: failed to setup host stdlib: ", setupCmd
 -    return ""
@@ -336,31 +353,32 @@ index 36ba3047..3156ae76 100644
 +      echo "Macro plugin: failed to write ", setupFile
 +      return ""
 +    let setupCmd = quoteShell(nimonyExe) & shellArgs(hostCommandLineArgs) &
++                   backendArgs &
 +                   " --path:" & quoteShell(srcLibPath) &
 +                   " --nimcache:" & quoteShell(pluginCache) &
 +                   " " & hostBackend & " " & quoteShell(setupFile)
 +    try:
-+      discard execCmdEx(setupCmd)   # ignore exit: a failed native link still leaves the .s.nif/.c.nif
++      discard execCmdEx(setupCmd)   # ignore exit: a failed link still leaves the .s.nif/.c.nif
 +    except:
 +      echo "Macro plugin: failed to setup host stdlib: ", setupCmd
 +      return ""
  
    # Forward `--nimcache:` so the sub-compile reads the `.p.deps.nif` from the
    # same per-worker directory we wrote it to. Without this, `nimony s` falls
-@@ -378,7 +398,7 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
-   # nimsem (currently paused waiting on this exec) still has it mmap'd.
-   # Same rationale as `semos.runProgram` / `semos.prepareEval`.
+@@ -400,7 +417,7 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
+   # Same rationale as `semos.runProgram`.
    let cmd = quoteShell(nimonyExe) & shellArgs(hostCommandLineArgs) &
+             backendArgs &
 -            " --path:" & quoteShell(srcLibPath) &
 +            (if shared: "" else: " --path:" & quoteShell(srcLibPath)) &
              " --nimcache:" & quoteShell(pluginCache) &
              " -o:" & quoteShell(exePath) &
              " s " & quoteShell(progfile)
 diff --git a/src/nimony/nifconfig.nim b/src/nimony/nifconfig.nim
-index dfcc7c41..85046a23 100644
+index 7f693f8d..c34a4bdd 100644
 --- a/src/nimony/nifconfig.nim
 +++ b/src/nimony/nifconfig.nim
-@@ -106,6 +106,7 @@ type
+@@ -118,6 +118,7 @@ type
      backendNative = "native"  # C-free: Leng -> arkham -> nifasm (static, libc-free)
      backendWasm = "wasm"      # C-free: Leng -> `jorogumo w` (whole-program .wasm, no linker)
      backendJs = "js"          # C-free: Leng -> `jorogumo j` (whole-program .js, no linker)
@@ -369,10 +387,10 @@ index dfcc7c41..85046a23 100644
    OptLevel* = enum
      optDebug   # default: -O1 (debug-friendly but avoids dumb codegen)
 diff --git a/src/nimony/nimony.nim b/src/nimony/nimony.nim
-index 409d3f41..559b14a1 100644
+index 3de5d53c..8d5c55d1 100644
 --- a/src/nimony/nimony.nim
 +++ b/src/nimony/nimony.nim
-@@ -171,9 +171,22 @@ proc dispatchBasicCommand(key: string; config: var NifConfig): Command =
+@@ -196,9 +196,22 @@ proc dispatchBasicCommand(key: string; config: var NifConfig): Command =
      # as for wasm: the two backends share one 32-bit freestanding model.
      config.backend = backendJs
      FullProject
@@ -381,7 +399,7 @@ index 409d3f41..559b14a1 100644
 +    # temen-link writes one whole-program Temen module (no C compiler, no
 +    # linker). The target CPU/OS are the C backend's; the platform is a Temen
 +    # host's, which the program sees as `defined(temen)` (the backendTemen
-+    # block in handleCmdLine).
++    # block in compileProgram).
 +    config.backend = backendTemen
 +    FullProject
    of "check":
@@ -395,52 +413,77 @@ index 409d3f41..559b14a1 100644
      SemCheckNif
    of "doc":
      DocProject
-@@ -419,6 +432,13 @@ proc compileProgram(c: var CmdOptions) =
-     discard c.config.setTargetOS("standalone")
-     c.config.bits = 32
-     c.commandLineArgs.add " --cpu:wasm32 --os:standalone --bits:32"
+@@ -458,6 +471,14 @@ proc compileProgram(c: var CmdOptions) =
+     c.commandLineArgs.add "--cpu:wasm32"
+     c.commandLineArgs.add "--os:standalone"
+     c.commandLineArgs.add "--bits:32"
 +  if c.config.backend == backendTemen:
 +    # A program built for Temen runs under a Temen host, whatever its target
 +    # CPU/OS (the C backend's), and sees `defined(temen)`. The compiler relies
 +    # on it: built for Temen, it builds the programs it runs itself for Temen
 +    # too (`semos.hostBackend`).
 +    c.config.addDefine "temen"
-+    c.commandLineArgs.add " --define:temen"
++    c.commandLineArgs.add "--define:temen"
++    c.hostCommandLineArgs.add "--define:temen"
    let nativeBackend = c.config.backend == backendNative
    if c.config.isDefined("illumos") and (nativeBackend or c.config.isDefined("nimNoLibc")):
      quit "illumos requires libc; use the C backend without -d:nimNoLibc"
 diff --git a/src/nimony/semdecls.nim b/src/nimony/semdecls.nim
-index 76a8ace4..d6da0fcf 100644
+index 925188d1..d20e2039 100644
 --- a/src/nimony/semdecls.nim
 +++ b/src/nimony/semdecls.nim
-@@ -1387,7 +1387,7 @@ proc semProcImpl(c: var SemContext; dest: var TokenBuf; it: var Item; kind: SymK
-   if kind == MacroY and pass == checkBody:
+@@ -1985,7 +1985,7 @@ proc semProcImpl(c: var SemContext; dest: var TokenBuf; it: var Item; kind: SymK
+   elif kind == MacroY and pass == checkBody:
      let macroDecl = cursorAt(dest, declStart)
      let macroBinPath = compileMacroPlugin(c.g.config.nifcachePath, macroDecl, symId, info,
--                                          c.hostCommandLineArgs)
-+                                          c.commandLineArgs, c.hostCommandLineArgs)
+-                                          c.hostCommandLineArgs, c.g.config.stdcacheRoot)
++                                          c.commandLineArgs, c.hostCommandLineArgs, c.g.config.stdcacheRoot)
      if macroBinPath.len > 0:
        c.compiledMacros[symId] = macroBinPath
  
 diff --git a/src/nimony/semos.nim b/src/nimony/semos.nim
-index 866c5d56..9c3b1a51 100644
+index f316587b..dcc530c0 100644
 --- a/src/nimony/semos.nim
 +++ b/src/nimony/semos.nim
-@@ -28,6 +28,12 @@ import nimony_model, symtabs, builtintypes, decls, asthelpers,
+@@ -28,7 +28,13 @@ import nimony_model, symtabs, builtintypes, decls, asthelpers,
  
  import ".." / gear2 / modnames
  
+-proc nimonyDir(): string =
 +const hostBackend* = when defined(temen): "t" else: "c"
 +  ## The command that builds a program this compiler runs itself (its
 +  ## compile-time evaluator's helpers, its plugins): the backend of the
 +  ## platform the compiler was built for. Under a Temen host that is the Temen
 +  ## backend: there is no C compiler, and only Temen modules run.
 +
- proc nimonyDir(): string =
++proc nimonyDir*(): string =
    ## The project root for stdlib resolution. `bin*` (not just `bin`) is
    ## matched so the boot bootstrap can stage toolchains under sibling
-@@ -544,7 +550,7 @@ proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string) =
-   var cmd = pluginCompileCmd(config, cacheDir)
+   ## directories like `bin0`, `bin1`, `bin2` and still find `lib/` next to
+@@ -210,7 +216,9 @@ func shellArgs*(args: openArray[string]): string =
+ ## target, and Android's loader does not run what it builds for Linux
+ ## (nim-lang/nimony#3237), so an Android host takes the C backend too.
+ const HostNativeBackend =
+-  when defined(android):
++  when defined(temen):
++    false
++  elif defined(android):
+     false
+   elif defined(linux):
+     defined(amd64) or defined(arm64)
+@@ -228,7 +236,9 @@ func hostExeName*(path: string): string =
+   ## compile-time evaluator -- whatever the target is. The `.exe` is appended,
+   ## not substituted, so a stem with dots (`x.p`) keeps them; nifasm's PE
+   ## writer, which forces `.exe`, then writes the same file.
+-  when defined(windows): path & ".exe" else: path
++  when defined(temen): path & ".temen"
++  elif defined(windows): path & ".exe"
++  else: path
+ 
+ const HostBuildArg = " --noargsfile"
+   ## Every build of a host program -- a compile-time evaluator, a macro
+@@ -822,7 +832,7 @@ proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string; depFile =
+     cmd.add quoteShell(depFile)
    cmd.add " -o:"
    cmd.add quoteShell(staging)
 -  cmd.add " c "
@@ -448,25 +491,36 @@ index 866c5d56..9c3b1a51 100644
    cmd.add quoteShell(nf)
    exec cmd
    if not vfsMoveInto(staging, exefile):
-@@ -851,7 +857,11 @@ proc runProgram(file: string; nimcachePath: string; usedModules: HashSet[string]
-   if result.exitCode != 0: return
- 
+@@ -1124,7 +1134,8 @@ proc runProgram(file: string; nimcachePath, stdcachePath, stdcacheRoot: string;
+   # no `nimony.args` at all (`HostBuildArg`): `commandLineArgs` carries what
+   # the file said, and for a cross-OS target the file's target would win.
    let modname = extractModuleSuffix(file)
--  let exe = nimcachePath / BackendDirC / modname / splitFile(file).name.addFileExt(ExeExt)
-+  # Where `nimony s` put the program: its backend's output for the main module.
-+  let exe = when defined(temen):
-+      nimcachePath / BackendDirTemen / modname / splitFile(file).name.addFileExt("temen")
-+    else:
-+      nimcachePath / BackendDirC / modname / splitFile(file).name.addFileExt(ExeExt)
-   # The child may start in `sourceDir`; keep the exe path absolute so it
-   # still resolves against the outer compile's cwd, not the module dir.
-   var exeToRun = exe
-@@ -880,7 +890,7 @@ proc buildWriteNifModule(c: var SemContext): string =
-   let nimonyExe = findTool("nimony")
-   let cmd = quoteShell(nimonyExe) & shellArgs(c.commandLineArgs) &
-     " --nimcache:" & quoteShell(c.g.config.nifcachePath) &
--    " c " & quoteShell(stdlibFile("std/writenif.nim"))
-+    " " & hostBackend & " " & quoteShell(stdlibFile("std/writenif.nim"))
+-  let backendDir = if native: BackendDirNative else: BackendDirC
++  let backendDir = when defined(temen): BackendDirTemen
++                   else: (if native: BackendDirNative else: BackendDirC)
+   let exe = nimcachePath / backendDir / modname / exeName
+   var exeAbs = ""
    try:
-     let (output, exitCode) = execCmdEx(cmd)
-     result = if exitCode != 0: output else: ""
+@@ -1165,6 +1177,8 @@ func evalCacheDir*(c: SemContext): string =
+   ## building too: two modules evaluating at once both hexed a module they
+   ## import, into the same `.x.nif`. Here only this module's nimsem writes,
+   ## and it evaluates one expression at a time.
++  if c.g.config.stdcachePath.len == 0:
++    return c.g.config.nifcachePath
+   c.g.config.nifcachePath / c.thisModuleSuffix & ".eval"
+ 
+ proc runEval*(c: var SemContext; dest: var TokenBuf; srcName: string; src: TokenBuf;
+diff --git a/lib/std/system/pow5.nim b/lib/std/system/pow5.nim
+index 6a8047e1..6a8047e1 100644
+--- a/lib/std/system/pow5.nim
++++ b/lib/std/system/pow5.nim
+@@ -42,7 +42,8 @@ when defined(nimNativeBackend) and defined(amd64):
+     {.cast(noSideEffect).}:
+       result = fullMulAsm(a, b, cast[MulWords](addr hi))
+ elif sizeof(int) == 8 and (defined(gcc) or defined(clang)) and
+-    not defined(nimNativeBackend) and not defined(nimLlvmBackend):
++    not defined(nimNativeBackend) and not defined(nimLlvmBackend) and
++    not defined(temen):
+   # GCC does not turn the portable version into one `mul`. The LLVM backend drops
+   # an `emit` of C without an error, so it must not get here.
+   func fullMul(a, b: uint64; hi: var uint64): uint64 {.inline.} =

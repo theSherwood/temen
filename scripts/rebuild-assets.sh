@@ -274,7 +274,7 @@ const atCompileTime = prelude("prebuilt")
 
 proc squares(n: int): int =
   var s = newSeq[int](n)
-  for i in `||`(0, n - 1, workload = CpuBound):
+  for i in `||<`(0, n, workload = CpuBound):
     s[i] = i * i
   result = 0
   for x in s: result += x

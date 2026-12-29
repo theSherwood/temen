@@ -340,14 +340,7 @@ pub(crate) struct FnPtrSig {
     /// True if this proctype returns an aggregate by sret — `params[0]` is then the `$sret` pointer
     /// and `results` is empty. Such a call must flow to an aggregate destination (`call_sret`).
     sret: bool,
-    /// True if the last param is a closure's env ([`CLOSURE_ENV`]): this is a closure's function,
-    /// and a call through it goes through its dispatcher ([`Translator::closure_dispatch`]).
-    env: bool,
 }
-
-/// The env param nimony appends to a closure's function (`ClosureEnvParamName` in
-/// `hexer/closuretypes.nim`): a compiler-made name no program can declare.
-const CLOSURE_ENV: &str = "`ep.0";
 
 /// What a computed lvalue address points at — a scalar (with load/store width) or a named
 /// aggregate (whose fields/elements are reached by further `dot`/`at`).
@@ -525,16 +518,6 @@ pub(crate) struct Translator {
     /// Filled while proc bodies are translated, because only there is an atom known to be a value
     /// rather than a pragma's or a suffix's spelling; nothing is placed after it, so no global moves.
     cstr_pool: RefCell<Vec<u8>>,
-    /// **Closure-call dispatchers** (#2611): one per closure function type a call goes through, in
-    /// function-index order after the unit's procs, and [`assemble`](Self::assemble)d after them.
-    ///
-    /// A closure whose env is nil holds a plain proc, which takes no env: nimony converts a proc to
-    /// a closure by casting it beside a nil env, and compiles a closure that captures nothing as a
-    /// plain proc. Its own `env == nil` dispatch calls such a function without the env, but a call
-    /// through a closure-typed field or global passes the env whatever the function is, which C
-    /// ignores and `call.dyn` does not. So every call through a closure's function type calls its
-    /// dispatcher, which chooses as nimony's dispatch does: without the env when it is nil.
-    closure_dispatch: RefCell<Vec<FnPtrSig>>,
     /// **Link-unit mode.** When true, the module is emitted as a relocatable link unit (`.temeno`
     /// shape): a global's address is a `data.self <off>` the linker rewrites, and one zero-filled
     /// `data` segment covers `[16, globals_top)` so the linker reserves and relocates the whole
@@ -711,7 +694,6 @@ impl Translator {
             funcref_inits: Vec::new(),
             globals_top: 16,
             cstr_pool: RefCell::default(),
-            closure_dispatch: RefCell::default(),
             link_mode: false,
             globals: HashMap::default(),
             unsigned_globals: HashSet::default(),
@@ -807,17 +789,6 @@ impl Translator {
         Ok(off)
     }
 
-    /// The function index of the dispatcher for calls through closure function type `sig`
-    /// ([`closure_dispatch`](Self::closure_dispatch)).
-    fn closure_dispatcher(&self, sig: &FnPtrSig) -> u32 {
-        let mut d = self.closure_dispatch.borrow_mut();
-        let k = d.iter().position(|s| s == sig).unwrap_or_else(|| {
-            d.push(sig.clone());
-            d.len() - 1
-        });
-        (self.procs.len() + k) as u32
-    }
-
     /// Assemble the final module text: `memory` (if used) + `import` declarations + the globals
     /// `data` segment (relocatable; addressed via `data.self`) + funcs. The emitted module is a
     /// **link unit** whenever it has globals — its `data.self`/imports resolve at `link` time (a
@@ -899,52 +870,6 @@ impl Translator {
             ));
         }
         out.push_str(&funcs);
-        // The closure-call dispatchers, after the procs: `$sp`, the funcref, and the call's args
-        // with the env last. A nil env's function is a plain proc, called without it (block 1).
-        for sig in self.closure_dispatch.borrow().iter() {
-            let tys: Vec<&str> = ["i64", "i32"]
-                .into_iter()
-                .chain(sig.params.iter().map(|t| prefix(*t)))
-                .collect();
-            let n = tys.len();
-            let vs = |r: std::ops::Range<usize>| r.map(|i| format!("v{i}")).collect::<Vec<_>>();
-            let params: Vec<String> = tys
-                .iter()
-                .enumerate()
-                .map(|(i, t)| format!("v{i}: {t}"))
-                .collect();
-            let params = params.join(", ");
-            let all = vs(0..n).join(", ");
-            let rtys: Vec<&str> = sig.results.iter().map(|t| prefix(*t)).collect();
-            let (bind, ret) = match rtys.len() {
-                0 => (String::new(), "return".to_string()),
-                _ => (format!("v{n} = "), format!("return v{n}")),
-            };
-            // One arm: `call.dyn` through the funcref, passing `$sp` and the args below `upto`.
-            let arm = |upto: usize| {
-                let ptys: Vec<&str> = std::iter::once("i64")
-                    .chain(tys[2..upto].iter().copied())
-                    .collect();
-                let args: Vec<String> = std::iter::once("v0".to_string())
-                    .chain(vs(2..upto))
-                    .collect();
-                format!(
-                    "  {bind}call.dyn ({}) -> ({}) v1 ({})\n  {ret}\n  }}\n",
-                    ptys.join(", "),
-                    rtys.join(", "),
-                    args.join(", ")
-                )
-            };
-            out.push_str(&format!(
-                "func ({}) -> ({}) {{\nblock 0 ({params}) {{\n  v{n} = i64.const 0\n  v{c} = i64.eq v{e} v{n}\n  br_if v{c} 1({all}) 2({all})\n  }}\nblock 1 ({params}) {{\n{}block 2 ({params}) {{\n{}}}\n",
-                tys.join(", "),
-                rtys.join(", "),
-                arm(n - 1),
-                arm(n),
-                c = n + 1,
-                e = n - 1,
-            ));
-        }
         out
     }
 
@@ -2001,13 +1926,11 @@ impl Translator {
             .position(|n| n.tag() == Some("params"))
             .ok_or_else(|| LengError::Malformed("proctype needs (params …)".into()))?;
         let mut params = Vec::new();
-        let mut env = false;
         for prm in a[pi].args() {
             if prm.tag() == Some("param") {
                 let pa = prm.args();
                 if pa.len() >= 3 {
                     params.push(self.param_val_ty(&pa[2])?);
-                    env = sym_def(&pa[0]).is_ok_and(|n| n == CLOSURE_ENV);
                 }
             }
         }
@@ -2029,7 +1952,6 @@ impl Translator {
             params,
             results,
             sret,
-            env,
         })
     }
 
@@ -2762,7 +2684,7 @@ impl Translator {
     pub fn importc_procs(root: &Node) -> Result<Vec<(String, String)>, LengError> {
         let mut out = Vec::new();
         for item in root.args() {
-            if item.tag() == Some("proc") && is_bodyless_proc(item) {
+            if item.tag() == Some("proc") && is_importc_proc(item) {
                 let a = item.args();
                 if let Some(first) = a.first() {
                     let sym = sym_def(first)?;
@@ -4689,7 +4611,23 @@ impl<'a> FuncGen<'a> {
         {
             return self.store_lvalue(lhs, rhs);
         }
-        let v = self.expr(rhs)?;
+        // Pass the local's own type as `want` (mirroring `var` and `store_lvalue`), so an `importc`
+        // call on the RHS derives its real return type (`i32` for `sysClose`) instead of defaulting
+        // to `i64` and mismatching the bound shim.
+        let target_ty = self
+            .slot_of
+            .get(name)
+            .map(|&i| self.slots[i].1)
+            .or_else(|| {
+                self.mem.get(name).and_then(|(_, d)| match d {
+                    TyDesc::Narrow { .. } => Some(ValType::I32),
+                    other => other.scalar_ty(),
+                })
+            });
+        let v = match target_ty {
+            Some(ty) => self.expr_typed(rhs, ty)?,
+            None => self.expr(rhs)?,
+        };
         self.write_local(name, v)
     }
 
@@ -4753,7 +4691,19 @@ impl<'a> FuncGen<'a> {
                 Ok(())
             }
             Some("aconstr") => {
-                // `(aconstr T Elem*)`.
+                // `(aconstr T Elem*)`. Upstream emits an empty `(aconstr T)` with no elements for
+                // an all-zero `default(array)` (nim-lang/nimony#2846); zero `sizeof(T)` in place.
+                if rhs.args().len() <= 1 {
+                    let size = self.t.sizeof(ddesc);
+                    if size > 0 {
+                        let zero = self.emit_const(ValType::I32, 0);
+                        let szc = self.emit_const(ValType::I64, size as i64);
+                        self.used_memory = true;
+                        self.cur_buf
+                            .push_str(&format!("  mem.fill v{daddr} v{} v{}\n", zero.id, szc.id));
+                    }
+                    return Ok(());
+                }
                 let (esize, edesc) = self.array_of(ddesc)?;
                 for (i, ee) in rhs.args()[1..].iter().enumerate() {
                     let eaddr = self.add_const_off(daddr, i as u64 * esize);
@@ -5019,12 +4969,14 @@ impl<'a> FuncGen<'a> {
                 Ok(())
             }
             Some("if") => self.if_stmt(s),
+            Some("ite") => self.ite_stmt(s),
             Some("while") => self.while_stmt(s),
+            Some("loop") => self.loop_stmt(s),
             Some("case") => self.case_stmt(s),
             Some("jmp") => self.jmp_stmt(s),
             Some("lab") => self.lab_stmt(s),
             Some("break") => self.loop_jump(false, "break"),
-            Some("continue") => self.loop_jump(true, "continue"),
+            Some("continue") => self.continue_stmt(s),
             Some("emit") => self.emit_stmt(s),
             other => Err(LengError::Unsupported(format!(
                 "statement `{}`",
@@ -5058,21 +5010,95 @@ impl<'a> FuncGen<'a> {
     /// link — now quoting the body, so the next one takes a minute to triage instead of an hour
     /// (the old message was a bare "statement `emit`", which said nothing about *which* emit).
     fn emit_stmt(&mut self, s: &Node) -> Result<(), LengError> {
-        let raw = s
-            .args()
+        let args = s.args();
+        let raw = args
             .first()
             .and_then(|n| n.as_atom())
             .ok_or_else(|| LengError::Malformed("`emit` without a body".into()))?;
-        let body = nif_unquote(raw);
-        let norm: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        if EMIT_NOPS.contains(&norm.as_str()) {
-            return Ok(());
+        let norm_atom = |n: &Node| -> Option<String> {
+            let s = nif_unquote(n.as_atom()?);
+            Some(s.split_whitespace().collect::<Vec<_>>().join(" "))
+        };
+        if args.len() == 1 {
+            let norm = norm_atom(&args[0]).unwrap();
+            if EMIT_NOPS.contains(&norm.as_str()) {
+                return Ok(());
+            }
         }
+        // `lib/std/system/pow5.nim`'s GCC/Clang 64x64->128 widening multiply (`fullMul`), reached
+        // when translating C-backend (`nimony c`) Leng without `-d:temen` (`nimony t` takes
+        // `fullMulPortable` directly). Exact match on every C fragment; lowers to the same
+        // four 32-bit products as `fullMulPortable`.
+        if args.len() == 9
+            && norm_atom(&args[0]).as_deref()
+                == Some("{ unsigned __int128 p_ = (unsigned __int128)")
+            && norm_atom(&args[2]).as_deref() == Some("*")
+            && norm_atom(&args[4]).as_deref() == Some(";")
+            && norm_atom(&args[6]).as_deref() == Some("= (unsigned long long)p_;")
+            && norm_atom(&args[8]).as_deref() == Some("= (unsigned long long)(p_ >> 64); }")
+        {
+            return self.emit_full_mul(&args[1], &args[3], &args[5], &args[7]);
+        }
+        let body = nif_unquote(raw);
         let shown: String = body.chars().take(120).collect();
         Err(LengError::Unsupported(format!(
             "`emit` of raw C: `{shown}` (no C front-end on this path; if it is a pure hint with no \
              semantics, add it to EMIT_NOPS)"
         )))
+    }
+
+    /// Lower `pow5.nim`'s `fullMul(a, b) -> (lo, hi)` 64x64->128 unsigned product via four 32-bit
+    /// products (`fullMulPortable`), storing the low word into `lo_lhs` and the high word into
+    /// `hi_lhs`.
+    fn emit_full_mul(
+        &mut self,
+        a_node: &Node,
+        b_node: &Node,
+        lo_lhs: &Node,
+        hi_lhs: &Node,
+    ) -> Result<(), LengError> {
+        let a = self.expr_typed(a_node, ValType::I64)?;
+        let b = self.expr_typed(b_node, ValType::I64)?;
+        let mask32 = self.emit_const(ValType::I64, 0xFFFF_FFFF);
+        let sh32 = self.emit_const(ValType::I64, 32);
+        let a_lo = self.emit_bin("and", ValType::I64, a, mask32);
+        let a_hi = self.emit_bin("shr_u", ValType::I64, a, sh32);
+        let b_lo = self.emit_bin("and", ValType::I64, b, mask32);
+        let b_hi = self.emit_bin("shr_u", ValType::I64, b, sh32);
+        let b00 = self.emit_bin("mul", ValType::I64, a_lo, b_lo);
+        let b01 = self.emit_bin("mul", ValType::I64, a_lo, b_hi);
+        let b10 = self.emit_bin("mul", ValType::I64, a_hi, b_lo);
+        let b11 = self.emit_bin("mul", ValType::I64, a_hi, b_hi);
+        let b00_hi = self.emit_bin("shr_u", ValType::I64, b00, sh32);
+        let mid1 = self.emit_bin("add", ValType::I64, b10, b00_hi);
+        let mid1_lo = self.emit_bin("and", ValType::I64, mid1, mask32);
+        let mid2 = self.emit_bin("add", ValType::I64, b01, mid1_lo);
+        let mid1_hi = self.emit_bin("shr_u", ValType::I64, mid1, sh32);
+        let mid2_hi = self.emit_bin("shr_u", ValType::I64, mid2, sh32);
+        let hi0 = self.emit_bin("add", ValType::I64, b11, mid1_hi);
+        let hi = self.emit_bin("add", ValType::I64, hi0, mid2_hi);
+        let b00_lo = self.emit_bin("and", ValType::I64, b00, mask32);
+        let mid2_sh = self.emit_bin("shl", ValType::I64, mid2, sh32);
+        let lo = self.emit_bin("or", ValType::I64, b00_lo, mid2_sh);
+        self.assign_i64_val(lo_lhs, lo)?;
+        self.assign_i64_val(hi_lhs, hi)
+    }
+
+    /// Store an already-evaluated `i64` value into a scalar lvalue (local, deref, field, or global).
+    fn assign_i64_val(&mut self, lhs: &Node, v: Val) -> Result<(), LengError> {
+        if let Some(name) = lhs.as_atom() {
+            if !self.t.globals.contains_key(name)
+                && !self.t.tls_vars.contains_key(name)
+                && (!self.t.link_mode || self.is_local(name))
+            {
+                return self.write_local(name, v);
+            }
+        }
+        let (addr, _) = self.lvalue_addr(lhs)?;
+        self.used_memory = true;
+        self.cur_buf
+            .push_str(&format!("  i64.store v{addr} v{}\n", v.id));
+        Ok(())
     }
 
     /// `(if (elif Cond Body)+ (else Body)?)` → a chain of `br_if`s over blocks.
@@ -5133,6 +5159,61 @@ impl<'a> FuncGen<'a> {
         Ok(())
     }
 
+    /// `(ite Cond Then Else? ...)` — Leng's binary if-then-else (trailing join/label metadata is
+    /// ignored). When `Cond` is a platform test `(defined "a" ...)`, only the taken arm is emitted
+    /// so target-specific code in the untaken arm is never translated.
+    fn ite_stmt(&mut self, s: &Node) -> Result<(), LengError> {
+        let a = s.args();
+        if a.len() < 2 {
+            return Err(LengError::Malformed("ite needs cond and then body".into()));
+        }
+        let cond = &a[0];
+        let then_body = &a[1];
+        let else_body = a.get(2).filter(|n| !n.is_empty_marker());
+        if cond.tag() == Some("defined") {
+            if platform_test_holds(cond)? {
+                return self.stmt_list_or_single(then_body);
+            }
+            if let Some(eb) = else_body {
+                return self.stmt_list_or_single(eb);
+            }
+            return Ok(());
+        }
+        let then_id = self.new_block_id();
+        let cont = self.new_block_id();
+        let next_id = if else_body.is_some() {
+            self.new_block_id()
+        } else {
+            cont
+        };
+        let vc = self.expr(cond)?;
+        let vc = self.as_i32_cond(vc);
+        let args = self.branch_args();
+        self.finish_block(
+            format!("br_if v{vc} {then_id}{args} {next_id}{args}"),
+            then_id,
+        );
+        self.stmt_list_or_single(then_body)?;
+        if !self.terminated {
+            let a = self.branch_args();
+            self.finish_block(format!("br {cont}{a}"), next_id);
+        } else {
+            self.cur_id = next_id;
+            self.reset_cur_state();
+        }
+        if let Some(eb) = else_body {
+            self.stmt_list_or_single(eb)?;
+            if !self.terminated {
+                let a = self.branch_args();
+                self.finish_block(format!("br {cont}{a}"), cont);
+            } else {
+                self.cur_id = cont;
+                self.reset_cur_state();
+            }
+        }
+        Ok(())
+    }
+
     /// `(while Cond Body)` → header/body/exit blocks.
     fn while_stmt(&mut self, s: &Node) -> Result<(), LengError> {
         let a = s.args();
@@ -5162,6 +5243,53 @@ impl<'a> FuncGen<'a> {
             self.cur_id = exit;
             self.reset_cur_state();
         }
+        Ok(())
+    }
+
+    /// `(loop Body)` → infinite loop entered unconditionally; left by `(jmp L)`, `(break)`, or a
+    /// trailing conditional `(continue Cond)`.
+    fn loop_stmt(&mut self, s: &Node) -> Result<(), LengError> {
+        let body = s
+            .args()
+            .first()
+            .ok_or_else(|| LengError::Malformed("loop needs a body".into()))?;
+        let header = self.new_block_id();
+        let exit = self.new_block_id();
+        let args = self.branch_args();
+        self.finish_block(format!("br {header}{args}"), header);
+        self.loop_stack.push((header, exit));
+        let r = self.stmt_list_or_single(body);
+        self.loop_stack.pop();
+        r?;
+        if !self.terminated {
+            let bargs = self.branch_args();
+            self.finish_block(format!("br {header}{bargs}"), exit);
+        } else {
+            self.cur_id = exit;
+            self.reset_cur_state();
+        }
+        Ok(())
+    }
+
+    /// `(continue)` / `(continue .)` → jump to loop header; `(continue Cond)` → repeat while
+    /// `Cond` holds and otherwise exit the loop.
+    fn continue_stmt(&mut self, s: &Node) -> Result<(), LengError> {
+        let cond = s.args().first().filter(|n| !n.is_empty_marker());
+        let Some(cond) = cond else {
+            return self.loop_jump(true, "continue");
+        };
+        let &(header, exit) = self
+            .loop_stack
+            .last()
+            .ok_or_else(|| LengError::Malformed("`continue` outside a loop".into()))?;
+        let vc = self.expr(cond)?;
+        let vc = self.as_i32_cond(vc);
+        let args = self.branch_args();
+        self.finish_block(
+            format!("br_if v{vc} {header}{args} {exit}{args}"),
+            self.next_block,
+        );
+        self.terminated = true;
         Ok(())
     }
 
@@ -5622,6 +5750,9 @@ impl<'a> FuncGen<'a> {
                 // Literals: booleans are `i32` 0/1; `nil` is a null `i64` pointer.
                 Some("true") => Ok(self.emit_const(ValType::I32, 1)),
                 Some("false") => Ok(self.emit_const(ValType::I32, 0)),
+                Some("defined") => {
+                    Ok(self.emit_const(ValType::I32, i64::from(platform_test_holds(e)?)))
+                }
                 Some("nil") => Ok(self.emit_const(ValType::I64, 0)),
                 // The overflow flag (`(ovf)`) — always false: temen integer arithmetic wraps and we
                 // don't track overflow (checks are off), so the `if (ovf)` guard never fires.
@@ -6280,7 +6411,7 @@ impl<'a> FuncGen<'a> {
         for (arg, want) in args.iter().zip(&sig.params) {
             argvals.push(self.call_arg(arg, *want)?);
         }
-        let head = self.indirect_head(idx, sig, &mut argvals);
+        let head = self.indirect_head(idx, sig);
         let arglist = argvals
             .iter()
             .map(|id| format!("v{id}"))
@@ -6303,14 +6434,8 @@ impl<'a> FuncGen<'a> {
         }
     }
 
-    /// The head of an indirect call through funcref `idx` of type `sig`, whose `argvals` start with
-    /// `$sp`: `call.dyn <type> v<idx>`, or, through a closure's function type, a call of the type's
-    /// dispatcher, which takes the funcref after `$sp` ([`Translator::closure_dispatch`]).
-    fn indirect_head(&self, idx: u32, sig: &FnPtrSig, argvals: &mut Vec<u32>) -> String {
-        if sig.env {
-            argvals.insert(1, idx);
-            return format!("call {}", self.t.closure_dispatcher(sig));
-        }
+    /// The head of an indirect call through funcref `idx` of type `sig`: `call.dyn <type> v<idx>`.
+    fn indirect_head(&self, idx: u32, sig: &FnPtrSig) -> String {
         let plist = std::iter::once("i64")
             .chain(sig.params.iter().map(|t| prefix(*t)))
             .collect::<Vec<_>>()
@@ -6349,7 +6474,7 @@ impl<'a> FuncGen<'a> {
         for (arg, want) in args.iter().zip(visible) {
             argvals.push(self.call_arg(arg, *want)?);
         }
-        let head = self.indirect_head(idx, sig, &mut argvals);
+        let head = self.indirect_head(idx, sig);
         let arglist = argvals
             .iter()
             .map(|id| format!("v{id}"))
@@ -7159,6 +7284,28 @@ fn parse_int(s: &str) -> Result<i64, ()> {
     t.parse::<u64>().map(|n| n as i64).map_err(|_| ())
 }
 
+/// Evaluate Leng's `(defined "fact1" "fact2" ...)` platform test against Temen's x86-64 Linux
+/// POSIX target ABI (`DESIGN.md` §3d).
+fn platform_test_holds(n: &Node) -> Result<bool, LengError> {
+    const FACTS: &[&str] = &["linux", "amd64", "x8664", "posix", "unix"];
+    for arg in n.args() {
+        let Some(raw) = arg.as_atom() else {
+            continue;
+        };
+        let bytes = if raw.starts_with('"') {
+            nif_str_bytes(raw)?
+        } else {
+            raw.as_bytes().to_vec()
+        };
+        if let Ok(s) = core::str::from_utf8(&bytes) {
+            if FACTS.contains(&s) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The integer value of an atom literal node, if it is one.
 fn int_literal(node: &Node) -> Option<i64> {
     match node.tag() {
@@ -7167,6 +7314,7 @@ fn int_literal(node: &Node) -> Option<i64> {
         // Boolean literals are integer-valued (`case` over a bool branches on `(true)`/`(false)`).
         Some("true") => return Some(1),
         Some("false") => return Some(0),
+        Some("defined") => return platform_test_holds(node).ok().map(i64::from),
         Some("nil") => return Some(0), // a null pointer literal (a `string`'s `more` in an SSO const)
         _ => {}
     }

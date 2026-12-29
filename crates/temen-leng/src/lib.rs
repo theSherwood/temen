@@ -1106,6 +1106,8 @@ const ANY: Option<ComputeSig> = None;
 
 const I32: ValType = ValType::I32;
 const I64: ValType = ValType::I64;
+const F32: ValType = ValType::F32;
+const F64: ValType = ValType::F64;
 
 /// Pin a leaf to one exact signature (const-fn so the table stays a `const`).
 const fn sig(params: &'static [ValType], results: &'static [ValType]) -> Option<ComputeSig> {
@@ -1367,6 +1369,46 @@ const COMPUTE_LEAVES: &[ComputeLeaf] = &[
     // (#1499).
     ("localtimeR", sig(&[I64, I64], &[I64]), 33),
     ("tzsetImpl", sig(&[], &[]), 87),
+    // `std/system/countbits_impl`'s GCC/Clang popcount builtins (`__builtin_popcount`,
+    // `__builtin_popcountll`), lowered to the IR's `i32.popcnt` / `i64.popcnt` (#3184).
+    // Longest prefix matches `builtin_popcountll` before `builtin_popcount`. **Pinned** (#1499).
+    ("builtin_popcount", sig(&[I32], &[I32]), 92),
+    ("builtin_popcountll", sig(&[I64], &[I32]), 93),
+    // `std/system/osalloc`'s advisory page release (`madvise(addr, len, MADV_DONTNEED)`): this
+    // powerbox cannot unmap/zero sub-ranges via madvise, so fail closed (-1, row 39) so
+    // `osReleasePages` honestly reports 0 bytes released rather than assuming pages were zeroed.
+    // **Pinned** (#1499).
+    ("madvise", sig(&[I64, I64, I32], &[I32]), 39),
+    // `std/posix`'s `rename`/`read`/`write` leaves (upstream 0.6.5 moved them out of `std/os`'s
+    // `c_rename` and `std/ioring`'s `posixRead`/`posixWrite`). Dotted prefixes avoid shadowing
+    // `readlink`. On `Edge::Posix`, `read.`/`write.` forward to `__px_read`/`__px_write` and
+    // `rename.` routes through `POSIX_OPEN_ADAPTER` func 3. **Pinned** (#1499).
+    ("rename.", sig(&[I64, I64], &[I32]), 37),
+    ("read.", sig(&[I32, I64, I64], &[I64]), 74),
+    ("write.", sig(&[I32, I64, I64], &[I64]), 75),
+    // `std/posix`'s `pipe2(fds, flags) -> cint` (used by `std/osproc` on Linux): fail-closed (-1,
+    // row 29) on `Edge::Caps`; `Edge::Posix` withholds it via `POSIX_SERVED_LEAVES`'s `"pipe"`
+    // prefix and routes it through `EdgeBody::Pipe` (`CAP_SELF_PIPE` + `pipe_adopt`). **Pinned** (#1499).
+    ("pipe2", sig(&[I64, I32], &[I32]), 29),
+    // `std/bitops` `bswapIns` (`uint16`/`uint32`/`uint64` overloads 0/1/2) and `std/endians`
+    // `bswap16`/`bswap32`: `Bswap` intrinsics lowered to exact shift/mask swaps (rows 84, 94, 13).
+    // **Pinned** (#1499).
+    ("bswap16", sig(&[I32], &[I32]), 84),
+    ("bswap32", sig(&[I32], &[I32]), 94),
+    ("bswapIns.0.", sig(&[I32], &[I32]), 84),
+    ("bswapIns.1.", sig(&[I32], &[I32]), 94),
+    ("bswapIns.2.", sig(&[I64], &[I64]), 13),
+    // `std/math`'s hardware `Sqrt`/`Floor`/`Ceil`/`Trunc` intrinsics, lowered to Temen IR's native
+    // `f32`/`f64` unary float ops (rows 95..=102). Signature-pinned so `f32` and `f64` overloads
+    // each bind to their own width. **Pinned** (#1499).
+    ("sqrt.", sig(&[F32], &[F32]), 95),
+    ("sqrt.", sig(&[F64], &[F64]), 96),
+    ("floor.", sig(&[F32], &[F32]), 97),
+    ("floor.", sig(&[F64], &[F64]), 98),
+    ("ceil.", sig(&[F32], &[F32]), 99),
+    ("ceil.", sig(&[F64], &[F64]), 100),
+    ("trunc.", sig(&[F32], &[F32]), 101),
+    ("trunc.", sig(&[F64], &[F64]), 102),
 ];
 
 /// The C symbols the **prebuilt guest libc** ([`nim_libc_units`]) serves for a nim program — the
@@ -2467,6 +2509,8 @@ const POSIX_SERVED_LEAVES: &[&str] = &[
     "dup2",
     "close",
     "pspawn",
+    "read.",
+    "write.",
 ];
 
 /// [`nim_runtime`] on the **POSIX edge**: the syscalls forwarded to a real `temen_posix`
@@ -2507,7 +2551,7 @@ fn posix_runtime(
             .map(|(n, _)| (n.clone(), 1)),
     );
     compute_exports.retain(|(n, _)| !n.starts_with("open"));
-    // `unlink` and `c_rename`, for the same reason and by the same route. nim writes a file
+    // `unlink` and `c_rename`/`rename`, for the same reason and by the same route. nim writes a file
     // **atomically** — `vfs.writeBytes` writes a temp then renames it into place, and removes the
     // temp if anything fails — so a stubbed `rename` means every file write fails at the last step,
     // after the work is done. Both need the NUL walk: C passes terminated strings where the ops take
@@ -2521,7 +2565,7 @@ fn posix_runtime(
     opens.extend(
         compute_exports
             .iter()
-            .filter(|(n, _)| n.starts_with("c_rename"))
+            .filter(|(n, _)| n.starts_with("c_rename") || n.starts_with("rename."))
             .map(|(n, _)| (n.clone(), 3)),
     );
     // `stat`/`lstat` (the memfs has no symlinks, so they are the same answer). This is the leaf that
@@ -2548,6 +2592,7 @@ fn posix_runtime(
     compute_exports.retain(|(n, _)| {
         !n.starts_with("unlink")
             && !n.starts_with("c_rename")
+            && !n.starts_with("rename.")
             && !n.starts_with("stat")
             && !n.starts_with("lstat")
             && !n.starts_with("chdir")
@@ -2820,7 +2865,7 @@ fn posix_edge_unit(
         };
         let c = if c == "_exit" { "exit" } else { c.as_str() };
         let (c, body) = match c {
-            "pipe" => ("pipe_adopt", EdgeBody::Pipe),
+            "pipe" | "pipe2" => ("pipe_adopt", EdgeBody::Pipe),
             "read" => ("read", EdgeBody::Tagged(0)),
             "write" => ("write", EdgeBody::Tagged(1)),
             "close" => ("close", EdgeBody::Tagged(2)),
@@ -2830,10 +2875,13 @@ fn posix_edge_unit(
             continue; // not a personality op: left retained, as before
         };
         if body == EdgeBody::Pipe {
-            // `pipe(int fds[2]) -> int`: the adopt takes the two minted ends and the same `fds`.
-            if shape.params != [ValType::I64] || shape.results.len() > 1 {
+            // `pipe(int fds[2]) -> int` / `pipe2(int fds[2], int flags) -> int`: adopt mints the
+            // two ends into `fds`.
+            let params_ok =
+                shape.params == [ValType::I64] || shape.params == [ValType::I64, ValType::I32];
+            if !params_ok || shape.results.len() > 1 {
                 return Err(LengError::Unsupported(format!(
-                    "POSIX leaf `{name}` (C `pipe`) is {}, not `(ptr) -> (int)`",
+                    "POSIX leaf `{name}` (C `pipe`/`pipe2`) is {}, not `(ptr[, flags]) -> (int)`",
                     functype_text(&shape.params, &shape.results),
                 )));
             }
@@ -2922,7 +2970,7 @@ fn posix_edge_unit(
             }
         };
         if *body == EdgeBody::Pipe {
-            funcs.push_str(&pipe_body(k, &shape.results));
+            funcs.push_str(&pipe_body(k, &shape.params, &shape.results));
             exports.push((name.clone(), i as u32));
             continue;
         }
@@ -3037,29 +3085,30 @@ fn tag_reissue(core_op: u32, r: &str, args: &[String]) -> String {
     )
 }
 
-/// The `pipe(int fds[2])` forwarder ([`EdgeBody::Pipe`]): mint a core pipe into `fds` (its two
-/// powerbox handles, read end first), then `pipe_adopt` (import `adopt`) turns them into fds, written
-/// over the handles. An errno from either is the answer.
-fn pipe_body(adopt: usize, results: &[ValType]) -> String {
+/// The `pipe(int fds[2])` / `pipe2(int fds[2], int flags)` forwarder ([`EdgeBody::Pipe`]): mint a
+/// core pipe into `fds` (its two powerbox handles, read end first), then `pipe_adopt` (import
+/// `adopt`) turns them into fds, written over the handles. An errno from either is the answer.
+fn pipe_body(adopt: usize, params: &[ValType], results: &[ValType]) -> String {
     let ret = match results {
         [] => "  return\n",
         [ValType::I32] => "  r1 = i32.wrap_i64 r0\n  return r1\n",
         _ => "  return r0\n",
     };
+    let b0_params = if params.len() == 2 {
+        "v0: i64, p1: i32"
+    } else {
+        "v0: i64"
+    };
     format!(
-        "func (i64) -> ({}) {{\n\
-         block 0 (v0: i64) {{\n  v1 = i32.const 0\n  \
+        "func {} {{\n\
+         block 0 ({b0_params}) {{\n  v1 = i32.const 0\n  \
          v2 = call.cap 4294967295 14 (i64) -> (i64) v1 (v0)\n  v3 = i64.eqz v2\n  \
          br_if v3 1(v0) 2(v2)\n  }}\n\
          block 1 (v0: i64) {{\n  v1 = i32.load v0\n  v2 = i64.const 4\n  v3 = i64.add v0 v2\n  \
          v4 = i32.load v3\n  v5 = i64.extend_i32_s v1\n  v6 = i64.extend_i32_s v4\n  \
          v7 = call.import {adopt} (v5, v6, v0)\n  br 2(v7)\n  }}\n\
          block 2 (r0: i64) {{\n{ret}  }}\n}}\n\n",
-        results
-            .iter()
-            .map(|t| valtype_text(*t))
-            .collect::<Vec<_>>()
-            .join(", ")
+        functype_text(params, results)
     )
 }
 

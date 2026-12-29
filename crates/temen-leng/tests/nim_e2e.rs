@@ -107,21 +107,45 @@ fn program_modules(nimcache: &std::path::Path, output: &str, nif: &str) -> Vec<(
             let text =
                 std::fs::read_to_string(d.path().join(format!("{stem}.linkmanifest.nif"))).ok()?;
             let out = text.split("(output \"").nth(1)?.split('"').next()?;
-            (std::path::Path::new(out).file_name()? == output).then_some((d.path(), text))
+            (std::path::Path::new(out).file_name()? == output).then_some((stem, d.path(), text))
         });
-    let Some((build_dir, text)) = manifest else {
+    let Some((main_stem, build_dir, text)) = manifest else {
         return Vec::new();
     };
+    // Upstream nimony (#2922) stores stdlib `.x.nif` files in its shared stdlib cache rather than
+    // `<nimcache>/c/`. `<nimcache>/c/<main>.final.build.nif` names every module's exact path.
+    let final_build = std::fs::read_to_string(backend.join(format!("{main_stem}.final.build.nif")))
+        .unwrap_or_default();
+    let suffix = format!(".{nif}.nif");
+    let build_paths: std::collections::HashMap<String, std::path::PathBuf> = final_build
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter_map(|p| {
+            let path = std::path::Path::new(p);
+            let stem = path.file_name()?.to_str()?.strip_suffix(&suffix)?;
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else if let Some(root) = nimcache.parent() {
+                root.join(path)
+            } else {
+                path.to_path_buf()
+            };
+            Some((stem.to_string(), resolved))
+        })
+        .collect();
     text.split("(file \"")
         .skip(1)
         .filter_map(|f| f.split('"').next()?.strip_suffix(".o"))
         .filter_map(|f| std::path::Path::new(f).file_name()?.to_str())
         .map(|stem| {
-            // A program's `.c.nif` are all in its build directory. Of its `.x.nif`, only its own
-            // module's is; the rest are the backend's.
+            // A program's `.c.nif` are all in its build directory. Of its `.x.nif`, project
+            // modules sit in `build_dir`/`backend` and stdlib modules sit in the shared stdcache
+            // recorded in `<main>.final.build.nif`.
             let file = [build_dir.as_path(), backend.as_path()]
                 .map(|d| d.join(format!("{stem}.{nif}.nif")))
                 .into_iter()
+                .chain(build_paths.get(stem).cloned())
                 .find(|p| p.exists())
                 .unwrap_or_else(|| panic!("`{output}` links {stem}.o, but no {stem}.{nif}.nif"));
             // NIF is bytes, not UTF-8 text: a `char` literal at or above 0x80 is a lone byte (the
@@ -3962,8 +3986,9 @@ proc main =
     submit(Continuation(fn: addStep, env: cast[ptr CoroutineBase](frame)), hint = i)
   while atomicLoad(done, moAcquire) < NumTasks:
     discard
+  let workers = workerCount
   shutdownPool()
-  echo \"workers: \", workerCount, \" sum: \", atomicLoad(total, moRelaxed)
+  echo \"workers: \", workers, \" sum: \", atomicLoad(total, moRelaxed)
 
 main()
 ";

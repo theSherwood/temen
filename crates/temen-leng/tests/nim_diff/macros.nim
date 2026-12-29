@@ -4,7 +4,7 @@
 # slowest because `std/macros` makes the native build compile nimony's parsegen and regex plugins.
 import std/[syncio, macros]
 macro squareSum(a, b: untyped): untyped =
-  result = newTree(nnkInfix, [ident("+"),
-    newTree(nnkInfix, [ident("*"), a, a]),
-    newTree(nnkInfix, [ident("*"), b, b])])
+  result = newTree(nnkInfix, ident("+"),
+    newTree(nnkInfix, ident("*"), a, a),
+    newTree(nnkInfix, ident("*"), b, b))
 write(stdout, $squareSum(3, 4) & "|" & $squareSum(5, 12) & "\n")

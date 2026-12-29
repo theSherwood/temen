@@ -31,29 +31,30 @@ exec 3>&1 1>&2
 WORK="${1:-${GITHUB_WORKSPACE:-$PWD}}"
 cd "$WORK"
 
-# Ensure the vendored submodules are checked out at their pinned commits. A CI checkout with
-# `submodules: recursive` already does this, so this is a no-op there; it makes a plain checkout or a
-# local run work too. Not shallow — the pinned commit need not be a branch tip, so the full fetch is
-# required to resolve it. `nativenif` must sit beside `nimony` (the native backend's nim.cfg reaches
-# it via `../nativenif`); both are repo-root submodules, so that sibling layout holds.
-git submodule update --init nimony nativenif
-# The canary's nimony, over the update above, and the nativenif it names, so the pin check below holds
-# for the pair.
+# Ensure the vendored nimony submodule is checked out at its pinned commit. Upstream inlined
+# `nativenif` into `nimony/src/` on 2026-12-18 (c12e72c1) and dropped `src/nativenif.commit`; keep
+# the sibling `nativenif` submodule path conditional on that pin file so older checkouts still work
+# while current commits no longer require it.
+git submodule update --init nimony
+if [ -f nimony/src/nativenif.commit ]; then
+  git submodule update --init nativenif
+fi
+# The canary's nimony, over the update above, and the nativenif it names when it still uses one.
 if [ -n "${NIMONY_REV:-}" ]; then
   git -C nimony fetch -q origin "$NIMONY_REV"
   git -C nimony checkout -q --detach FETCH_HEAD
-  rev="$(awk '{print $1; exit}' nimony/src/nativenif.commit)"
-  git -C nativenif fetch -q origin "$rev"
-  git -C nativenif checkout -q --detach "$rev"
-  echo "provision-nimony: nimony $NIMONY_REV is $(git -C nimony rev-parse HEAD); nativenif $rev" >&2
+  if [ -f nimony/src/nativenif.commit ]; then
+    git submodule update --init nativenif
+    rev="$(awk '{print $1; exit}' nimony/src/nativenif.commit)"
+    git -C nativenif fetch -q origin "$rev"
+    git -C nativenif checkout -q --detach "$rev"
+    echo "provision-nimony: nimony $NIMONY_REV is $(git -C nimony rev-parse HEAD); nativenif $rev" >&2
+  else
+    echo "provision-nimony: nimony $NIMONY_REV is $(git -C nimony rev-parse HEAD) (nativenif in-tree)" >&2
+  fi
 fi
 
-# `nativenif` is pinned TWICE and both pins must agree. Ours is the submodule gitlink; nimony's own
-# is `src/nativenif.commit`, which `hastur build all` checks out into `../nativenif` before building
-# arkham/nifasm from it. The submodule update above runs first and resets the checkout to OUR pin, so
-# when the two disagree the build silently proceeds against whichever one ran last — and a nimony
-# bump that moves its pin without moving the submodule fails deep inside the build with no hint that
-# a pin is the reason. Say so here instead, before anything is built.
+# When `src/nativenif.commit` is present, `nativenif` is pinned TWICE and both pins must agree.
 NATIVENIF_PIN_FILE=nimony/src/nativenif.commit
 if [ -f "$NATIVENIF_PIN_FILE" ]; then
   want="$(awk '{print $1; exit}' "$NATIVENIF_PIN_FILE")"
@@ -74,7 +75,7 @@ fi
 # went missing while it was re-cut (#856) and moved under us every day (#1839). CI caches the build
 # in `~/.cache/temen-ci/nim` alongside the nimony tools, so it runs only when the key changes; it
 # takes ~5 min on a 4-core runner.
-NIM_SRC_REV=973065b279d2ae5b3954c25348c7dc4a02335f2b # nim-lang/Nim devel, 2026-09-03
+NIM_SRC_REV=83d1d23c73b52cb960157a567d005e0a53ba36f1 # nim-lang/Nim devel, 2026-12-28
 NIM_ROOT="$HOME/.cache/temen-ci/nim"
 fetch_rev() { # <dir> <url> <commit>: a shallow checkout of exactly <commit>
   rm -rf "$1"
