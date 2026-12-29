@@ -502,12 +502,13 @@ impl BytecodeMem {
         }
         let off = (pg as u64).saturating_mul(page);
         if self.region.is_frame_pooled() {
-            if let Some(ptr) = self.region.ensure_page_ptr(off) {
-                if let Ok(phys) = u32::try_from(ptr as usize) {
-                    if (phys & mask) == 0 {
-                        return phys | flags;
-                    }
-                }
+            let Some(ptr) = self.region.ensure_page_ptr(off) else {
+                // `#3509`: `FramePool` OOM or offset out of range — fail closed as `PROT_NONE`
+                // rather than synthesizing an unbacked PTE from `fallback_base`.
+                return 0;
+            };
+            if let Ok(phys) = u32::try_from(ptr as usize) {
+                return if (phys & mask) == 0 { phys | flags } else { 0 };
             }
             // On 64-bit native hosts where heap pointers don't fit in `u32`, synthesize an
             // identity PTE relative to `fallback_base` for `wasmi` host test harnesses.
@@ -911,6 +912,39 @@ impl BytecodeMem {
         Ok(())
     }
 
+    /// `#3509`: on a `FramePool`-backed region where SoftMMU PTEs are live (or on `wasm32` /
+    /// slab-capped test regions), commit frames for `[first..=last]` up front so host OOM surfaces
+    /// deterministically as `-ENOMEM` with full rollback instead of leaving `PROT_RW` pages with
+    /// `PROT_NONE` PTEs.
+    fn commit_pooled_pages(&self, st: &MemState, first: u64, last: u64) -> Result<(), i64> {
+        if !self.region.is_frame_pooled()
+            || (self.live_pte.get().is_none()
+                && !self.region.is_slab_capped()
+                && !cfg!(target_arch = "wasm32"))
+        {
+            return Ok(());
+        }
+        let page = self.page_size;
+        let mut newly_committed = Vec::new();
+        for pg in first..=last {
+            if st.backed.contains_key(&pg) {
+                continue;
+            }
+            let pg_off = pg * page;
+            let was_committed = self.region.has_committed_page(pg_off);
+            if self.region.ensure_page_ptr(pg_off).is_none() {
+                for committed_off in newly_committed {
+                    self.region.free_page(committed_off);
+                }
+                return Err(errno::ENOMEM);
+            }
+            if !was_committed {
+                newly_committed.push(pg_off);
+            }
+        }
+        Ok(())
+    }
+
     fn map_anon_inner(&self, offset: u64, len: u64, prot: PageProt, excl: bool) -> Result<(), i64> {
         let page = self.page_size;
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -962,6 +996,7 @@ impl BytecodeMem {
         {
             return Err(errno::ENOMEM);
         }
+        self.commit_pooled_pages(&st, first, last)?;
         let relocated = prev_base != self.region.raw_base();
         let target_pages = (rounded_end / page) as usize;
         if target_pages > st.prots.len() {
@@ -1183,6 +1218,10 @@ impl GuestMem for BytecodeMem {
         let relocated = prev_base != self.region.raw_base();
         let old_pages = (old / page) as usize;
         let target_pages = (rounded / page) as usize;
+        if target_pages > old_pages {
+            self.commit_pooled_pages(&st, old_pages as u64, (target_pages - 1) as u64)
+                .map_err(|_| Trap::MemoryFault)?;
+        }
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::Rw);
         }
@@ -1310,6 +1349,7 @@ impl GuestMem for BytecodeMem {
         let relocated = prev_base != self.region.raw_base();
         let first = addr / page;
         let last = rounded_end / page - 1;
+        self.commit_pooled_pages(&st, first, last)?;
         let target_pages = (rounded_end / page) as usize;
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::None);
@@ -1415,6 +1455,7 @@ impl GuestMem for BytecodeMem {
             {
                 return Err(errno::ENOMEM);
             }
+            self.commit_pooled_pages(&st, first, last)?;
             relocated = prev_base != self.region.raw_base();
             let target_pages = (rounded_end / page) as usize;
             if target_pages > st.prots.len() {
@@ -1856,5 +1897,67 @@ mod tests {
             .map_anon_any(1 << 20, 1 << 27, gran, gran, PageProt::Rw)
             .expect("reuse released band");
         assert_eq!(after, band);
+    }
+
+    #[test]
+    fn frame_pooled_bytecode_mem_oom_returns_enomem_and_rolls_back() {
+        let page = host_page_size();
+        // Cap the pool at 1 slab (64 KiB) so we have `frames_per_slab` frames available (e.g. 16
+        // on 4 KiB Linux, 4 on 16 KiB macOS/wasm32).
+        let cap_bytes = 65536u64.max(4 * page);
+        let frames_cap = cap_bytes / page;
+        let region =
+            Arc::new(Region::sparse_paged_capped(1u64 << 24, page, cap_bytes).expect("capped"));
+        let bm = BytecodeMem::new_over_region(Arc::clone(&region), 16, 24, &[]).expect("bm");
+
+        // Map `frames_cap - 1` pages at 1 MiB -> fits within the cap with 1 frame left.
+        let fill_pages = frames_cap - 1;
+        let base_va = 1u64 << 20;
+        bm.map_anon(base_va, fill_pages * page, PageProt::Rw)
+            .expect("fill_pages fit within slab cap");
+        assert_eq!(region.live_frame_bytes(), Some(fill_pages * page));
+
+        // Mapping 2 more pages at 2 MiB needs `frames_cap + 1` frames: must return -ENOMEM and
+        // roll back the 1st frame it committed during the failed call!
+        let oom_va = 2u64 << 20;
+        assert_eq!(
+            bm.map_anon(oom_va, 2 * page, PageProt::Rw),
+            Err(errno::ENOMEM),
+            "exceeding slab_cap must return -ENOMEM"
+        );
+        assert_eq!(
+            region.live_frame_bytes(),
+            Some(fill_pages * page),
+            "failed map_anon must roll back newly committed frames"
+        );
+        assert!(
+            bm.read_bytes(oom_va, &mut [0u8; 8]).is_err(),
+            "rolled-back pages must remain PROT_NONE"
+        );
+
+        // `map_anon_any` exceeding the cap also returns -ENOMEM without leaking frames.
+        assert_eq!(
+            bm.map_anon_any(4u64 << 20, 8u64 << 20, 2 * page, page, PageProt::Rw),
+            Err(errno::ENOMEM)
+        );
+        assert_eq!(region.live_frame_bytes(), Some(fill_pages * page));
+
+        // `protect_range` promoting a 2-page PROT_NONE reservation past cap also fails -ENOMEM.
+        let res_va = bm
+            .map_anon_any(4u64 << 20, 8u64 << 20, 2 * page, page, PageProt::None)
+            .expect("PROT_NONE reservation uses 0 frames");
+        assert_eq!(
+            bm.protect_range(res_va, 2 * page, PageProt::Rw),
+            Err(errno::ENOMEM)
+        );
+        assert_eq!(region.live_frame_bytes(), Some(fill_pages * page));
+
+        // Unmapping 2 pages recycles their frames so the 2-page map at `oom_va` now succeeds.
+        bm.unmap_range(base_va, 2 * page).expect("unmap 2 pages");
+        assert_eq!(region.live_frame_bytes(), Some((fill_pages - 2) * page));
+        bm.map_anon(oom_va, 2 * page, PageProt::Rw)
+            .expect("recycled frames satisfy map_anon");
+        assert_eq!(region.live_frame_bytes(), Some(fill_pages * page));
+        assert_eq!(region.pool_slab_bytes(), Some(cap_bytes));
     }
 }

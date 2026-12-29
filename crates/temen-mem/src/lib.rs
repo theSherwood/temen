@@ -396,6 +396,14 @@ impl Region {
         Sparse::new_with_frame_size(size, page).map(|s| Region::wrap(RegionKind::Sparse(s)))
     }
 
+    /// `#3509`: like [`Region::sparse_paged`], with a hard ceiling `max_slab_bytes` on total
+    /// 64 KiB slab bytes the `FramePool` may allocate before returning `None` (host OOM). Used to
+    /// test fallible `-ENOMEM` handling deterministically without exhausting host RAM.
+    pub fn sparse_paged_capped(size: u64, page: u64, max_slab_bytes: u64) -> Option<Region> {
+        Sparse::new_with_frame_size_capped(size, page, max_slab_bytes)
+            .map(|s| Region::wrap(RegionKind::Sparse(s)))
+    }
+
     /// Whether this region is backed by a physical `FramePool` (`Region::Sparse`), supporting
     /// O(1) physical frame recycling on `vm_unmap` and exact live-frame byte accounting.
     #[inline]
@@ -403,9 +411,25 @@ impl Region {
         matches!(self.kind, RegionKind::Sparse(_))
     }
 
+    /// Whether this `FramePool`-backed region carries an explicit slab cap
+    /// ([`Region::sparse_paged_capped`]).
+    #[inline]
+    pub fn is_slab_capped(&self) -> bool {
+        matches!(&self.kind, RegionKind::Sparse(s) if s.is_capped())
+    }
+
+    /// Whether a physical frame is already committed for byte offset `off` (without allocating).
+    #[inline]
+    pub fn has_committed_page(&self, off: u64) -> bool {
+        match &self.kind {
+            RegionKind::Sparse(s) => off < s.size && s.seg(off).is_some(),
+            _ => off < self.len(),
+        }
+    }
+
     /// Commit (if sparse) and return the fixed `page`-aligned linear pointer for byte offset
     /// `off`, suitable for SoftMMU `u32` PTE translation on `wasm32`. Returns `None` for
-    /// non-addressable (`Paged`, `Foreign`) or out-of-range offsets.
+    /// non-addressable (`Paged`, `Foreign`), out-of-range offsets, or `FramePool` OOM.
     #[inline]
     pub fn ensure_page_ptr(&self, off: u64) -> Option<*mut u8> {
         match &self.kind {
@@ -1855,7 +1879,7 @@ mod sparse {
     use super::{RmwOp, Shared};
     use core::ptr;
     use core::sync::atomic::{
-        AtomicPtr, AtomicUsize,
+        AtomicPtr, AtomicU64, AtomicUsize,
         Ordering::{AcqRel, Acquire, Relaxed},
     };
     use std::alloc::Layout;
@@ -1880,6 +1904,9 @@ mod sparse {
     struct FramePool {
         slabs: Vec<*mut u8>,
         free_list: Vec<*mut u8>,
+        /// Hard cap on total slab bytes (`u64::MAX` = uncapped). When reached, `alloc_frame`
+        /// returns `None` instead of growing further so callers surface `-ENOMEM` (`#3509`).
+        slab_cap: u64,
     }
 
     // SAFETY: `FramePool` owns every slab pointer in `slabs` exclusively and is accessed only under
@@ -1892,6 +1919,7 @@ mod sparse {
         l1: Box<[AtomicPtr<Table>]>,
         pool: Mutex<FramePool>,
         live_frames: AtomicUsize,
+        capped: bool,
     }
 
     impl Sparse {
@@ -1910,32 +1938,46 @@ mod sparse {
             self.seg_bytes() - 1
         }
 
+        #[inline]
+        pub(super) fn is_capped(&self) -> bool {
+            self.capped
+        }
+
         fn slab_layout() -> Layout {
             Layout::from_size_align(SLAB_BYTES, SLAB_BYTES).expect("64 KiB aligned slab layout")
         }
 
         pub(super) fn new(size: u64) -> Option<Sparse> {
-            Self::new_with_frame_log2(size, SEG_LOG2)
+            Self::new_with_frame_log2(size, SEG_LOG2, u64::MAX)
         }
 
         pub(super) fn new_with_frame_size(size: u64, page: u64) -> Option<Sparse> {
+            Self::new_with_frame_size_capped(size, page, u64::MAX)
+        }
+
+        pub(super) fn new_with_frame_size_capped(
+            size: u64,
+            page: u64,
+            slab_cap: u64,
+        ) -> Option<Sparse> {
             let log2 = if page.is_power_of_two() {
                 page.trailing_zeros().clamp(12, SLAB_LOG2)
             } else {
                 SEG_LOG2
             };
-            Self::new_with_frame_log2(size, log2)
+            Self::new_with_frame_log2(size, log2, slab_cap)
         }
 
-        fn new_with_frame_log2(size: u64, seg_log2: u32) -> Option<Sparse> {
+        fn new_with_frame_log2(size: u64, seg_log2: u32, slab_cap: u64) -> Option<Sparse> {
             let max_size = 1u64 << (L1_MAX_LOG2 + L2_LOG2 + seg_log2);
             if size > max_size {
                 return None;
             }
             let entries = size.div_ceil(1u64 << (L2_LOG2 + seg_log2)) as usize;
-            let l1 = (0..entries)
-                .map(|_| AtomicPtr::new(ptr::null_mut()))
-                .collect();
+            let mut l1_vec: Vec<AtomicPtr<Table>> = Vec::new();
+            l1_vec.try_reserve_exact(entries).ok()?;
+            l1_vec.resize_with(entries, || AtomicPtr::new(ptr::null_mut()));
+            let l1 = l1_vec.into_boxed_slice();
             Some(Sparse {
                 size,
                 seg_log2,
@@ -1943,41 +1985,72 @@ mod sparse {
                 pool: Mutex::new(FramePool {
                     slabs: Vec::new(),
                     free_list: Vec::new(),
+                    slab_cap,
                 }),
                 live_frames: AtomicUsize::new(0),
+                capped: slab_cap != u64::MAX,
             })
         }
 
-        fn alloc_frame(&self) -> *mut u8 {
+        /// Allocate one zeroed `page`-aligned frame from this domain's `FramePool`, returning
+        /// `None` on host OOM or when `slab_cap` is reached — never calling `handle_alloc_error`
+        /// (`INVARIANTS.md` #3, `#3509`).
+        fn alloc_frame(&self) -> Option<*mut u8> {
             let frame_bytes = self.seg_bytes() as usize;
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = pool.free_list.pop() {
                 self.live_frames.fetch_add(1, Relaxed);
-                return p;
+                return Some(p);
+            }
+            let next_slab_bytes =
+                ((pool.slabs.len() as u64).saturating_add(1)).saturating_mul(SLAB_BYTES as u64);
+            if next_slab_bytes > pool.slab_cap {
+                return None;
             }
             let layout = Self::slab_layout();
-            // SAFETY: non-zero 64 KiB-aligned layout; ownership recorded in `pool.slabs`.
+            // SAFETY: non-zero 64 KiB-aligned layout; ownership recorded in `pool.slabs` below or
+            // freed immediately on metadata OOM.
             let slab = unsafe { std::alloc::alloc_zeroed(layout) };
             if slab.is_null() {
-                std::alloc::handle_alloc_error(layout);
+                return None;
+            }
+            if pool.slabs.try_reserve(1).is_err() {
+                // SAFETY: `slab` was just allocated with `layout` and not yet recorded.
+                unsafe { std::alloc::dealloc(slab, layout) };
+                return None;
+            }
+            let count = SLAB_BYTES / frame_bytes;
+            if count > 1 && pool.free_list.try_reserve(count - 1).is_err() {
+                // SAFETY: `slab` was just allocated with `layout` and not yet recorded.
+                unsafe { std::alloc::dealloc(slab, layout) };
+                return None;
             }
             pool.slabs.push(slab);
-            let count = SLAB_BYTES / frame_bytes;
             // Push tail frames in reverse so subsequent pops hand out ascending addresses.
             for i in (1..count).rev() {
                 // SAFETY: `i * frame_bytes < SLAB_BYTES` within the newly allocated slab.
                 pool.free_list.push(unsafe { slab.add(i * frame_bytes) });
             }
             self.live_frames.fetch_add(1, Relaxed);
-            slab
+            Some(slab)
         }
 
         fn recycle_frame(&self, p: *mut u8, already_zeroed: bool) {
             let frame_bytes = self.seg_bytes() as usize;
             if !already_zeroed {
-                // SAFETY: `p` is a `frame_bytes`-byte frame owned by `self.pool.slabs` and no
-                // longer referenced from any table slot or live PTE.
-                unsafe { ptr::write_bytes(p, 0, frame_bytes) };
+                // `#3509`: zero with relaxed 64-bit atomic stores rather than non-atomic
+                // `ptr::write_bytes`. Under `RunMode::Parallel`, a sibling worker that fetched a
+                // PTE just before `vm_unmap` cleared it may still have an in-flight access to this
+                // frame; slabs stay allocated until `Sparse::drop`, and atomic zeroing avoids
+                // Rust/TSan/Miri data-race UB.
+                let words = frame_bytes / core::mem::size_of::<AtomicU64>();
+                let base = p as *const AtomicU64;
+                for i in 0..words {
+                    // SAFETY: `p` is `frame_bytes`-aligned (≥ 4 KiB, hence 8-aligned),
+                    // `frame_bytes` is a multiple of 8, and `p..p+frame_bytes` lies inside a slab
+                    // owned by `self.pool.slabs` until `Drop`.
+                    unsafe { (*base.add(i)).store(0, Relaxed) };
+                }
             }
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.free_list.push(p);
@@ -1999,16 +2072,17 @@ mod sparse {
         }
 
         /// The frame holding `off`, committing a zeroed frame from the `FramePool` if absent.
-        fn seg_mut(&self, off: u64) -> Shared {
+        /// Returns `None` on host OOM or when the pool's `slab_cap` is exhausted (`#3509`).
+        fn try_seg_mut(&self, off: u64) -> Option<Shared> {
             let s = off >> self.seg_log2;
-            let t = install(&self.l1[(s >> L2_LOG2) as usize], new_table, free_table);
-            // SAFETY: `install` returned a live `Table` (as in `seg`).
+            let t = install_fallible(&self.l1[(s >> L2_LOG2) as usize], new_table, free_table)?;
+            // SAFETY: `install_fallible` returned a live `Table` (as in `seg`).
             let slot = unsafe { &(*t)[s as usize & (L2_LEN - 1)] };
             let cur = slot.load(Acquire);
             if !cur.is_null() {
-                return Shared::new(cur, self.seg_bytes());
+                return Some(Shared::new(cur, self.seg_bytes()));
             }
-            let fresh = self.alloc_frame();
+            let fresh = self.alloc_frame()?;
             let ptr = match slot.compare_exchange(ptr::null_mut(), fresh, AcqRel, Acquire) {
                 Ok(_) => fresh,
                 Err(winner) => {
@@ -2017,15 +2091,16 @@ mod sparse {
                     winner
                 }
             };
-            Shared::new(ptr, self.seg_bytes())
+            Some(Shared::new(ptr, self.seg_bytes()))
         }
 
         /// Commit (if absent) and return the fixed, `page`-aligned linear pointer for `off`.
+        /// Returns `None` if `off >= self.size` or on `FramePool` OOM (`#3509`).
         pub(super) fn ensure_page_ptr(&self, off: u64) -> Option<*mut u8> {
             if off >= self.size {
                 return None;
             }
-            let s = self.seg_mut(off);
+            let s = self.try_seg_mut(off)?;
             let in_seg = (off & self.seg_mask()) as usize;
             // SAFETY: `in_seg < self.seg_bytes()`, staying within the committed frame.
             Some(unsafe { s.base_ptr().add(in_seg) })
@@ -2088,7 +2163,9 @@ mod sparse {
         }
 
         pub(super) fn set_byte(&self, off: u64, b: u8) {
-            self.seg_mut(off).set_byte(off & self.seg_mask(), b)
+            if let Some(s) = self.try_seg_mut(off) {
+                s.set_byte(off & self.seg_mask(), b);
+            }
         }
 
         pub(super) fn read_word(&self, off: u64, width: u32) -> u64 {
@@ -2104,9 +2181,10 @@ mod sparse {
 
         pub(super) fn write_word(&self, off: u64, width: u32, val: u64) {
             if self.in_one(off, width) {
-                return self
-                    .seg_mut(off)
-                    .write_word(off & self.seg_mask(), width, val);
+                if let Some(s) = self.try_seg_mut(off) {
+                    s.write_word(off & self.seg_mask(), width, val);
+                }
+                return;
             }
             self.write_from(off, &val.to_le_bytes()[..width as usize]);
         }
@@ -2125,7 +2203,9 @@ mod sparse {
                 return self.zero(off, len);
             }
             self.for_segments(off, len, |base, idx, take, _| {
-                self.seg_mut(base).fill(idx, take as u64, b)
+                if let Some(s) = self.try_seg_mut(base) {
+                    s.fill(idx, take as u64, b);
+                }
             });
         }
 
@@ -2171,7 +2251,9 @@ mod sparse {
 
         pub(super) fn write_from(&self, off: u64, data: &[u8]) {
             self.for_segments(off, data.len() as u64, |base, idx, take, done| {
-                self.seg_mut(base).write_from(idx, &data[done..done + take])
+                if let Some(s) = self.try_seg_mut(base) {
+                    s.write_from(idx, &data[done..done + take]);
+                }
             });
         }
 
@@ -2182,13 +2264,14 @@ mod sparse {
         }
 
         pub(super) fn atomic_store(&self, off: u64, width: u32, val: u64) {
-            self.seg_mut(off)
-                .atomic_store(off & self.seg_mask(), width, val)
+            if let Some(s) = self.try_seg_mut(off) {
+                s.atomic_store(off & self.seg_mask(), width, val);
+            }
         }
 
         pub(super) fn atomic_rmw(&self, off: u64, width: u32, op: RmwOp, val: u64) -> u64 {
-            self.seg_mut(off)
-                .atomic_rmw(off & self.seg_mask(), width, op, val)
+            self.try_seg_mut(off)
+                .map_or(0, |s| s.atomic_rmw(off & self.seg_mask(), width, op, val))
         }
 
         pub(super) fn atomic_cmpxchg(
@@ -2198,8 +2281,9 @@ mod sparse {
             expected: u64,
             replacement: u64,
         ) -> u64 {
-            self.seg_mut(off)
-                .atomic_cmpxchg(off & self.seg_mask(), width, expected, replacement)
+            self.try_seg_mut(off).map_or(0, |s| {
+                s.atomic_cmpxchg(off & self.seg_mask(), width, expected, replacement)
+            })
         }
 
         /// Frames installed so far — for tests of laziness & recycling.
@@ -2219,37 +2303,47 @@ mod sparse {
         }
     }
 
-    /// Read `slot`, or install `make()` into it if it is empty. A losing racer frees its own
-    /// allocation and takes the winner's, so every thread sees the same pointer.
-    fn install<T>(slot: &AtomicPtr<T>, make: fn() -> *mut T, free: unsafe fn(*mut T)) -> *mut T {
+    /// Read `slot`, or install `make()` into it if it is empty. Returns `None` if `make()` returns
+    /// null (host OOM). A losing racer frees its own allocation and takes the winner's, so every
+    /// thread sees the same pointer.
+    fn install_fallible<T>(
+        slot: &AtomicPtr<T>,
+        make: fn() -> *mut T,
+        free: unsafe fn(*mut T),
+    ) -> Option<*mut T> {
         let cur = slot.load(Acquire);
         if !cur.is_null() {
-            return cur;
+            return Some(cur);
         }
         let fresh = make();
+        if fresh.is_null() {
+            return None;
+        }
         match slot.compare_exchange(ptr::null_mut(), fresh, AcqRel, Acquire) {
-            Ok(_) => fresh,
+            Ok(_) => Some(fresh),
             Err(winner) => {
                 // SAFETY: `fresh` was never published, so this thread holds the only pointer to it.
                 unsafe { free(fresh) };
-                winner
+                Some(winner)
             }
         }
     }
 
     fn new_table() -> *mut Table {
-        let slots: Box<[AtomicPtr<u8>]> = (0..L2_LEN)
-            .map(|_| AtomicPtr::new(ptr::null_mut()))
-            .collect();
-        let table: Box<Table> = slots.try_into().expect("exactly L2_LEN slots");
-        Box::into_raw(table)
+        let layout = Layout::new::<Table>();
+        // SAFETY: `Table` is `[AtomicPtr<u8>; L2_LEN]`; all-zero bytes are valid null
+        // `AtomicPtr<u8>` slots. Calling `alloc_zeroed` directly returns null on host OOM rather
+        // than aborting (`INVARIANTS.md` #3, `#3509`).
+        unsafe { std::alloc::alloc_zeroed(layout) as *mut Table }
     }
 
     /// # Safety
     /// `t` came from `new_table` and is not reachable from the top level.
     unsafe fn free_table(t: *mut Table) {
-        // SAFETY: `t` is a `Box<Table>` `new_table` leaked.
-        drop(unsafe { Box::from_raw(t) });
+        if !t.is_null() {
+            // SAFETY: `t` was allocated by `new_table` with `Layout::new::<Table>()`.
+            unsafe { std::alloc::dealloc(t as *mut u8, Layout::new::<Table>()) };
+        }
     }
 
     impl Drop for Sparse {
@@ -2261,7 +2355,7 @@ mod sparse {
                 }
                 // SAFETY: `&mut self`: no accessor is running, so every installed L2 table is
                 // reachable only from here and freed exactly once.
-                drop(unsafe { Box::from_raw(t) });
+                unsafe { free_table(t) };
             }
             let layout = Self::slab_layout();
             let pool = self.pool.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -3453,5 +3547,75 @@ mod backing_bound_tests {
                 "200 map/unmap cycles recycled frames inside a single 64 KiB slab (page={page})"
             );
         }
+    }
+
+    #[test]
+    fn sparse_frame_pool_fallible_oom_returns_none_without_abort() {
+        let page = 16384u64; // 4 frames per 64 KiB slab
+        let r = Region::sparse_paged_capped(1u64 << 28, page, 65536).expect("capped sparse_paged");
+        assert!(r.is_frame_pooled());
+        assert!(r.is_slab_capped());
+
+        // First 4 distinct pages fit inside the single 64 KiB slab cap.
+        for i in 0..4u64 {
+            let va = (16u64 << 20) + i * page;
+            assert!(r.ensure_page_ptr(va).is_some(), "frame {i} fits in slab");
+            r.write_word(va, 8, 0xCAFE_0000 + i);
+            assert_eq!(r.read_word(va, 8), 0xCAFE_0000 + i);
+        }
+        assert_eq!(r.live_frame_bytes(), Some(4 * page));
+        assert_eq!(r.pool_slab_bytes(), Some(65536));
+
+        // 5th distinct page would require a second 64 KiB slab -> returns None cleanly (no abort).
+        let va5 = (16u64 << 20) + 4 * page;
+        assert!(
+            r.ensure_page_ptr(va5).is_none(),
+            "exceeding slab_cap must return None, not abort"
+        );
+        assert!(!r.has_committed_page(va5));
+        assert_eq!(r.live_frame_bytes(), Some(4 * page));
+        assert_eq!(r.pool_slab_bytes(), Some(65536));
+
+        // Direct writes past OOM fail safely without aborting or corrupting committed frames.
+        r.write_word(va5, 8, 0xDEAD);
+        assert_eq!(r.read_word(va5, 8), 0);
+
+        // Freeing one frame recycles it into the free list so `va5` can now succeed within cap!
+        r.free_page(16u64 << 20);
+        assert_eq!(r.live_frame_bytes(), Some(3 * page));
+        assert!(
+            r.ensure_page_ptr(va5).is_some(),
+            "freed frame must satisfy next commit within slab_cap"
+        );
+        assert_eq!(r.read_word(va5, 8), 0, "recycled frame must be zeroed");
+        assert_eq!(r.pool_slab_bytes(), Some(65536));
+    }
+
+    #[test]
+    fn sparse_frame_pool_parallel_recycle_and_read_no_race() {
+        let page = 4096u64;
+        let r = Region::sparse_paged(1u64 << 24, page).expect("sparse_paged");
+        let va = 64 * page;
+        let iters: u64 = if cfg!(miri) { 20 } else { 2_000 };
+        let done = core::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|sc| {
+            let r_ref = &r;
+            let done_ref = &done;
+            sc.spawn(move || {
+                while !done_ref.load(Ordering::Acquire) {
+                    // Concurrent 64-bit atomic loads racing against `free_page` atomic zeroing.
+                    let v = r_ref.atomic_load(va, 8);
+                    assert!(v == 0 || v == 0x5A5A_5A5A_5A5A_5A5A);
+                }
+            });
+            for _ in 0..iters {
+                let p = r.ensure_page_ptr(va).expect("commit");
+                assert!(!p.is_null());
+                r.atomic_store(va, 8, 0x5A5A_5A5A_5A5A_5A5A);
+                r.free_page(va);
+            }
+            done.store(true, Ordering::Release);
+        });
     }
 }
