@@ -12812,15 +12812,19 @@ fn restore_domain_from_artifact(
                     (same_flavor, false)
                 } else if *digest != [0u8; 32] && *digest == art.module_digest {
                     (engine.clone(), false)
-                } else if cut.host_has_module_loader {
-                    let Some(ir_bytes) = module_ir.as_deref() else {
+                } else if let Some(ir_bytes) = module_ir.as_deref() {
+                    if !cut.host_has_module_loader {
                         return Err(RuntimeSnapshotError::DigestMismatch);
-                    };
+                    }
                     let compiled =
                         resolve_nested_engine(&engine, art.module_digest, *digest, Some(ir_bytes))?;
                     (compiled, true)
                 } else {
-                    return Err(RuntimeSnapshotError::DigestMismatch);
+                    // Host-granted `GrantKind::Module` intentionally withheld by the restoring
+                    // host (e.g. a bootstrap child image already spawned before freeze): attenuate
+                    // by leaving the handle slot ungranted so any post-thaw use traps `CapFault`
+                    // (INVARIANTS #3).
+                    continue;
                 };
                 (
                     temen_ir::cap_id::CODE,

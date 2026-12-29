@@ -4160,17 +4160,17 @@ block 0 () {
     )
     .expect("thaw with matching GrantKind::Module");
     assert_eq!(hm_thaw.exit, ContextExit::Returned(vec![42]));
-    assert!(
-        matches!(
-            thaw(
-                compile_bytecode(&host_mod_parent).expect("compile hmp"),
-                hmp_digest,
-                0,
-                &hm_snap,
-                make_hm_cfg(false, false),
-            ),
-            Err(RuntimeSnapshotError::DigestMismatch)
-        ),
-        "thaw withholding GrantKind::Module must fail closed with DigestMismatch"
+    let hm_withheld = thaw(
+        compile_bytecode(&host_mod_parent).expect("compile hmp"),
+        hmp_digest,
+        0,
+        &hm_snap,
+        make_hm_cfg(false, false),
+    )
+    .expect("withholding an unused host Module grant attenuates cleanly");
+    assert_eq!(
+        hm_withheld.exit,
+        ContextExit::Trapped(Trap::CapFault),
+        "using a withheld host GrantKind::Module after thaw must trap CapFault"
     );
 }
