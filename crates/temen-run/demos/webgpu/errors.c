@@ -26,11 +26,12 @@ static const char shader[] =
     "  if (g.x < arrayLength(&b)) { b[g.x] = a[g.x] + 1u; }\n"
     "}\n";
 
-/* Submits the stream, and says whether it ran and WebGPU then reported an error. */
+/* Submits the stream, and says whether it reported an error (either refused up-front by protocol
+ * metering with a negative errno, or rejected asynchronously by WebGPU). */
 static int reported(gpu_stream *s, const char *what) {
   long r = gpu_submit(s);
   long n = gpu_error(why, sizeof why);
-  int ok = r == 0 && n > 0;
+  int ok = r <= 0 && n > 0;
   printf("%s: %s (%s)\n", what, ok ? "reported" : "NOT REPORTED", why);
   return ok;
 }

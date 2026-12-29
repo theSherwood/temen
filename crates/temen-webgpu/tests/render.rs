@@ -28,7 +28,7 @@ fn demo_webgpu_render() {
                 format,
                 frames: frames.clone(),
             };
-            let caps = [("webgpu", temen_webgpu::webgpu_cap(surface))];
+            let caps = [("webgpu", temen_run::webgpu::webgpu_cap(surface))];
             let stdout = common::run(&inst, backend, &caps);
             assert!(
                 stdout.contains(&format!("surface: 64x64 format {code}: OK"))

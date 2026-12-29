@@ -22,6 +22,8 @@
 //! Kept in its own workspace-excluded crate (like `temen-llvm`) so the heavy `wgpu` dependency
 //! never enters the default build.
 
+pub mod wgsl;
+
 #[cfg(feature = "cap")]
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -39,9 +41,10 @@ use temen_gpu::{op, tex_op};
 #[cfg(feature = "cap")]
 use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem};
 #[cfg(feature = "cap")]
-use temen_run::HostCap;
-#[cfg(feature = "cap")]
 use temen_runtime::{CapHandler, CapResult};
+
+/// Resource and work ceilings enforced on every host (`#2330` B, `#2839`).
+pub use temen_gpu::GpuLimits;
 
 /// What an embedder's window must be for [`Surface::Window`]: wgpu's, so that an embedder names
 /// it without depending on wgpu itself. A winit window is one, as is anything with raw window and
@@ -164,6 +167,8 @@ pub struct WebGpuHub {
 struct HubInner {
     /// Optional window handle used to select a presentation-compatible adapter on first open.
     preferred_window: Option<Arc<dyn WindowHandle>>,
+    /// Resource and work ceilings enforced for every domain on this hub (`#2330` B).
+    limits: GpuLimits,
     device: Mutex<Option<Result<SharedDevice, String>>>,
     /// Serializes `push_error_scope` / `pop_error_scope` across domains sharing one `wgpu::Device`
     /// so validation/OOM errors are strictly attributed to the submitting domain.
@@ -179,6 +184,7 @@ impl Default for HubInner {
     fn default() -> Self {
         HubInner {
             preferred_window: None,
+            limits: GpuLimits::default(),
             device: Mutex::new(None),
             scope_lock: Mutex::new(()),
             #[cfg(feature = "cap")]
@@ -302,6 +308,16 @@ impl WebGpuHub {
         Self::default()
     }
 
+    /// Creates a new shared WebGPU hub enforcing explicit [`GpuLimits`] (`#2330` B).
+    pub fn with_limits(limits: GpuLimits) -> Self {
+        WebGpuHub {
+            inner: Arc::new(HubInner {
+                limits,
+                ..HubInner::default()
+            }),
+        }
+    }
+
     /// Creates a new shared WebGPU hub whose shared adapter is selected to be compatible with
     /// `window` so a windowed compositor and offscreen producer domains share one `wgpu::Device`.
     pub fn with_window(window: Arc<dyn WindowHandle>) -> Self {
@@ -313,26 +329,30 @@ impl WebGpuHub {
         }
     }
 
-    /// Creates a `temen-runtime` [`CapHandler`] bound to `surface` and backed by this hub's shared
-    /// device (for direct `CapRouter` wiring).
-    #[cfg(feature = "cap")]
-    pub fn cap_handler(&self, surface: Surface) -> Arc<dyn CapHandler> {
-        Arc::new(WgpuCap(Mutex::new(temen_gpu::Gpu::new(Wgpu::new_in_hub(
-            self.clone(),
-            surface,
-        )))))
+    /// Creates a new shared WebGPU hub bound to `window` and enforcing explicit [`GpuLimits`].
+    pub fn with_window_and_limits(window: Arc<dyn WindowHandle>, limits: GpuLimits) -> Self {
+        WebGpuHub {
+            inner: Arc::new(HubInner {
+                preferred_window: Some(window),
+                limits,
+                ..HubInner::default()
+            }),
+        }
     }
 
-    /// Grants a `webgpu` capability bound to `surface` and backed by this hub's shared device.
-    ///
-    /// Each domain granted this capability receives its own isolated [`temen_gpu::Session`] and
-    /// object ID namespace, while sharing the underlying `wgpu::Device` so read-only exported
-    /// textures can be sampled across domains with zero CPU copies (`#3330`).
+    /// The resource and work ceilings enforced on this hub.
+    pub fn limits(&self) -> GpuLimits {
+        self.inner.limits
+    }
+
+    /// Creates a `temen-runtime` [`CapHandler`] bound to `surface` and backed by this hub's shared
+    /// device (for direct `CapRouter` wiring or `temen_run::webgpu::webgpu_cap`).
     #[cfg(feature = "cap")]
-    pub fn cap(&self, surface: Surface) -> HostCap {
-        let hub = self.clone();
-        // The guest's objects live on the GPU, which nothing here serializes (#1699).
-        HostCap::cap_handler(0, move || hub.cap_handler(surface.clone()))
+    pub fn cap_handler(&self, surface: Surface) -> Arc<dyn CapHandler> {
+        Arc::new(WgpuCap(Mutex::new(temen_gpu::Gpu::with_limits(
+            Wgpu::new_in_hub(self.clone(), surface),
+            self.inner.limits,
+        ))))
     }
 }
 
@@ -533,18 +553,6 @@ impl CapHandler for WgpuCap {
             }
         }
     }
-}
-
-/// The `webgpu` capability: grant it under the name `"webgpu"`. Each host instantiation holds its
-/// own device, made on first use. For cross-domain zero-copy texture sharing (`#3330`), construct
-/// capabilities from a shared [`WebGpuHub`].
-#[cfg(feature = "cap")]
-pub fn webgpu_cap(surface: Surface) -> HostCap {
-    let hub = match &surface {
-        Surface::Window { window, .. } => WebGpuHub::with_window(Arc::clone(window)),
-        _ => WebGpuHub::new(),
-    };
-    hub.cap(surface)
 }
 
 /// Whether this host has an adapter, hardware or software.
@@ -788,6 +796,8 @@ pub struct Wgpu {
     /// Whether the texture acquired is the surface's, which present shows, rather than a stand-in
     /// for a frame the surface could not give.
     shown: bool,
+    /// Number of command-encoder submits pushed since the last device queue drain (`#2330` B.3).
+    in_flight_submits: u32,
     /// The first error wgpu reported since the guest last asked.
     error: Arc<Mutex<Option<String>>>,
 }
@@ -813,6 +823,7 @@ impl Wgpu {
             upload_scratch: Vec::new(),
             offscreen: None,
             shown: false,
+            in_flight_submits: 0,
             error: Arc::default(),
         }
     }
@@ -1188,9 +1199,15 @@ impl Wgpu {
         }
     }
 
-    fn flush(&self, enc: &mut Option<wgpu::CommandEncoder>) {
+    fn flush(&mut self, enc: &mut Option<wgpu::CommandEncoder>) {
         if let Some(e) = enc.take() {
+            let max_in_flight = self.hub.inner.limits.max_in_flight_submits;
             self.dev().queue.submit(Some(e.finish()));
+            self.in_flight_submits = self.in_flight_submits.saturating_add(1);
+            if max_in_flight > 0 && self.in_flight_submits >= max_in_flight {
+                let _ = self.dev().device.poll(wgpu::Maintain::Wait);
+                self.in_flight_submits = 0;
+            }
         }
     }
 
@@ -1643,13 +1660,21 @@ impl Wgpu {
                     border_color: None,
                 })),
             ),
-            Command::CreateShaderModule { id, wgsl } => (
-                *id,
-                Obj::Module(d.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: None,
-                    source: wgpu::ShaderSource::Wgsl((*wgsl).to_owned().into()),
-                })),
-            ),
+            Command::CreateShaderModule { id, wgsl } => {
+                // Inject loop fuel (#2330 B.2) and deterministic ReadZeroSkipWrite OOB bounds
+                // checks (#2330 C) so shaders terminate and behave identically across Vulkan,
+                // Metal, DX12, and browser hosts. Invalid guest WGSL falls through so wgpu's error
+                // scope reports the exact diagnostic as a value.
+                let hardened = wgsl::harden_wgsl(wgsl, self.hub.inner.limits.max_shader_loop_iters)
+                    .unwrap_or_else(|_| (*wgsl).to_owned());
+                (
+                    *id,
+                    Obj::Module(d.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: None,
+                        source: wgpu::ShaderSource::Wgsl(hardened.into()),
+                    })),
+                )
+            }
             Command::CreateRenderPipeline(p) => (p.id, Obj::Render(self.render_pipeline(p))),
             Command::CreateComputePipeline { id, module, entry } => (
                 *id,

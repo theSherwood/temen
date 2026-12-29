@@ -14,23 +14,25 @@ publish = false
 # lavapipe (Mesa software Vulkan) in CI, and fail on a host with none.
 
 [features]
-# The capability a guest is granted (`webgpu_cap`), which needs temen's VM. A host that runs the
-# protocol in-process, with no guest, turns it off and takes the backend alone (`Wgpu`).
+# The `temen-runtime` `CapHandler` (`WebGpuHub::cap_handler`), which needs `temen-kernel` +
+# `temen-runtime`. Hosts running the protocol in-process without a VM can disable default features.
 default = ["cap"]
-cap = ["dep:temen-run", "dep:temen-kernel", "dep:temen-runtime"]
+cap = ["dep:temen-kernel", "dep:temen-runtime"]
 
 [dependencies]
 temen-gpu = { path = "../temen-gpu" }
-temen-run = { path = "../temen-run", optional = true }
 temen-kernel = { path = "../temen-kernel", optional = true }
 temen-runtime = { path = "../temen-runtime", optional = true }
 wgpu = "24"
+naga = { version = "24", features = ["wgsl-in", "wgsl-out"] }
 pollster = "0.4"
 
 [dev-dependencies]
+temen-encode = { path = "../temen-encode" }
 temen-gpu = { path = "../temen-gpu" }
 temen-ir = { path = "../temen-ir" }
 temen-llvm = { path = "../temen-llvm" }
+temen-run = { path = "../temen-run", features = ["webgpu"] }
 temen-text = { path = "../temen-text" }
 temen-verify = { path = "../temen-verify" }
 # Encode the guest-rendered RGBA into a PNG (demo 3 artifact) in the test.

@@ -4,7 +4,7 @@
 
 This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` split with one canonical view over `temen-runtime` (`INVARIANTS.md` #14, #15). Pure-ISA op lowering lives in [`OPS_PARITY.md`](OPS_PARITY.md).
 
-**356 of 356 cells audited** (268 ✅ Full · 53 🔶 Conditional · 27 ⛔ Declines · 8 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
+**356 of 356 cells audited** (268 ✅ Full · 61 🔶 Conditional · 27 ⛔ Declines · 0 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
 
 ## Legend
 
@@ -47,7 +47,7 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 | `Jit` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `FreezeAuthority` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `Attester` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `WebGPU` | 🚧 | 🚧 | 🚧 | 🔶 | ⛔ | 🚧 | ⛔ | 🚧 | 🚧 | 🚧 | 🚧 | 🔶 |
+| `WebGPU` | 🔶 | 🔶 | 🔶 | 🔶 | ⛔ | 🔶 | ⛔ | 🔶 | 🔶 | 🔶 | 🔶 | 🔶 |
 | `HostIface` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 | ✅ | ✅ |
 | `Offer` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `LiveImpl` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -84,15 +84,15 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 - *Freeze/Thaw* ⛔ — Attester authority is never serialized into untrusted snapshot bytes (#3263)
 
 **`WebGPU`**
-- *Coop* 🚧 — WebGPU capability is not yet promoted into temen-run / standard native runtime (#2839)
-- *Parallel* 🚧 — WebGPU capability is not yet promoted into temen-run / standard native runtime (#2839)
-- *Cranelift* 🚧 — WebGPU capability is not yet promoted into temen-run / standard native runtime (#2839)
-- *Held* 🚧 — WebGPU capability is not yet promoted into temen-run (#2839)
+- *Coop* 🔶 — promoted behind temen-run's opt-in webgpu feature when a hardware or software (lavapipe) adapter is available (#2839, #2330)
+- *Parallel* 🔶 — promoted behind temen-run's opt-in webgpu feature when an adapter is available (#2839, #2330)
+- *Cranelift* 🔶 — promoted behind temen-run's opt-in webgpu feature when an adapter is available (#2839, #2330)
+- *Held* 🔶 — CoopPump / ParallelRun over temen-run --features webgpu when an adapter is available (#2839)
 - *Freeze/Thaw* ⛔ — live GPU device/buffer handles are external host state and non-durable
-- *Debugger* 🚧 — WebGPU capability is not yet promoted into temen-run (#2839)
-- *Session* 🚧 — WebGPU capability is not yet promoted into temen-run (#2839)
-- *Nesting* 🚧 — WebGPU nesting promotion tracked in #2839
-- *Code Origin* 🚧 — WebGPU code-origin promotion tracked in #2839
+- *Debugger* 🔶 — RuntimeDebugSession over temen-run --features webgpu when an adapter is available (#2839)
+- *Session* 🔶 — DomainSession persistent GPU objects over temen-run --features webgpu when an adapter is available (#2839)
+- *Nesting* 🔶 — re-grantable into §14 children via Instantiator op 0 over temen-run --features webgpu (#2839)
+- *Code Origin* 🔶 — identical from §22 guest-JIT units over temen-run --features webgpu (#2839)
 
 **`HostIface`**
 - *Freeze/Thaw* 🔶 — durable when the host re-supplies the matching named grant on thaw

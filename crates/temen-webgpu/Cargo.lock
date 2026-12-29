@@ -1675,6 +1675,7 @@ dependencies = [
  "temen-runtime",
  "temen-text",
  "temen-verify",
+ "temen-webgpu",
  "windows-sys 0.59.0",
 ]
 
@@ -1721,8 +1722,10 @@ name = "temen-webgpu"
 version = "0.0.0"
 dependencies = [
  "image",
+ "naga",
  "pollster",
  "raw-window-handle",
+ "temen-encode",
  "temen-gpu",
  "temen-ir",
  "temen-kernel",

@@ -44,7 +44,7 @@ use alloc::vec::Vec;
 
 pub use command::{decode, Command, Encoder};
 pub use enums::TextureFormat;
-pub use session::{Kind, Session};
+pub use session::{GpuLimits, Kind, RefusalKind, Session};
 
 /// An object's id, chosen by the guest: 1 up to [`session::MAX_IDS`].
 pub type Id = u32;
@@ -80,6 +80,7 @@ pub mod tex_op {
 pub mod errno {
     pub const ENOENT: i64 = -2;
     pub const EAGAIN: i64 = -11;
+    pub const ENOMEM: i64 = -12;
     pub const EFAULT: i64 = -14;
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
@@ -184,8 +185,13 @@ pub struct Gpu<B> {
 
 impl<B: Backend> Gpu<B> {
     pub fn new(backend: B) -> Self {
+        Self::with_limits(backend, GpuLimits::default())
+    }
+
+    /// Creates a `Gpu` capability instance enforcing explicit [`GpuLimits`] (`#2330` B).
+    pub fn with_limits(backend: B, limits: GpuLimits) -> Self {
         Gpu {
-            session: Session::new(),
+            session: Session::with_limits(limits),
             backend,
             error: None,
         }
@@ -225,6 +231,7 @@ impl<B: Backend> Gpu<B> {
                 }
                 match self.backend.readback(buffer as Id) {
                     Readback::Ready(bytes) => {
+                        self.session.complete_readback(buffer as Id);
                         let n = bytes.len().min(len as usize);
                         if window.write(ptr as u64, &bytes[..n]).is_none() {
                             return errno::EFAULT;
@@ -232,7 +239,10 @@ impl<B: Backend> Gpu<B> {
                         bytes.len() as i64
                     }
                     Readback::Pending => errno::EAGAIN,
-                    Readback::None => errno::ENOENT,
+                    Readback::None => {
+                        self.session.complete_readback(buffer as Id);
+                        errno::ENOENT
+                    }
                 }
             }
             op::ERROR => {
@@ -329,8 +339,12 @@ impl<B: Backend> Gpu<B> {
             }
         }
         if let Err(r) = self.session.check(&cmds) {
+            let err = match r.kind {
+                RefusalKind::Invalid => errno::EINVAL,
+                RefusalKind::OutOfMemory => errno::ENOMEM,
+            };
             return self.fail(
-                errno::EINVAL,
+                err,
                 format!("command {} ({}): {}", r.index, r.command, r.what),
             );
         }

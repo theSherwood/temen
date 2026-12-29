@@ -12,7 +12,7 @@ fn guest_errors_are_values() {
     for backend in common::ENGINES {
         let caps = [(
             "webgpu",
-            temen_webgpu::webgpu_cap(temen_webgpu::Surface::None),
+            temen_run::webgpu::webgpu_cap(temen_webgpu::Surface::None),
         )];
         let stdout = common::run(&inst, backend, &caps);
         for case in [

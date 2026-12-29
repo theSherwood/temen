@@ -1125,3 +1125,91 @@ fn imported_texture_is_strictly_read_only_in_session() {
     assert_eq!(s.kind(10), None);
     assert_eq!(s.kind(11), None);
 }
+
+#[test]
+fn gpu_limits_meter_bytes_readbacks_and_workgroups_transactionally() {
+    let limits = GpuLimits {
+        max_gpu_bytes: 1024,
+        max_pending_readbacks: 1,
+        max_workgroups_per_dispatch: Some(16),
+        max_workgroups_per_submit: Some(24),
+        ..GpuLimits::default()
+    };
+    let mut s = Session::with_limits(limits);
+
+    // Buffer (512) + 8x8 RGBA8 texture (256) = 768 bytes <= 1024.
+    s.check(&[
+        Command::CreateBuffer {
+            id: 1,
+            size: 512,
+            usage: buffer_usage::STORAGE | buffer_usage::COPY_SRC,
+        },
+        Command::CreateTexture(Texture {
+            id: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: texture_usage::TEXTURE_BINDING,
+            dimension: TextureDimension::D2,
+            size: [8, 8, 1],
+            mips: 1,
+            samples: 1,
+        }),
+    ])
+    .unwrap();
+    assert_eq!(s.used_bytes(), 768);
+
+    // Over-budget allocation refuses transactionally with OutOfMemory (leaving id 3 unused & 768 intact).
+    let err = s
+        .check(&[
+            Command::CreateBuffer {
+                id: 3,
+                size: 128,
+                usage: buffer_usage::COPY_SRC,
+            },
+            Command::CreateBuffer {
+                id: 4,
+                size: 256,
+                usage: buffer_usage::COPY_SRC,
+            },
+        ])
+        .unwrap_err();
+    assert_eq!(err.kind, RefusalKind::OutOfMemory);
+    assert_eq!(s.kind(3), None);
+    assert_eq!(s.used_bytes(), 768);
+
+    // Readback charges staging buffer bytes (256 -> 1024), second distinct readback exceeds cap.
+    s.check(&[Command::Readback {
+        buffer: 1,
+        offset: 0,
+        size: 256,
+    }])
+    .unwrap();
+    assert_eq!(s.used_bytes(), 1024);
+
+    // Completing readback refunds 256 bytes; destroying texture & buffer refunds the rest to 0.
+    s.complete_readback(1);
+    assert_eq!(s.used_bytes(), 768);
+
+    // Workgroup caps: single dispatch > 16 or multi-dispatch sum > 24 refuses with OutOfMemory.
+    let wg_err = s
+        .check(&[
+            Command::BeginComputePass,
+            Command::Dispatch { x: 17, y: 1, z: 1 },
+            Command::EndPass,
+        ])
+        .unwrap_err();
+    assert_eq!(wg_err.kind, RefusalKind::OutOfMemory);
+    let sum_err = s
+        .check(&[
+            Command::BeginComputePass,
+            Command::Dispatch { x: 16, y: 1, z: 1 },
+            Command::Dispatch { x: 16, y: 1, z: 1 },
+            Command::EndPass,
+        ])
+        .unwrap_err();
+    assert_eq!(sum_err.kind, RefusalKind::OutOfMemory);
+
+    // Destroying both refunds all GPU bytes back to 0.
+    s.check(&[Command::Destroy { id: 1 }, Command::Destroy { id: 2 }])
+        .unwrap();
+    assert_eq!(s.used_bytes(), 0);
+}

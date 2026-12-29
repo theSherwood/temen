@@ -98,7 +98,7 @@ fn resize_cap(size: Size) -> temen_run::HostCap {
 fn run(surface: Surface, size: Size, backend: temen_run::Backend) -> String {
     let inst = common::guest("surface");
     let caps = [
-        ("webgpu", temen_webgpu::webgpu_cap(surface)),
+        ("webgpu", temen_run::webgpu::webgpu_cap(surface)),
         ("resize", resize_cap(size)),
     ];
     let stdout = common::run(&inst, backend, &caps);
