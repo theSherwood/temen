@@ -140,7 +140,6 @@ const SETJMP_RT: &str =
 const NO_WASM_OP: &str = "no core-wasm opcode (relaxed-SIMD / scalar-fma only)";
 const SERVE: &str =
     "native serve-loop core (svc.poll/svc.wait) for a serve-qualified module; else folds to Bytecode";
-const FUEL_BC: &str = "declines the module (folds to Bytecode) rather than adding a native op";
 const EXEC_GAP: &str =
     "image-replace on Bytecode (Op::ExecModule); Cranelift declines the module (#2555, FORK.md §8.6)";
 
@@ -188,10 +187,9 @@ pub fn parity_capcall(type_id: u32, op: u32) -> [Cell; 4] {
             [F, F, F, leaf]
         }
 
-        // `fuel.remaining` (12): Cranelift lowers it inline (it owns the fuel cell's address).
-        (t, o) if t == self_ty && o == capcall::FUEL_REMAINING => {
-            [F, cell(Status::NotYet, FUEL_BC), F, leaf]
-        }
+        // `fuel.remaining` (12): served natively on Bytecode (`temen-runtime/src/powerbox.rs`)
+        // and Cranelift; leaf-folds on wasm-JIT.
+        (t, o) if t == self_ty && o == capcall::FUEL_REMAINING => [F, F, F, leaf],
 
         // `exec_module` (13): `execve` image-replace.
         (t, o) if t == self_ty && o == capcall::EXEC => {
