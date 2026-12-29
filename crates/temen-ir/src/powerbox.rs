@@ -8,8 +8,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{
-    data_funcref_targets, errno, offset_func_indices, ConvOp, Data, Export, Func, FuncIdx, Inst,
-    Memory, Module, StoreOp, Terminator, ValIdx, ValType,
+    data_funcref_targets, errno, offset_func_indices, ConvOp, Data, Export, Func, FuncIdx,
+    FuncType, Import, ImportMode, ImportShape, Inst, LinkUnit, Memory, Module, StoreOp, Terminator,
+    TypeEntry, ValIdx, ValType, HEAP_BASE_SYM,
 };
 
 /// Sentinel handle in a §14 spawn grant record (`VM_EMPTY`, #2219) that intentionally leaves an
@@ -853,6 +854,140 @@ fn synth_start(
         func: 0,
     });
     Ok(module)
+}
+
+/// Synthesizes a Stage 4 PIC §14 child-entry `_start` [`LinkUnit`] (`(i64) -> (i64)`, func 0)
+/// that computes the post-link data-stack base via [`Inst::DataTop`] and calls `entry_sym` via
+/// [`Inst::CallSym`] (`#3522`).
+///
+/// When `seed_heap_base` is true, also initializes `POWERBOX_HEAP_BRK` and `POWERBOX_HEAP_TOP`
+/// from [`HEAP_BASE_SYM`] so guest `sbrk` starts cleanly above the linked static data + stack.
+/// `entry_ft` must take `()` or `(i64)` and return `()`, `i32`, or `i64` (widened to `i64`).
+pub fn synth_pic_child_start_unit(
+    entry_sym: &str,
+    entry_ft: &FuncType,
+    seed_heap_base: bool,
+    min_memory_log2: Option<u8>,
+) -> Result<LinkUnit, String> {
+    synth_pic_child_start_unit_named(
+        "_start",
+        entry_sym,
+        entry_ft,
+        seed_heap_base,
+        min_memory_log2,
+    )
+}
+
+/// Like [`synth_pic_child_start_unit`], exporting the synthesized trampoline under `export_name`
+/// (e.g. a custom child-entry symbol when wrapping an existing library unit).
+pub fn synth_pic_child_start_unit_named(
+    export_name: &str,
+    entry_sym: &str,
+    entry_ft: &FuncType,
+    seed_heap_base: bool,
+    min_memory_log2: Option<u8>,
+) -> Result<LinkUnit, String> {
+    let entry_takes_sp = match entry_ft.params.as_slice() {
+        [ValType::I64] => true,
+        [] => false,
+        other => {
+            return Err(format!(
+                "PIC child entry `{entry_sym}` must take () or (i64), got {other:?}"
+            ));
+        }
+    };
+    if !matches!(
+        entry_ft.results.as_slice(),
+        [] | [ValType::I32] | [ValType::I64]
+    ) {
+        return Err(format!(
+            "PIC child entry `{entry_sym}` result must widen to i64, got {:?}",
+            entry_ft.results
+        ));
+    }
+
+    let mut func = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let mut insts: Vec<Inst> = Vec::new();
+    let mut next: ValIdx = 1; // v0 is the §14 starter cap (i64)
+
+    if seed_heap_base {
+        let heap_base_sym = func.push_sym(HEAP_BASE_SYM.as_bytes());
+        insts.push(Inst::DataSym {
+            name: heap_base_sym,
+            addend: 0,
+            tls: false,
+        });
+        let hb = next;
+        next += 1;
+        for off in [POWERBOX_HEAP_BRK, POWERBOX_HEAP_TOP] {
+            insts.push(Inst::ConstI64((POWERBOX_NULL_GUARD + off) as i64));
+            let addr = next;
+            next += 1;
+            insts.push(Inst::Store {
+                op: StoreOp::I64,
+                addr,
+                value: hb,
+                offset: 0,
+            });
+        }
+    }
+
+    let args = if entry_takes_sp {
+        insts.push(Inst::DataTop);
+        let sp = next;
+        next += 1;
+        func.push_vals(&[sp])
+    } else {
+        func.push_vals(&[])
+    };
+    insts.push(Inst::ConstI32(0));
+    let dummy_handle = next;
+    next += 1;
+    insts.push(Inst::CallSym {
+        import: 0,
+        handle: dummy_handle,
+        args,
+    });
+
+    let ret_val = match entry_ft.results.as_slice() {
+        [] => {
+            insts.push(Inst::ConstI64(0));
+            next
+        }
+        [ValType::I64] => next,
+        [ValType::I32] => {
+            let call_res = next;
+            insts.push(Inst::Convert {
+                op: ConvOp::ExtendI32U,
+                a: call_res,
+            });
+            call_res + 1
+        }
+        _ => unreachable!(),
+    };
+    let ret = func.ret(&[ret_val]);
+    func.push_block(0, &[ValType::I64], &insts, ret);
+
+    let module = Module {
+        memory: min_memory_log2.map(|size_log2| Memory { size_log2 }),
+        types: vec![TypeEntry::Func(entry_ft.clone())],
+        imports: vec![Import {
+            name: entry_sym.to_string(),
+            shape: ImportShape::Func(0),
+            mode: ImportMode::Required,
+        }],
+        funcs: vec![func],
+        exports: vec![Export {
+            name: export_name.to_string(),
+            func: 0,
+        }],
+        ..Module::default()
+    };
+    Ok(LinkUnit {
+        exports: vec![(export_name.to_string(), 0)],
+        data_exports: Vec::new(),
+        module,
+    })
 }
 
 #[cfg(test)]
