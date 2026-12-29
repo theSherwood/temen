@@ -337,3 +337,241 @@ block 1 () {
         assert_eq!(out.exit, ContextExit::Trapped(Trap::Killed), "{label}");
     }
 }
+
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+#[test]
+fn cranelift_coop_pump_cap_park_stdin_idle_and_freeze_thaw_2561() {
+    let h_cap = temen_ir::handles::pack(0, 1);
+    let h_in = temen_ir::handles::pack(1, 1);
+    let hp_tid = temen_ir::cap_id::GUEST_IMPL_BASE;
+    let m = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh_cap = i32.const {h_cap}
+  varg = i64.const 100
+  vc = call.cap {hp_tid} 0 (i64) -> (i64) vh_cap (varg)
+  vh_in = i32.const {h_in}
+  vbuf = i64.const 32768
+  vlen = i64.const 4
+  vn = call.cap 0 0 (i64, i64) -> (i64) vh_in (vbuf, vlen)
+  vword = i64.load vbuf
+  vmask = i64.const 255
+  vbyte = i64.and vword vmask
+  vsum1 = i64.add vc vn
+  vsum = i64.add vsum1 vbyte
+  return vsum
+}}
+}}
+"#
+    ));
+
+    let make_cfg = |pb: &Arc<StdPowerbox>, hub: &Arc<temen_runtime::DeclaredCapHub>| {
+        let mut router = CapRouter::new();
+        router.route_handle(temen_ir::cap_id::GUEST_IMPL_BASE, 100, hub.handler("ask"));
+        router.route_type(
+            temen_ir::cap_id::STREAM,
+            Arc::clone(pb) as Arc<dyn CapHandler>,
+        );
+        RunConfig {
+            caps: Arc::new(router),
+            initial_grants: vec![
+                temen_runtime::InitialGrant {
+                    name: "ask".to_string(),
+                    kind: temen_runtime::GrantKind::Host {
+                        type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
+                        inner_handle: 100,
+                    },
+                },
+                temen_runtime::InitialGrant {
+                    name: "stdin".to_string(),
+                    kind: temen_runtime::GrantKind::Host {
+                        type_id: temen_ir::cap_id::STREAM,
+                        inner_handle: temen_runtime::STD_HANDLE_STDIN,
+                    },
+                },
+            ],
+            declared_caps: Some(Arc::clone(hub)),
+            ..RunConfig::default()
+        }
+    };
+
+    // 1. Live Cranelift CoopPump: CapPark -> answer -> Idle (blocking stdin) -> provide_stdin -> Done.
+    let pb = StdPowerbox::new(Vec::new());
+    pb.set_stdin_blocking(true);
+    let hub = temen_runtime::DeclaredCapHub::new();
+    let eng = temen_runtime::compile_cranelift(&m).expect("compile clif");
+    let mut pump = CoopPump::new(eng, 0, &[], make_cfg(&pb, &hub)).expect("clif CoopPump");
+    match pump.pump() {
+        PumpStep::CapPark { id } => {
+            let req = hub.get(id).expect("parked request");
+            assert_eq!(req.name, "ask");
+            assert_eq!(req.args, vec![100]);
+            assert!(hub.provide_cap(id, 300, Some(&pump.waits())));
+        }
+        _ => panic!("expected CapPark on Cranelift CoopPump"),
+    }
+    match pump.pump() {
+        PumpStep::Idle { next_deadline_ns } => assert!(next_deadline_ns.is_none()),
+        _ => panic!("expected Idle on blocking stdin"),
+    }
+    // `capture_artifact` fails closed in parallel_held mode (directed to `freeze_now`).
+    assert!(pump.capture_artifact().is_err());
+    pb.provide_stdin(b"A", Some(&pump.waits()));
+    pb.end_stdin(Some(&pump.waits()));
+    match pump.pump() {
+        PumpStep::Done(out) => {
+            // 300 (cap) + 1 (stdin bytes read) + 65 ('A') = 366.
+            assert_eq!(out.exit, ContextExit::Returned(vec![366]));
+        }
+        _ => panic!("expected Done after stdin feed"),
+    }
+
+    // 2. Freeze a Cranelift CoopPump while parked at Idle on blocking stdin, then thaw on both
+    //    Bytecode and Cranelift with stdin supplied.
+    let pb2 = StdPowerbox::new(Vec::new());
+    pb2.set_stdin_blocking(true);
+    let hub2 = temen_runtime::DeclaredCapHub::new();
+    let eng2 = temen_runtime::compile_cranelift(&m).expect("compile clif");
+    let digest = temen_runtime::module_digest(&m);
+    let mut pump2 = CoopPump::new(eng2, 0, &[], make_cfg(&pb2, &hub2)).expect("clif CoopPump 2");
+    match pump2.pump() {
+        PumpStep::CapPark { id } => {
+            let _ = hub2.get(id).expect("parked request");
+            assert!(hub2.provide_cap(id, 400, Some(&pump2.waits())));
+        }
+        _ => panic!("expected CapPark"),
+    }
+    match pump2.pump() {
+        PumpStep::Idle { .. } => {}
+        _ => panic!("expected Idle before freeze_now"),
+    }
+    let snap = pump2.freeze_now().expect("Cranelift CoopPump::freeze_now");
+
+    for (label, mode, thaw_eng) in engines(&m) {
+        let thaw_pb = StdPowerbox::new(b"B".to_vec());
+        let thaw_hub = temen_runtime::DeclaredCapHub::new();
+        let mut thaw_cfg = make_cfg(&thaw_pb, &thaw_hub);
+        thaw_cfg.mode = mode;
+        let out = temen_runtime::thaw(thaw_eng, digest, 0, &snap, thaw_cfg)
+            .expect("thaw Cranelift CoopPump snapshot");
+        // 400 (cap) + 1 (stdin len) + 66 ('B') = 467.
+        assert_eq!(out.exit, ContextExit::Returned(vec![467]), "{label}");
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn domain_session_begin_pump_parallel_and_cranelift_preserves_heap_and_cap_park_2662() {
+    let h_cap = temen_ir::handles::pack(0, 1);
+    let h_as = temen_ir::handles::pack(1, 1);
+    let hp_tid = temen_ir::cap_id::GUEST_IMPL_BASE;
+    let as_tid = temen_ir::cap_id::ADDRESS_SPACE;
+    let m = parse(&format!(
+        r#"
+memory 16
+export 0 func "grow_and_seed" 0
+export 1 func "ask_and_add" 1
+export 2 func "read_acc" 2
+func (i64) -> (i64) {{
+block 0 (seed: i64) {{
+  vh_as = i32.const {h_as}
+  v_off = i64.const 65536
+  v_len = i64.const 65536
+  v_prot = i64.const 3
+  v_rc = call.cap {as_tid} 0 (i64, i64, i64) -> (i64) vh_as (v_off, v_len, v_prot)
+  i64.store v_off seed
+  return v_rc
+}}
+}}
+func (i64) -> (i64) {{
+block 0 (arg: i64) {{
+  vh_cap = i32.const {h_cap}
+  v_resp = call.cap {hp_tid} 0 (i64) -> (i64) vh_cap (arg)
+  vp = i64.const 65536
+  v_cur = i64.load vp
+  v_next = i64.add v_cur v_resp
+  i64.store vp v_next
+  return v_next
+}}
+}}
+func () -> (i64) {{
+block 0 () {{
+  vp = i64.const 65536
+  v_cur = i64.load vp
+  return v_cur
+}}
+}}
+"#
+    ));
+
+    for (label, mode, eng) in engines(&m) {
+        let hub = temen_runtime::DeclaredCapHub::new();
+        let mut router = CapRouter::new();
+        router.route_handle(temen_ir::cap_id::GUEST_IMPL_BASE, 100, hub.handler("ask"));
+        let cfg = RunConfig {
+            mode,
+            caps: Arc::new(router),
+            initial_grants: vec![
+                temen_runtime::InitialGrant {
+                    name: "ask".to_string(),
+                    kind: temen_runtime::GrantKind::Host {
+                        type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
+                        inner_handle: 100,
+                    },
+                },
+                temen_runtime::InitialGrant {
+                    name: "mem".to_string(),
+                    kind: temen_runtime::GrantKind::AddressSpace {
+                        base: 0,
+                        size: 1 << 20,
+                    },
+                },
+            ],
+            declared_caps: Some(Arc::clone(&hub)),
+            memory_size_log2: Some(20),
+            ..RunConfig::default()
+        };
+        let mut sess = DomainSession::new(eng, cfg).expect("create DomainSession");
+
+        // Frame 0: `begin_pump` maps [65536, 131072) via AddressSpace and writes seed = 100.
+        let mut p0 = sess
+            .begin_pump(0, &[100], Default::default())
+            .expect("begin_pump frame 0");
+        match p0.pump() {
+            PumpStep::Done(out) => {
+                assert_eq!(out.exit, ContextExit::Returned(vec![0]), "{label}");
+            }
+            _ => panic!("{label}: expected Done for frame 0"),
+        }
+        drop(p0);
+
+        // Frame 1: `begin_pump` parks on DeclaredCapHub (`CapPark`), embedder answers +23,
+        // guest updates grown heap [65536] from 100 -> 123.
+        let mut p1 = sess
+            .begin_pump(1, &[7], Default::default())
+            .expect("begin_pump frame 1");
+        match p1.pump() {
+            PumpStep::CapPark { id } => {
+                let req = hub.get(id).expect("parked request");
+                assert_eq!(req.args, vec![7], "{label}");
+                assert!(hub.provide_cap(id, 23, Some(&p1.waits())));
+            }
+            _ => panic!("{label}: expected CapPark for frame 1"),
+        }
+        match p1.pump() {
+            PumpStep::Done(out) => {
+                assert_eq!(out.exit, ContextExit::Returned(vec![123]), "{label}");
+            }
+            _ => panic!("{label}: expected Done for frame 1"),
+        }
+        drop(p1);
+
+        // Frame 2: one-shot `call_export` observes the grown heap persisted across pumped frames!
+        let r2 = sess
+            .call_export("read_acc", &[])
+            .expect("call_export frame 2");
+        assert_eq!(r2.exit, ContextExit::Returned(vec![123]), "{label}");
+    }
+}

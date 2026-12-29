@@ -11,8 +11,8 @@ use temen_ir::ValType;
 use temen_kernel::{CarrierId, ContextId, FuelCell, Trap, WaitIndex};
 
 use crate::driver::{
-    finish_parallel_root, prepare_parallel_root, run_parallel_bounce, run_parallel_root,
-    DomainWorld, PreparedParallelRoot, RunOutput,
+    finish_parallel_root, prepare_parallel_root, prepare_parallel_root_over_world,
+    run_parallel_bounce, run_parallel_root, DomainWorld, PreparedParallelRoot, RunOutput,
 };
 use crate::powerbox::Runtime;
 use crate::std_caps::DeclaredCapHub;
@@ -600,6 +600,8 @@ pub struct ParallelRun {
     inline_root: Option<PreparedParallelRoot>,
     /// Present in `pump = true` mode until joined on completion/drop.
     spawned_root: Option<CarrierJoinHandle>,
+    /// True when driving one call on a persistent [`crate::DomainSession`] world.
+    persistent_root: bool,
     idle_gen: u64,
     finished: bool,
 }
@@ -668,6 +670,7 @@ impl ParallelRun {
                 signal,
                 inline_root: None,
                 spawned_root: Some(jh),
+                persistent_root: false,
                 idle_gen: 0,
                 finished: false,
             })
@@ -680,10 +683,58 @@ impl ParallelRun {
                 signal: None,
                 inline_root: Some(prepared),
                 spawned_root: None,
+                persistent_root: false,
                 idle_gen: 0,
                 finished: false,
             })
         }
+    }
+
+    /// Launch a held (`pump = true`) [`ParallelRun`] over an already-constructed [`DomainWorld`]
+    /// (shared by `CoopPump` on `Engine::Cranelift` and `DomainSession::begin_pump` — `#2561`,
+    /// `#2662`, `INVARIANTS.md` #15).
+    pub(crate) fn over_world_held(
+        world: Arc<DomainWorld>,
+        entry_func: u32,
+        args: &[i64],
+        persistent_root: bool,
+    ) -> Result<Self, Trap> {
+        let runtime = Arc::clone(&world.runtime);
+        let declared_caps = runtime.declared_caps().cloned();
+        let signal = PumpSignal::new();
+        let prepared = prepare_parallel_root_over_world(
+            Arc::clone(&world),
+            entry_func,
+            args,
+            persistent_root,
+            Some(Arc::clone(&signal)),
+        )?;
+        if let Some(ref hub) = declared_caps {
+            let sig_cb = Arc::clone(&signal);
+            hub.set_on_announce(Arc::new(move || sig_cb.notify()));
+        }
+        let sig = Arc::clone(&signal);
+        let win_id = world
+            .foreign_window_id()
+            .map(|id| SpawnWindow { id, hand_off: true });
+        let jh = runtime
+            .spawn_carrier(win_id, move || {
+                let out = run_parallel_root(prepared);
+                sig.set_finished(out);
+            })
+            .map_err(|()| Trap::ThreadFault)?;
+        Ok(Self {
+            runtime,
+            root_world: world,
+            door: None,
+            declared_caps,
+            signal: Some(signal),
+            inline_root: None,
+            spawned_root: Some(jh),
+            persistent_root,
+            idle_gen: 0,
+            finished: false,
+        })
     }
 
     /// Drive the run until the next host-visible event or completion.
@@ -722,7 +773,7 @@ impl ParallelRun {
             let packed = self.runtime.carrier_state.load(Ordering::SeqCst);
             let live = (packed >> 32) as u32;
             let blocked = packed as u32;
-            if live > 0 && blocked >= live {
+            if live > 0 && blocked >= live && !self.runtime.waits.has_pending_wakes() {
                 self.idle_gen = g.gen;
                 drop(g);
                 sig.fire_progress();
@@ -809,6 +860,7 @@ impl ParallelRun {
     fn finish_cleanup(&mut self) {
         if !self.finished {
             self.finished = true;
+            self.runtime.clear_pump_signal();
             if let Some(ref d) = self.door {
                 d.detach();
             }
@@ -825,6 +877,10 @@ impl Drop for ParallelRun {
                 jh.join();
             }
             self.finish_cleanup();
+        } else if self.persistent_root {
+            if let Some(jh) = self.spawned_root.take() {
+                jh.join();
+            }
         }
     }
 }

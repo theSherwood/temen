@@ -4778,7 +4778,7 @@ impl DomainWorld {
     }
 
     pub(crate) fn can_detect_parallel_deadlock(&self) -> bool {
-        !self.runtime.external_wake
+        !self.runtime.is_external_wake()
             && !self.runtime.has_in_flight_offloads()
             && !self.runtime.has_deadline.load(Ordering::Relaxed)
             && !self.waits.has_pending_wakes()
@@ -4879,7 +4879,7 @@ impl DomainWorld {
                     return Ok(true);
                 }
                 self.runtime.wait_doorbell_untimed_checked(epoch, || {
-                    if self.runtime.external_wake || self.runtime.has_in_flight_offloads() {
+                    if self.runtime.is_external_wake() || self.runtime.has_in_flight_offloads() {
                         return false;
                     }
                     if self.waits.has_pending_wakes() {
@@ -8436,16 +8436,27 @@ fn attach_parallel_tierup(
     None
 }
 
+/// Engine-parameterized root task for [`PreparedParallelRoot`] (`#2561`, `#2662`, `INVARIANTS.md` #15).
+enum PreparedParallelTask {
+    Bytecode {
+        task: CarrierTask,
+        leaf: Option<PendingLeaf>,
+    },
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    Cranelift { entry_func: u32, args: Vec<i64> },
+}
+
 /// Prepared root state for [`crate::ParallelRun`] (either run inline on first `step()` when
 /// `pump = false` or on a spawned carrier thread when `pump = true`).
 pub(crate) struct PreparedParallelRoot {
     pub(crate) world: Arc<DomainWorld>,
-    task: CarrierTask,
-    leaf: Option<PendingLeaf>,
+    task: PreparedParallelTask,
     _root_lane: LaneGuard,
+    persistent_root: bool,
+    prev_external_wake: Option<bool>,
 }
 
-/// Build the root [`DomainWorld`] and [`CarrierTask`] for [`crate::ParallelRun`].
+/// Build the root [`DomainWorld`] and [`PreparedParallelRoot`] for [`crate::ParallelRun`].
 pub(crate) fn prepare_parallel_root(
     engine: Engine,
     entry_func: u32,
@@ -8454,41 +8465,84 @@ pub(crate) fn prepare_parallel_root(
     signal: Option<Arc<crate::parallel::PumpSignal>>,
 ) -> Result<PreparedParallelRoot, Trap> {
     let world = DomainWorld::new(engine, cfg)?;
+    prepare_parallel_root_over_world(world, entry_func, args, false, signal)
+}
+
+/// Prepare one parallel root call over an existing [`DomainWorld`] (shared by one-shot
+/// `ParallelRun::new`, `CoopPump` on `Engine::Cranelift`, and `DomainSession::begin_pump`).
+pub(crate) fn prepare_parallel_root_over_world(
+    world: Arc<DomainWorld>,
+    entry_func: u32,
+    args: &[i64],
+    persistent_root: bool,
+    signal: Option<Arc<crate::parallel::PumpSignal>>,
+) -> Result<PreparedParallelRoot, Trap> {
+    let prev_external_wake = if signal.is_some() {
+        Some(world.runtime.set_external_wake(true))
+    } else {
+        None
+    };
     if let Some(sig) = signal {
         world.runtime.set_pump_signal(sig);
     }
     let Some(root_lane) = LaneGuard::acquire(&world.budgets, world.domain.budget) else {
-        world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+        if let Some(prev) = prev_external_wake {
+            world.runtime.set_external_wake(prev);
+        }
+        world.runtime.clear_pump_signal();
+        if !persistent_root {
+            world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+        }
         return Err(Trap::ThreadFault);
     };
-    let root_exec = {
+    let task = {
         let img = world.image();
         match &img.engine {
-            Engine::Bytecode(code) => ExecState::new_entry(code, entry_func, args),
+            Engine::Bytecode(code) => {
+                let mut root_exec = match ExecState::new_entry(code, entry_func, args) {
+                    Ok(e) => e,
+                    Err(t) => {
+                        drop(img);
+                        drop(root_lane);
+                        if let Some(prev) = prev_external_wake {
+                            world.runtime.set_external_wake(prev);
+                        }
+                        world.runtime.clear_pump_signal();
+                        if !persistent_root {
+                            world.finish_domain(ContextExit::Trapped(t));
+                        }
+                        return Err(t);
+                    }
+                };
+                drop(img);
+                let leaf = attach_parallel_tierup(
+                    &world,
+                    &mut root_exec,
+                    Some((entry_func, args.to_vec())),
+                    true,
+                    false,
+                );
+                PreparedParallelTask::Bytecode {
+                    task: CarrierTask::new_root(&world, root_exec),
+                    leaf,
+                }
+            }
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-            Engine::Cranelift(_) => Err(Trap::Malformed),
+            Engine::Cranelift(_) => {
+                drop(img);
+                PreparedParallelTask::Cranelift {
+                    entry_func,
+                    args: args.to_vec(),
+                }
+            }
         }
     };
-    let mut root_exec = match root_exec {
-        Ok(e) => e,
-        Err(t) => {
-            world.finish_domain(ContextExit::Trapped(t));
-            return Err(t);
-        }
-    };
-    let leaf = attach_parallel_tierup(
-        &world,
-        &mut root_exec,
-        Some((entry_func, args.to_vec())),
-        true,
-        false,
-    );
-    let task = CarrierTask::new_root(&world, root_exec);
     Ok(PreparedParallelRoot {
         world,
         task,
-        leaf,
         _root_lane: root_lane,
+        persistent_root,
+        prev_external_wake,
     })
 }
 
@@ -8518,17 +8572,48 @@ pub(crate) fn run_parallel_root(prepared: PreparedParallelRoot) -> RunOutput {
     let PreparedParallelRoot {
         world,
         task,
-        leaf,
         _root_lane,
+        persistent_root,
+        prev_external_wake,
     } = prepared;
-    let (mut root_exit, root_tls) =
-        drive_parallel_task_with_leaf(&world, CarrierId(0), task, Some(_root_lane), leaf);
-    finish_parallel_freeze_capture(&world, root_tls, &mut root_exit, false);
-    world.finish_domain(root_exit.clone());
-    world.runtime.shutdown_all_domains();
-    world.join_all_os_threads();
-    world.clear_fibers();
-    world.runtime.join_process_threads();
+    let root_exit = match task {
+        PreparedParallelTask::Bytecode { task, leaf } => {
+            let (mut exit, root_tls) =
+                drive_parallel_task_with_leaf(&world, CarrierId(0), task, Some(_root_lane), leaf);
+            finish_parallel_freeze_capture(&world, root_tls, &mut exit, false);
+            exit
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        PreparedParallelTask::Cranelift { entry_func, args } => {
+            if persistent_root {
+                crate::cranelift::run_cranelift_session_call(
+                    &world,
+                    entry_func,
+                    &args,
+                    0,
+                    Some(_root_lane),
+                )
+            } else {
+                crate::cranelift::run_cranelift_entry(&world, entry_func, &args, Some(_root_lane))
+            }
+        }
+    };
+    if let Some(prev) = prev_external_wake {
+        world.runtime.set_external_wake(prev);
+    }
+    world.runtime.clear_pump_signal();
+    let tear_down_all =
+        !persistent_root || root_exit.is_domain_terminal() || world.is_frame_freezing();
+    if tear_down_all {
+        world.finish_domain(root_exit.clone());
+        world.runtime.shutdown_all_domains();
+        world.join_all_os_threads();
+        world.clear_fibers();
+        world.runtime.join_process_threads();
+    } else {
+        world.runtime.shutdown_child_domains(world.domain.id);
+        world.runtime.join_process_threads();
+    }
     let exit = world.domain.terminal_exit().unwrap_or(root_exit);
     let fuel_used = world
         .budgets
@@ -10059,7 +10144,7 @@ fn drive_cooperative_ex(
                     continue;
                 }
             }
-            if runtime.external_wake || runtime.has_in_flight_offloads() {
+            if runtime.is_external_wake() || runtime.has_in_flight_offloads() {
                 runtime.wait_doorbell(epoch);
                 continue;
             }
@@ -14647,11 +14732,15 @@ pub struct CoopPump {
     pending_tierup: Option<PendingTierUp>,
     pending_jit: Option<PendingJit>,
     last_emitted_work: u64,
+    /// When pumping `Engine::Cranelift` (or a `RunMode::Parallel` persistent `DomainSession` on
+    /// native), delegates to [`crate::ParallelRun`] over the same [`DomainWorld`] (`#2561`,
+    /// `#2662`, `INVARIANTS.md` #15).
+    parallel_held: Option<crate::ParallelRun>,
 }
 
 impl CoopPump {
-    /// Construct a fresh embedder-pumped cooperative session targeting `entry_func(args)` on
-    /// `Engine::Bytecode`.
+    /// Construct a fresh embedder-pumped session targeting `entry_func(args)` on
+    /// `Engine::Bytecode` or `Engine::Cranelift` (`#2561`).
     pub fn new(
         engine: Engine,
         entry_func: u32,
@@ -14667,8 +14756,8 @@ impl CoopPump {
         )
     }
 
-    /// Construct a fresh embedder-pumped cooperative session with browser wasm-JIT tier-up
-    /// configuration (`#926`, `#1896`, `#2248`).
+    /// Construct a fresh embedder-pumped session with browser wasm-JIT tier-up
+    /// configuration (`#926`, `#1896`, `#2248`, `#2561`).
     pub fn new_with_tierup(
         engine: Engine,
         entry_func: u32,
@@ -14676,7 +14765,15 @@ impl CoopPump {
         mut cfg: RunConfig,
         tierup: crate::tierup::TierUpConfig,
     ) -> Result<CoopPump, Trap> {
-        cfg.mode = RunMode::Cooperative;
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        let is_cranelift = matches!(engine, Engine::Cranelift(_));
+        #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+        let is_cranelift = false;
+        cfg.mode = if is_cranelift {
+            RunMode::Parallel
+        } else {
+            RunMode::Cooperative
+        };
         cfg.external_wake = true;
         let world = DomainWorld::new(engine, cfg)?;
         Self::build_over_world(world, None, entry_func, args, tierup, false)
@@ -14760,6 +14857,7 @@ impl CoopPump {
             pending_tierup: None,
             pending_jit: None,
             last_emitted_work: 0,
+            parallel_held: None,
         };
         // Mid-flight thawed tasks cannot be offered as fresh entry leaves; attach region tier-up
         // metadata only (`allow_leaf = false`).
@@ -14815,14 +14913,56 @@ impl CoopPump {
         tierup: crate::tierup::TierUpConfig,
         persistent_root: bool,
     ) -> Result<CoopPump, Trap> {
-        if !tierup.root.is_empty()
+        let has_tierup = !tierup.root.is_empty()
             || tierup.root_fallback.is_some()
             || tierup.leaf.is_some()
-            || tierup.modules.is_some()
-        {
+            || tierup.modules.is_some();
+        if has_tierup {
             // Serve handlers must run through `advance_serve_loop` so hot regions inside a
             // parent's handler surface `PumpStep::TierUp` on the parent's window (#744).
             world.runtime.set_handoff(false);
+        }
+        let use_parallel_held = {
+            let img = world.image();
+            match &img.engine {
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                Engine::Cranelift(_) => true,
+                Engine::Bytecode(_) => {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        persistent_root
+                            && linked_entry_lib.is_none()
+                            && !has_tierup
+                            && world.runtime.mode == RunMode::Parallel
+                    }
+                    #[cfg(target_family = "wasm")]
+                    {
+                        false
+                    }
+                }
+            }
+        };
+        if use_parallel_held {
+            let par = crate::ParallelRun::over_world_held(
+                Arc::clone(&world),
+                entry_func,
+                args,
+                persistent_root,
+            )?;
+            return Ok(CoopPump {
+                root_world: world,
+                persistent_root,
+                runnable: VecDeque::new(),
+                parked: Vec::new(),
+                paused: Vec::new(),
+                done: None,
+                tierup,
+                programs: Vec::new(),
+                pending_tierup: None,
+                pending_jit: None,
+                last_emitted_work: 0,
+                parallel_held: Some(par),
+            });
         }
         let img = world.image();
         let root_exec = match &img.engine {
@@ -14831,7 +14971,7 @@ impl CoopPump {
                 None => ExecState::new_entry(code, entry_func, args)?,
             },
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-            Engine::Cranelift(_) => return Err(Trap::ThreadFault),
+            Engine::Cranelift(_) => unreachable!("Cranelift handled via ParallelRun above"),
         };
         let root_digest = world.module_digest.unwrap_or_else(|| {
             img.code()
@@ -14861,6 +15001,7 @@ impl CoopPump {
             pending_tierup: None,
             pending_jit: None,
             last_emitted_work: 0,
+            parallel_held: None,
         };
         pump.attach_program(&mut root_entry, entry_func, args.to_vec(), true, false);
         pump.runnable.push_back(root_entry);
@@ -15858,6 +15999,19 @@ impl CoopPump {
         if let Some(ref exit) = self.done {
             return PumpStep::Done(self.build_output(exit.clone()));
         }
+        if let Some(ref mut par) = self.parallel_held {
+            return match par.step() {
+                crate::ParallelStep::Done(out) => {
+                    self.done = Some(out.exit.clone());
+                    PumpStep::Done(*out)
+                }
+                crate::ParallelStep::CapPark { id } => PumpStep::CapPark { id },
+                crate::ParallelStep::Idle => PumpStep::Idle {
+                    next_deadline_ns: None,
+                },
+                crate::ParallelStep::Paused => PumpStep::Paused,
+            };
+        }
         if self.pending_tierup.is_some() || self.pending_jit.is_some() {
             return self.finish(ContextExit::Trapped(Trap::Malformed));
         }
@@ -16180,6 +16334,26 @@ impl CoopPump {
                 "cannot freeze a finished CoopPump",
             ));
         }
+        if let Some(ref mut par) = self.parallel_held {
+            if !self.root_world.trigger_frame_freeze() {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "CoopPump::freeze_now requires a freezable domain",
+                ));
+            }
+            par.trigger_freeze();
+            loop {
+                match par.step() {
+                    crate::ParallelStep::Done(out) => {
+                        self.done = Some(out.exit.clone());
+                        return out.snapshot.ok_or(RuntimeSnapshotError::Malformed(
+                            "CoopPump snapshot capture refused",
+                        ));
+                    }
+                    crate::ParallelStep::Idle => par.wait(),
+                    crate::ParallelStep::CapPark { .. } | crate::ParallelStep::Paused => {}
+                }
+            }
+        }
         if self.pending_tierup.is_some() || self.pending_jit.is_some() {
             return Err(RuntimeSnapshotError::Malformed(
                 "cannot freeze CoopPump during an active emitted-tier call",
@@ -16215,6 +16389,11 @@ impl CoopPump {
         if self.done.is_some() {
             return Err(RuntimeSnapshotError::Malformed(
                 "cannot capture a finished CoopPump",
+            ));
+        }
+        if self.parallel_held.is_some() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "CoopPump::capture_artifact requires cooperative mode; use freeze_now for parallel/Cranelift held runs",
             ));
         }
         if self.pending_tierup.is_some() || self.pending_jit.is_some() {
@@ -16315,6 +16494,9 @@ impl CoopPump {
 
 impl Drop for CoopPump {
     fn drop(&mut self) {
+        if self.parallel_held.take().is_some() {
+            return;
+        }
         if self.done.is_none() {
             if self.persistent_root {
                 self.drain_fuel_cells();

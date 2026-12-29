@@ -532,8 +532,9 @@ fn run_mechanic_once(runner: Runner, probe: &MechanicProbe, armed: bool) -> End 
             stopper.close();
             end
         }
-        Runner::HeldCoop | Runner::HeldParallel => {
-            let Ok(eng) = compile_bytecode(&m) else {
+        Runner::HeldCoop | Runner::HeldParallel | Runner::HeldCranelift => {
+            let clif = runner == Runner::HeldCranelift;
+            let Some(eng) = compile_engine(clif, &m) else {
                 return End::Declined;
             };
             let mode = if runner == Runner::HeldCoop {
@@ -547,7 +548,7 @@ fn run_mechanic_once(runner: Runner, probe: &MechanicProbe, armed: bool) -> End 
                 probe.grants,
                 probe.pass_grants_as_args,
                 false,
-                false,
+                clif,
                 &stopper,
             );
             pb.std_pb
@@ -585,9 +586,22 @@ fn run_mechanic_once(runner: Runner, probe: &MechanicProbe, armed: bool) -> End 
             stopper.close();
             end
         }
-        Runner::SessionOneShot | Runner::SessionHeld => {
-            let held = runner == Runner::SessionHeld;
-            let Ok(eng) = compile_bytecode(&m) else {
+        Runner::SessionOneShot
+        | Runner::SessionHeld
+        | Runner::SessionParallelOneShot
+        | Runner::SessionParallelHeld
+        | Runner::SessionCraneliftOneShot
+        | Runner::SessionCraneliftHeld => {
+            let (clif, mode, held) = match runner {
+                Runner::SessionOneShot => (false, RunMode::Cooperative, false),
+                Runner::SessionHeld => (false, RunMode::Cooperative, true),
+                Runner::SessionParallelOneShot => (false, RunMode::Parallel, false),
+                Runner::SessionParallelHeld => (false, RunMode::Parallel, true),
+                Runner::SessionCraneliftOneShot => (true, RunMode::Parallel, false),
+                Runner::SessionCraneliftHeld => (true, RunMode::Parallel, true),
+                _ => unreachable!(),
+            };
+            let Some(eng) = compile_engine(clif, &m) else {
                 return End::Declined;
             };
             let stopper = Arc::new(Stopper::default());
@@ -596,7 +610,7 @@ fn run_mechanic_once(runner: Runner, probe: &MechanicProbe, armed: bool) -> End 
                 probe.grants,
                 probe.pass_grants_as_args,
                 false,
-                false,
+                clif,
                 &stopper,
             );
             if held {
@@ -606,7 +620,7 @@ fn run_mechanic_once(runner: Runner, probe: &MechanicProbe, armed: bool) -> End 
                 configure_unheld_outside(&mut pb, probe.outside, armed, &stopper);
             }
             pb.reserved_size_log2 = Some(res_log2);
-            let (cfg, std_pb, _keep) = pb.into_run_config(RunMode::Cooperative);
+            let (cfg, std_pb, _keep) = pb.into_run_config(mode);
             let Ok(mut sess) = DomainSession::new(eng, cfg) else {
                 stopper.close();
                 return End::Declined;

@@ -643,6 +643,13 @@ block 2 (vpid: i64) {
             }
             CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
         }
+
+        fn still_waiting(&self, key: temen_kernel::WaitKey) -> bool {
+            if key == temen_kernel::WaitKey::Object(temen_kernel::WaitableId(20001)) {
+                return self.child_observed.load(Ordering::Acquire) == 0;
+            }
+            true
+        }
     }
 
     let child_obs = Arc::new(AtomicU32::new(0));
