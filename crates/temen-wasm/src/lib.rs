@@ -216,10 +216,15 @@ pub fn transpile(wasm: &[u8]) -> Result<Transpiled, Error> {
     // allocate unboundedly (a host-side OOM / `abort`). A full validation pass up front guarantees wasm
     // validity — in-range indices, well-typed and arity-correct operands, and wasmparser's
     // implementation limits (≤50 000 locals/function, ≤10 000 000 table entries, …) — so every such
-    // hostile input becomes a clean `Error` here instead. The default feature set covers exactly the
-    // proposals we lower (mutable-global, bulk-memory, SIMD, threads, multi-value, …); anything we do
-    // not support is still rejected later by an `Unsupported` bail or, ultimately, the IR verifier.
-    wasmparser::Validator::new().validate_all(wasm)?;
+    // hostile input becomes a clean `Error` here instead.
+    // Validate with `WasmFeatures::default()` minus exception-handling proposals (#2883), which
+    // introduce block-opening operators (`try_table`, `try`) not lowered by `temen-wasm`.
+    // `MEMORY64` is lowered, and `GC` / huge limits are rejected explicitly as `Error::Unsupported`
+    // during section lowering. `skip_unreachable` also rejects EH block openers as defense in depth.
+    let features = wasmparser::WasmFeatures::default()
+        - wasmparser::WasmFeatures::EXCEPTIONS
+        - wasmparser::WasmFeatures::LEGACY_EXCEPTIONS;
+    wasmparser::Validator::new_with_features(features).validate_all(wasm)?;
 
     let mut types: Vec<(Vec<ValType>, Vec<ValType>)> = Vec::new();
     let mut func_type_idx: Vec<u32> = Vec::new();
@@ -4933,6 +4938,42 @@ fn skip_unreachable(lo: &mut Lower, op: Operator) -> Result<(), Error> {
         }
         O::Else => else_op(lo), // a live `if`'s else arm resurrects even when the then arm went dead
         O::End => end_frame(lo),
-        _ => Ok(()), // ignore every other op in dead code
+        O::TryTable { .. } | O::Try { .. } | O::Catch { .. } | O::CatchAll | O::Delegate { .. } => {
+            unsup(format!("operator {op:?}"))
+        }
+        _ => Ok(()), // ignore every other non-block op in dead code
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `#2883`: valid wasm containing `try_table` in unreachable code must return a clean `Err`
+    /// rather than panicking in `end_frame` via control-stack underflow.
+    #[test]
+    fn dead_code_try_table_fails_closed_without_panic_2883() {
+        let cases = [
+            r#"(module (func (export "f") (result i32)
+                (block
+                    br 0
+                    try_table
+                    end
+                    i32.const 1
+                    drop)
+                i32.const 7))"#,
+            r#"(module (func (export "f")
+                (block
+                    br 0
+                    try_table
+                    end)))"#,
+        ];
+        for wat_src in cases {
+            let wasm = wat::parse_str(wat_src).expect("valid wat");
+            assert!(
+                transpile(&wasm).is_err(),
+                "dead-code try_table must be rejected cleanly without panicking"
+            );
+        }
     }
 }

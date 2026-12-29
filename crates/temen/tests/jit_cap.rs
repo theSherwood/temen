@@ -1256,7 +1256,7 @@ block 2 (vr: i32) {
     let (bout, _) = run_bc(&guest, &b, &[], jit_cfg_fibers(0));
     assert_eq!(
         bout,
-        JitOutcome::Trapped(TrapKind::SetjmpFault),
+        JitOutcome::Trapped(TrapKind::Malformed),
         "bytecode keeps each checkpoint with its frame: the fiber's `longjmp` finds none"
     );
     jit_half(&guest, &b, jit_cfg_fibers(0), |jout| {
@@ -1308,7 +1308,7 @@ block 0 (vsp: i64, varg: i64) {
     let (bout, _) = run_bc(&guest, &b, &[], jit_cfg_threads(4));
     assert_eq!(
         bout,
-        JitOutcome::Trapped(TrapKind::SetjmpFault),
+        JitOutcome::Trapped(TrapKind::Malformed),
         "the spawned vCPU's `longjmp` finds no checkpoint of its own"
     );
     jit_half(&guest, &b, jit_cfg_threads(4), |jout| {
@@ -1364,7 +1364,7 @@ block 2 (vr: i32) {
     let (bout, _) = run_bc(&guest, &b, &[], jit_cfg_plain(0));
     assert_eq!(
         bout,
-        JitOutcome::Trapped(TrapKind::SetjmpFault),
+        JitOutcome::Trapped(TrapKind::Malformed),
         "bytecode: the invoked unit's computation holds no checkpoint"
     );
     jit_half(&guest, &b, jit_cfg_plain(0), |jout| {

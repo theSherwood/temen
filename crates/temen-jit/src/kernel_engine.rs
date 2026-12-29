@@ -1323,6 +1323,13 @@ pub trait KernelBridge: Send + Sync {
     fn demand_page_miss(&self, _off: u64, _len: u64, _flags: u64) -> Result<(), BridgeErr> {
         Err(BridgeErr::Trap(Trap::MemoryFault))
     }
+
+    /// `#3004` — validate page protections for every host page spanned by a multi-page bulk memory
+    /// op (`off..off+len`, `write = true` for dst) before writing any byte, so a mid-span `Ro` or
+    /// `None` page traps `MemoryFault` with zero partial writes (matching the interpreter oracle).
+    fn check_bulk_span(&self, _off: u64, _len: u64, _write: bool) -> Result<(), Trap> {
+        Ok(())
+    }
 }
 
 /// Maximum IR safepoints between `Domain.poll` checks inside a hot JIT loop (#3285).
@@ -1742,6 +1749,37 @@ impl KernelMemory {
     pub fn snapshot_state_meta(&self) -> (u64, u64, Vec<PageProt>) {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (self.mapped(), self.map_version(), st.prots.clone())
+    }
+
+    /// `#3004` — check that every host page spanned by `offset..offset+len` permits `write`
+    /// (`PageProt::Rw`) or read (`PageProt::Rw | PageProt::Ro`) before a bulk op mutates memory.
+    pub fn check_bulk_span(&self, offset: u64, len: u64, write: bool) -> Result<(), Trap> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset.checked_add(len).ok_or(Trap::MemoryFault)?;
+        let mapped = self.mapped();
+        if offset < self.null_guard || end > mapped {
+            return Err(Trap::MemoryFault);
+        }
+        let page = self.page_size();
+        let first = (offset / page) as usize;
+        let last = ((end - 1) / page) as usize;
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if last >= st.prots.len() {
+            return Err(Trap::MemoryFault);
+        }
+        for &prot in &st.prots[first..=last] {
+            let ok = if write {
+                prot == PageProt::Rw
+            } else {
+                matches!(prot, PageProt::Rw | PageProt::Ro)
+            };
+            if !ok {
+                return Err(Trap::MemoryFault);
+            }
+        }
+        Ok(())
     }
 
     /// Clear pending dirty bits without changing OS page protections.
@@ -6403,10 +6441,25 @@ unsafe extern "C" fn krt_mem_copy(vmctx: *mut KernelVmCtx, dst: u64, src: u64, l
             return;
         }
     }
+    // #3004: pre-check page protections across multi-page spans before writing any byte so a
+    // mid-span read-only or unmapped page traps cleanly with zero partial writes (oracle parity).
+    let page = mem::page_size() as u64;
+    if !ctx.runtime_ctx.is_null() {
+        let crosses = |off: u64| (off / page) != ((off + len - 1) / page);
+        if crosses(src) || crosses(dst) {
+            let holder = &*(ctx.runtime_ctx as *const KernelBridgeHolder);
+            if holder.bridge.check_bulk_span(src, len, false).is_err()
+                || holder.bridge.check_bulk_span(dst, len, true).is_err()
+            {
+                ctx.raise_trap(Trap::MemoryFault);
+                return;
+            }
+        }
+    }
     let w = crate::Window {
         base: ctx.mem_base,
         mapped,
-        reserved: ctx.mem_reserved.max(mem::page_size() as u64),
+        reserved: ctx.mem_reserved.max(page),
     };
     let mut acc = mem::Access::Copy {
         dst: ctx.mem_base.add(dst as usize),
@@ -6435,10 +6488,18 @@ unsafe extern "C" fn krt_mem_fill(vmctx: *mut KernelVmCtx, dst: u64, val: i32, l
             return;
         }
     }
+    let page = mem::page_size() as u64;
+    if !ctx.runtime_ctx.is_null() && (dst / page) != ((dst + len - 1) / page) {
+        let holder = &*(ctx.runtime_ctx as *const KernelBridgeHolder);
+        if holder.bridge.check_bulk_span(dst, len, true).is_err() {
+            ctx.raise_trap(Trap::MemoryFault);
+            return;
+        }
+    }
     let w = crate::Window {
         base: ctx.mem_base,
         mapped,
-        reserved: ctx.mem_reserved.max(mem::page_size() as u64),
+        reserved: ctx.mem_reserved.max(page),
     };
     let mut acc = mem::Access::Fill {
         dst: ctx.mem_base.add(dst as usize),

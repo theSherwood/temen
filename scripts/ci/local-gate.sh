@@ -180,6 +180,13 @@ else
     TEMEN_CHECK_TOOLCHAIN="$toolchain" run bash scripts/ci/android.sh aarch64-linux-android \
       clippy --workspace --all-targets -- -D warnings
   fi
+  # Browser wasm32 (#3002): `temen-browser`'s `#[cfg(target_arch = "wasm32")]` code is invisible
+  # to host checks. Read the target from `ci.yml` so the two cannot drift, and check `--lib` only
+  # (host-only bins like `genexports` don't target wasm32).
+  wasm_target="$(sed -nE 's/.*--target[[:space:]]+(wasm32-[^[:space:]"]+).*/\1/p' "$wf" | head -1)"
+  wasm_target="${wasm_target:-wasm32-unknown-unknown}"
+  ensure_target "$wasm_target"
+  cargo_pinned check --manifest-path browser/Cargo.toml --lib --target "$wasm_target"
 fi
 
 echo "local-gate: OK — lints and compiles clean on CI's toolchain ($toolchain)."

@@ -779,11 +779,20 @@ impl Drop for FaultRangeGuard {
     }
 }
 
-/// I21 — read the first and last byte of the `len ≥ 1` bytes at `p`, so a span past the backed
-/// extent faults before a bulk op writes any of it, and a self-copy (which `memmove` may skip) too.
+/// I21 / #3004 — read one byte in every host page spanned by `p..p+len` (`len ≥ 1`), so a span
+/// with an interior `PROT_NONE` hole or unbacked tail faults before a bulk op writes any byte, and
+/// a self-copy (which `memmove` may skip) faults too.
 unsafe fn probe(p: *const u8, len: usize) {
     core::ptr::read_volatile(p);
-    core::ptr::read_volatile(p.add(len - 1));
+    let page = page_size();
+    let mut off = page - ((p as usize) & (page - 1));
+    while off < len {
+        core::ptr::read_volatile(p.add(off));
+        off += page;
+    }
+    if len > 1 {
+        core::ptr::read_volatile(p.add(len - 1));
+    }
 }
 
 /// #2996 — a host function's access to a guest window, where only the hardware knows whether each
