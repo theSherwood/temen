@@ -330,6 +330,7 @@ const OS_SHMEM_JIT: &str = "Full for OS shared-memory objects (new_runtime_share
 const LEAF_DECLINE: &str =
     "leaf accelerator: cap/concurrency ops fold to Engine::Bytecode (DESIGN §3)";
 const WASMJIT_LEAF_FOLD: &str = "runs identically with wasm-JIT armed; non-leaf cap/concurrency ops fold to Engine::Bytecode (DESIGN §3)";
+const WASMJIT_SOFTMMU_MEM: &str = "memory/data plane runs natively emitted through SoftMMU PTEs (#3446); only AddressSpace/SharedRegion cap syscalls outline-bounce to Engine::Bytecode";
 const BROWSER_NO_OS_POOL: &str = "single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers";
 const EXEC_SESSION: &str = "exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature";
 
@@ -367,6 +368,10 @@ pub fn browser_mechanic_exception(m: Mechanic, r: BrowserRunner) -> Option<Cell>
         // Exec inside a warm DomainSession replaces the image during frame 0 so frame 1 cannot
         // re-enter frame 0's signature.
         (Exec, BrowserWarm) => declines(EXEC_SESSION),
+
+        // Under SoftMMU (#3446), grown pages and in-process SharedRegion aliases translate
+        // natively inside emitted wasm PTE lookups; only the cap syscall itself bounces.
+        (GrowingWindow | SharedRegion, BrowserWasmJit) => conditional(WASMJIT_SOFTMMU_MEM),
 
         // Under wasm-JIT (`BrowserWasmJit`), every mechanic probe uses cap/concurrency/dynamic-code
         // ops which cleanly leaf-fold to `Engine::Bytecode` while compute leaves execute emitted.

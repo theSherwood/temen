@@ -43,7 +43,7 @@ block 0 (v0: i64) {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   v1 = i64x2.splat v0
-  v2 = i16x8.dot_i8x16_s v1 v1
+  v2 = f64x2.fma v1 v1 v1
   v3 = i64x2.extract_lane 0 v2
   return v3
   }
@@ -65,7 +65,7 @@ fn simd_entry_not_mixed() {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   v1 = i64x2.splat v0
-  v2 = i16x8.dot_i8x16_s v1 v1
+  v2 = f64x2.fma v1 v1 v1
   v3 = i64x2.extract_lane 0 v2
   return v3
   }
@@ -89,7 +89,7 @@ block 0 (v0: i64) {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   v1 = i64x2.splat v0
-  v2 = i16x8.dot_i8x16_s v1 v1
+  v2 = f64x2.fma v1 v1 v1
   v3 = i64x2.extract_lane 0 v2
   v4 = i64.const 0
   i64.store v4 v3
@@ -119,7 +119,7 @@ block 0 (v0: i64) {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   v1 = i64x2.splat v0
-  v2 = i16x8.dot_i8x16_s v1 v1
+  v2 = f64x2.fma v1 v1 v1
   v3 = i64x2.extract_lane 0 v2
   v4 = call 2 (v3)
   return v4
@@ -214,7 +214,7 @@ block 0 (v0: i64) {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   v1 = i64x2.splat v0
-  v2 = i16x8.dot_i8x16_s v1 v1
+  v2 = f64x2.fma v1 v1 v1
   v3 = i64x2.extract_lane 0 v2
   return v3
   }

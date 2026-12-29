@@ -393,9 +393,11 @@ fn materialize_browser_run(
 }
 
 fn arm_tierup(m: &Module) -> TierUpConfig {
-    // Compile with the real `temen-wasm-jit` tier-up emitter inside wasm32 so eligibility matches
-    // production browser execution (`tierup_eligible` requires all-i64 signature on emitted funcs).
-    let root = match temen_wasm_jit::compile_module_tierup(m, false) {
+    // Compile with the real `temen-wasm-jit` unified SoftMMU tier-up emitter (#3446, #3508) so
+    // eligibility matches production browser execution (`page_checked: true`, `tierup_eligible`
+    // requires all-i64 signature on emitted funcs).
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
+    let root = match temen_wasm_jit::compile_module_tierup_paged(m, false, page_log2) {
         Ok((_wasm, emit)) => {
             let all_i64 =
                 |ts: &[temen_ir::ValType]| ts.iter().all(|t| *t == temen_ir::ValType::I64);
@@ -407,7 +409,7 @@ fn arm_tierup(m: &Module) -> TierUpConfig {
                 .collect();
             ProgramEmit {
                 eligible: eligible.into_boxed_slice().into(),
-                page_checked: false,
+                page_checked: true,
                 hot: Hotness {
                     per_call: 0,
                     window: 0,
@@ -876,6 +878,133 @@ pub fn run_browser_compat_suite() -> Result<String, String> {
         }
     }
 
+    // #3508: non-vacuous SoftMMU tier-up over a grown window containing a PROT_RO page (which
+    // legacy `page_checked: false` / `scalar_extent()` declined to 0 tier-up hits).
+    {
+        let grow_ro_m = verified(
+            "memory 16
+func (i32) -> (i64) {
+block 0 (vas: i32) {
+  voff = i64.const 65536
+  vlen = i64.const 65536
+  vprot = i32.const 3
+  vr0 = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vro_off = i64.const 32768
+  vro_len = i64.const 16384
+  vro = i32.const 1
+  vr1 = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vro_off, vro_len, vro)
+  vaddr = i64.const 65552
+  vmark = i64.const 424242
+  vgot = call 1 (vaddr, vmark)
+  vs = i64.add vr0 vr1
+  vout = i64.add vs vgot
+  return vout
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vaddr: i64, vval: i64) {
+  i64.store vaddr vval
+  vl = i64.load vaddr
+  return vl
+}
+}
+",
+        );
+        let built = materialize_browser_run(
+            &grow_ro_m,
+            &[GrantRecipe::AddressSpace],
+            true,
+            OutsideEvent::Nothing,
+            false,
+            None,
+        )
+        .map_err(|e| format!("SoftMMU grow+RO materialize: {e:?}"))?;
+        let eng = compile_bytecode(&grow_ro_m).map_err(|e| format!("grow+RO compile: {e:?}"))?;
+        let mut pump =
+            CoopPump::new_with_tierup(eng, 0, &built.args, built.cfg, arm_tierup(&grow_ro_m))
+                .map_err(|t| format!("SoftMMU grow+RO pump: {t:?}"))?;
+        let mut tier_hits = 0usize;
+        let got = drive_pump(
+            &mut pump,
+            &built.std_pb,
+            &built.hub,
+            OutsideEvent::Nothing,
+            &built.stopper,
+            Some(&mut tier_hits),
+        );
+        if got != End::Value(424242) {
+            wrong.push(format!("SoftMMU grow+RO expected 424242, got {got:?}"));
+        }
+        if tier_hits != 1 {
+            wrong.push(format!(
+                "SoftMMU grow+RO expected tier_hits == 1 (non-vacuous), got {tier_hits}"
+            ));
+        }
+    }
+
+    // #3508: non-vacuous SoftMMU tier-up over an aliased SharedRegion (on wasm32 FramePool,
+    // `has_untranslatable_alias()` is false so the aliased helper tiers up natively; on 64-bit
+    // native hosts, verify identical results).
+    {
+        let reg_m = verified(
+            "memory 18
+func (i32) -> (i64) {
+block 0 (vrh: i32) {
+  vlen = call.cap 4 3 () -> (i64) vrh ()
+  vro = i64.const 0
+  vprot = i32.const 3
+  va = i64.const 65536
+  vm0 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vrh (va, vro, vlen, vprot)
+  vb = i64.add va vlen
+  vm1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vrh (vb, vro, vlen, vprot)
+  vval = i64.const 41
+  vgot = call 1 (va, vb, vval)
+  vs = i64.add vm0 vm1
+  vout = i64.add vs vgot
+  return vout
+}
+}
+func (i64, i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64, vval: i64) {
+  i64.store va vval
+  vr = i64.load vb
+  return vr
+}
+}
+",
+        );
+        let built = materialize_browser_run(
+            &reg_m,
+            &[GrantRecipe::SharedRegion],
+            true,
+            OutsideEvent::Nothing,
+            false,
+            None,
+        )
+        .map_err(|e| format!("SoftMMU SharedRegion materialize: {e:?}"))?;
+        let eng = compile_bytecode(&reg_m).map_err(|e| format!("SharedRegion compile: {e:?}"))?;
+        let mut pump =
+            CoopPump::new_with_tierup(eng, 0, &built.args, built.cfg, arm_tierup(&reg_m))
+                .map_err(|t| format!("SoftMMU SharedRegion pump: {t:?}"))?;
+        let mut tier_hits = 0usize;
+        let got = drive_pump(
+            &mut pump,
+            &built.std_pb,
+            &built.hub,
+            OutsideEvent::Nothing,
+            &built.stopper,
+            Some(&mut tier_hits),
+        );
+        if got != End::Value(41) {
+            wrong.push(format!("SoftMMU SharedRegion expected 41, got {got:?}"));
+        }
+        if cfg!(target_arch = "wasm32") && tier_hits != 1 {
+            wrong.push(format!(
+                "SoftMMU SharedRegion on wasm32 expected tier_hits == 1, got {tier_hits}"
+            ));
+        }
+    }
+
     // Pure-compute leaf compiles cleanly with `temen-wasm-jit` inside wasm32.
     {
         let leaf_m = verified(
@@ -888,7 +1017,7 @@ pub fn run_browser_compat_suite() -> Result<String, String> {
 
     if wrong.is_empty() {
         Ok(format!(
-            "ok — {ran} browser mechanic runs + capability/authority/#3343 checks matched COMPATIBILITY.md"
+            "ok — {ran} browser mechanic runs + capability/authority/#3343/#3508 checks matched COMPATIBILITY.md"
         ))
     } else {
         Err(format!(

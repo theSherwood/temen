@@ -338,9 +338,7 @@ fn the_committed_toolchain_decodes_and_holds_what_a_build_needs() {
                 let rest = name.strip_prefix(&cache)?;
                 if !rest.contains('/')
                     && rest.ends_with(".p.nif")
-                    && bytes
-                        .windows(needle.len())
-                        .any(|w| w == needle.as_bytes())
+                    && bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
                 {
                     return rest.split('.').next();
                 }
