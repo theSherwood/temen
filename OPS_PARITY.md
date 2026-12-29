@@ -546,7 +546,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `svc.wait` | ✅ | ✅ | ✅ | ⛔ | native serve-loop core (svc.poll/svc.wait) for a serve-qualified module; else folds to Bytecode; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `clone_caller` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `reap` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
-| `fuel.remaining` | ✅ | 🚧 | ✅ | ⛔ | declines the module (folds to Bytecode) rather than adding a native op; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `fuel.remaining` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `exec_module` | ✅ | ✅ | 🚧 | ⛔ | image-replace on Bytecode (Op::ExecModule); Cranelift declines the module (#2555, FORK.md §8.6); leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `parallelism` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 
