@@ -11624,6 +11624,8 @@ struct ThawCutContext {
     hooks: Arc<dyn LifecycleHooks>,
     caps: Arc<dyn CapHandler>,
     host_jit_grant: Option<JitGrantConfig>,
+    host_has_module_loader: bool,
+    host_modules: HashMap<[u8; 32], Engine>,
     host_pic_libs: HashMap<[u8; 32], crate::pic_link::CompiledLibrary>,
     host_pic_progs: HashMap<[u8; 32], Arc<crate::pic_link::LinkedProgram>>,
     /// Restoring host's materialized `initial_grants` (plus `grant_aliases`) keyed by name,
@@ -11778,6 +11780,8 @@ pub(crate) fn restore_cut_from_artifact(
         runtime.set_virtual_clock(vc);
     }
 
+    let mut host_has_module_loader = false;
+    let mut host_modules: HashMap<[u8; 32], Engine> = HashMap::new();
     let mut host_pic_libs: HashMap<[u8; 32], crate::pic_link::CompiledLibrary> = HashMap::new();
     let mut host_pic_progs: HashMap<[u8; 32], Arc<crate::pic_link::LinkedProgram>> = HashMap::new();
     for g in &cfg.initial_grants {
@@ -11786,6 +11790,14 @@ pub(crate) fn restore_cut_from_artifact(
             kind = inner;
         }
         match kind {
+            crate::powerbox::GrantKind::ModuleLoader => {
+                host_has_module_loader = true;
+            }
+            crate::powerbox::GrantKind::Module(mod_eng) => {
+                if let Some(m) = mod_eng.source_module() {
+                    host_modules.insert(crate::durable::module_digest(m), mod_eng.clone());
+                }
+            }
             crate::powerbox::GrantKind::CompiledLibrary(lib) => {
                 host_pic_libs.insert(lib.digest(), lib.clone());
             }
@@ -11846,6 +11858,8 @@ pub(crate) fn restore_cut_from_artifact(
         hooks: cfg.hooks.clone(),
         caps: Arc::clone(&cfg.caps),
         host_jit_grant,
+        host_has_module_loader,
+        host_modules,
         host_pic_libs,
         host_pic_progs,
         host_external_grants,
@@ -12767,6 +12781,60 @@ fn restore_domain_from_artifact(
                     }),
                 )
             }
+            temen_snapshot::runtime::DurableHandleKind::ModuleLoader => {
+                if !cut.host_has_module_loader {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "missing ModuleLoader grant on thaw",
+                    ));
+                }
+                (
+                    temen_ir::cap_id::MODULE_LOADER,
+                    crate::powerbox::CapKind::ModuleLoader,
+                )
+            }
+            temen_snapshot::runtime::DurableHandleKind::Module { digest, module_ir } => {
+                let (mod_eng, loader_minted) = if let Some(host_eng) = cut.host_modules.get(digest)
+                {
+                    let same_flavor =
+                        if std::mem::discriminant(&engine) == std::mem::discriminant(host_eng) {
+                            host_eng.clone()
+                        } else if let Some(m) = host_eng.source_module() {
+                            engine
+                                .compile_same_for_runtime(m, &cut.runtime)
+                                .map_err(|_| {
+                                    RuntimeSnapshotError::Malformed(
+                                        "failed to recompile host Module grant for thaw engine",
+                                    )
+                                })?
+                        } else {
+                            host_eng.clone()
+                        };
+                    (same_flavor, false)
+                } else if *digest != [0u8; 32] && *digest == art.module_digest {
+                    (engine.clone(), false)
+                } else if let Some(ir_bytes) = module_ir.as_deref() {
+                    if !cut.host_has_module_loader {
+                        return Err(RuntimeSnapshotError::DigestMismatch);
+                    }
+                    let compiled =
+                        resolve_nested_engine(&engine, art.module_digest, *digest, Some(ir_bytes))?;
+                    (compiled, true)
+                } else {
+                    // Host-granted `GrantKind::Module` intentionally withheld by the restoring
+                    // host (e.g. a bootstrap child image already spawned before freeze): attenuate
+                    // by leaving the handle slot ungranted so any post-thaw use traps `CapFault`
+                    // (INVARIANTS #3).
+                    continue;
+                };
+                (
+                    temen_ir::cap_id::CODE,
+                    crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::Module {
+                        engine: mod_eng,
+                        durable_attested: true,
+                        loader_minted,
+                    }),
+                )
+            }
             temen_snapshot::runtime::DurableHandleKind::CompiledLibrary { digest } => {
                 let lib = cut
                     .host_pic_libs
@@ -12808,6 +12876,36 @@ fn restore_domain_from_artifact(
                             }
                         }
                         continue;
+                    }
+                    crate::powerbox::CapKind::ModuleLoader => {
+                        if powerbox.caps.get_live(dh.handle).is_some_and(|(_, e)| {
+                            matches!(e.kind, crate::powerbox::CapKind::ModuleLoader)
+                        }) {
+                            continue;
+                        }
+                    }
+                    crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::Module {
+                        engine: want_eng,
+                        ..
+                    }) => {
+                        let want_digest = want_eng
+                            .source_module()
+                            .map(crate::durable::module_digest)
+                            .unwrap_or([0u8; 32]);
+                        if powerbox.caps.get_live(dh.handle).is_some_and(|(_, e)| {
+                            matches!(
+                                &e.kind,
+                                crate::powerbox::CapKind::Code(
+                                    crate::powerbox::CodeCap::Module { engine: got, .. }
+                                ) if got
+                                    .source_module()
+                                    .map(crate::durable::module_digest)
+                                    .unwrap_or([0u8; 32])
+                                    == want_digest
+                            )
+                        }) {
+                            continue;
+                        }
                     }
                     crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::CompiledLibrary(
                         want_lib,

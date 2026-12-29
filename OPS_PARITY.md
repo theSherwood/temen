@@ -11,7 +11,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 - 🚧 **Not yet (parity not achieved)** — a real lowering gap tracked by a cited issue.
 - 🔶 **Conditional** — Full where a target/build cfg holds, Declines elsewhere (the note names the condition).
 
-**507 ops.** Across the two JIT columns: 966 ✅ Full · 37 ⛔ Declines · 1 🚧 Not-yet · 10 🔶 Conditional.
+**507 ops.** Across the two JIT columns: 967 ✅ Full · 37 ⛔ Declines · 0 🚧 Not-yet · 10 🔶 Conditional.
 
 ## scalar integer
 
@@ -547,7 +547,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `clone_caller` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `reap` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `fuel.remaining` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
-| `exec_module` | ✅ | ✅ | 🚧 | ⛔ | image-replace on Bytecode (Op::ExecModule); Cranelift declines the module (#2555, FORK.md §8.6); leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `exec_module` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `parallelism` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 
 ## fibers, threads & non-local control

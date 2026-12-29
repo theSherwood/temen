@@ -2901,8 +2901,9 @@ block 0 (va: i64, vb: i64) {
 
     /// #2553 — a module the Cranelift JIT declines folds: the routing asks the JIT's own check
     /// (`temen_jit::admits`), so the run takes the ladder rather than ending in the compile's error.
-    /// `exec_module` (13) is still declined by Cranelift (whereas `clone_caller` 10 and `reap` 11
-    /// are admitted natively as of `#2855` / `#3319`).
+    /// All three self-ops (`clone_caller` 10, `reap` 11, and `exec_module` 13 as of `#2555`) are
+    /// now admitted natively on Cranelift; a 3-result `v128` signature still exercises the
+    /// decline-and-fold path.
     #[test]
     fn a_module_the_jit_declines_folds() {
         for (op, sig, args, declined) in [
@@ -2912,7 +2913,7 @@ block 0 (va: i64, vb: i64) {
                 13,
                 "(i64, i64, i64, i64, i64) -> (i64)",
                 "0, 0, 0, 0, 16",
-                true,
+                false,
             ),
         ] {
             let (consts, regs): (String, Vec<String>) = args
@@ -2936,6 +2937,25 @@ block 0 (va: i64, vb: i64) {
             );
             assert_eq!(folds_to_oracle(&m), declined, "self-op {op}: fold mismatch");
         }
+
+        // Pin the fold-to-bytecode path against a module Cranelift still declines (3-result v128).
+        let v128_src = "memory 16\n\
+            func 0 () -> (v128, i64, i64) {\n\
+            block 0 () {\n\
+              vz = i64.const 0\n\
+              vv = i64x2.splat vz\n\
+              return vv, vz, vz\n\
+            }\n}\n";
+        let vm = temen_text::parse_module(v128_src).expect("parse v128");
+        temen_verify::verify_module(&vm).expect("verify v128");
+        assert!(
+            !temen_jit::admits(&vm),
+            "3-result v128 must still be declined by Cranelift"
+        );
+        assert!(
+            folds_to_oracle(&vm),
+            "3-result v128 must fold to bytecode instead of erroring"
+        );
     }
 
     /// #2877 — a module whose code takes `setjmp` checkpoints folds when the JIT's one-stack rule

@@ -743,7 +743,7 @@ pub fn capability_axes(cap: Capability) -> [Cell; 12] {
             browser_u,
             leaf,
             F,
-            not_yet("NonDurableKind::ModuleLoader — a live loader refuses freeze (#1682)"),
+            conditional("re-granted through restoring host initial_grants; loader-minted modules re-resolve by digest or re-verify under a thawed ModuleLoader (#1682)"),
             F,
             F,
             declines("not re-grantable into children: minting authority must be granted explicitly"),

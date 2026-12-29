@@ -1319,13 +1319,15 @@ than miscompiling, so these are latent/extension hazards, not silent-miscompile 
   multi-threading (`thread.spawn`, `thread.join`, futex), fibers (`cont.*`), §14 detached children,
   `fork()` / `self.clone_caller` twins, in-cut §13 `SharedRegion`s & `RegionPost`s (no outside
   writers), in-cut pipes (all ends inside the cut), `BudgetTree` handles, `AddressSpace`,
-  `FreezeAuthority`, §22 `Jit` / `JitCode` (when `JitDurableMode::Strict`), Stage 4
-  `CompiledLibrary` / `LinkedProgram` handles (`#3345`, verified fail-closed by digest on thaw),
-  and named host capabilities.
+  `FreezeAuthority`, §22 `Jit` / `JitCode` (when `JitDurableMode::Strict`), `ModuleLoader` and
+  loader-minted or host-granted durable `CodeCap::Module` handles (`#1682`, re-authorized by the
+  restoring host's `ModuleLoader` / `GrantKind::Module` grants), Stage 4 `CompiledLibrary` /
+  `LinkedProgram` handles (`#3345`, verified fail-closed by digest on thaw), and named host
+  capabilities.
 - **Refused fail-closed (`RuntimeSnapshotError::NonDurable`):** live `svc_notify` hooks, live
-  `ModuleLoader` or `Attester` handles, un-attested `NonDurableModule` handles, live
-  `PureOffer`/`AnimatedOffer`/`LiveOffer` handles, unnamed non-builtin host capability handles,
-  `HostObj` handles, and any `SharedRegion` or pipe with holders/writers outside the cut.
+  `Attester` handles, un-attested `NonDurableModule` handles, unnamed external offer handles,
+  unnamed non-builtin host capability handles, `HostObj` handles, and any `SharedRegion` or pipe
+  with holders/writers outside the cut.
 
 *(Historical v1–v46 protocol design notes follow below.)*
 

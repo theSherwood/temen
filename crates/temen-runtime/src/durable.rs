@@ -183,7 +183,7 @@ pub fn restore_budget_tree(
 }
 
 /// Validate R4 cut-closure and durability preconditions before encoding a durable snapshot:
-/// - refuses non-durable handles (`ModuleLoader`, `Attester`, un-attested `Code`, `HostObj`,
+/// - refuses non-durable handles (`Attester`, un-attested `Code`, `HostObj`,
 ///   unnamed external offers, live `svc_notify`);
 /// - refuses un-drained external or in-flight cut-internal offer RPCs;
 /// - refuses if any `SharedRegion` in the cut has `outside_writers()` (`OutsideWriters`);
@@ -440,9 +440,7 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
         let pb = w.powerbox.lock_read();
         for (_, entry) in pb.caps.live() {
             match &entry.kind {
-                CapKind::ModuleLoader => {
-                    return Err(RuntimeSnapshotError::NonDurable("live ModuleLoader handle"));
-                }
+                CapKind::ModuleLoader => {}
                 CapKind::Attester(_) => {
                     return Err(RuntimeSnapshotError::NonDurable("live Attester handle"));
                 }
@@ -847,6 +845,23 @@ pub(crate) fn capture_domain_artifact(
                         table_idx: *table_idx,
                         unit_idx: remapped_unit_idx,
                     }
+                }
+                CapKind::ModuleLoader => DurableHandleKind::ModuleLoader,
+                CapKind::Code(crate::powerbox::CodeCap::Module {
+                    engine: mod_eng,
+                    durable_attested: true,
+                    loader_minted,
+                }) => {
+                    let digest = mod_eng
+                        .source_module()
+                        .map(module_digest)
+                        .unwrap_or([0u8; 32]);
+                    let module_ir = if *loader_minted {
+                        mod_eng.source_module().map(encode_module)
+                    } else {
+                        None
+                    };
+                    DurableHandleKind::Module { digest, module_ir }
                 }
                 CapKind::Code(crate::powerbox::CodeCap::CompiledLibrary(lib)) => {
                     DurableHandleKind::CompiledLibrary {

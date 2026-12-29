@@ -292,6 +292,9 @@ pub enum CodeCap {
     Module {
         engine: Engine,
         durable_attested: bool,
+        /// `true` when minted by `ModuleLoader.from_bytes` so freeze carries verified IR bytes for
+        /// thaw under a host-granted `ModuleLoader` (`#1682`).
+        loader_minted: bool,
     },
     /// Compiled unit bound to a domain-local `Jit` table (`world.jit.tables[table_idx]`).
     JitUnit { table_idx: u32, unit_idx: u32 },
@@ -2749,6 +2752,7 @@ fn materialize_grant_kind(
             kind: CapKind::Code(CodeCap::Module {
                 engine: engine.clone(),
                 durable_attested: true,
+                loader_minted: false,
             }),
             trust,
         }),
@@ -2758,6 +2762,7 @@ fn materialize_grant_kind(
             kind: CapKind::Code(CodeCap::Module {
                 engine: engine.clone(),
                 durable_attested: false,
+                loader_minted: false,
             }),
             trust,
         }),
@@ -7084,6 +7089,7 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
         kind: CapKind::Code(CodeCap::Module {
             engine: compiled,
             durable_attested: true,
+            loader_minted: true,
         }),
         trust: TrustLabel::Untrusted,
     };
@@ -7683,6 +7689,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
                 CapKind::Code(CodeCap::Module {
                     engine,
                     durable_attested,
+                    ..
                 }) => SpawnCode::Module(engine.clone(), *durable_attested),
                 CapKind::Code(CodeCap::JitUnit {
                     table_idx,
