@@ -730,17 +730,17 @@ block 0 (vinst: i64) {
 func (i64) -> (i64) {
 block 0 (vn: i64) {
   vz = i64.const 0
-  br 1 (vz, vz)
+  br 1 (vn, vz, vz)
   }
-block 1 (vi: i64, vacc: i64) {
-  vdone = i64.ge_u vi vn
-  br_if vdone 3 (vacc) 2 ()
+block 1 (vn1: i64, vi: i64, vacc: i64) {
+  vdone = i64.ge_u vi vn1
+  br_if vdone 3 (vacc) 2 (vn1, vi, vacc)
   }
-block 2 () {
+block 2 (vn2: i64, vi2: i64, vacc2: i64) {
   v1 = i64.const 1
-  vn2 = i64.add vi v1
-  va2 = i64.add vacc vn2
-  br 1 (vn2, va2)
+  vnext = i64.add vi2 v1
+  va2 = i64.add vacc2 vnext
+  br 1 (vn2, vnext, va2)
   }
 block 3 (vout: i64) {
   return vout
