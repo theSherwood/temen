@@ -719,7 +719,7 @@ pub struct Runtime {
     pub host_caps: Arc<HostMemCaps>,
     pub waits: Arc<WaitIndex>,
     pub mode: RunMode,
-    pub external_wake: bool,
+    external_wake: AtomicBool,
     domains: Arc<Mutex<HashMap<DomainId, Weak<Domain>>>>,
     worlds: Mutex<HashMap<DomainId, Weak<DomainWorld>>>,
     ifaces: Mutex<IfaceInterner>,
@@ -742,7 +742,7 @@ pub struct Runtime {
     parallel_platform: std::sync::OnceLock<crate::ParallelPlatform>,
     parallel_tier: std::sync::OnceLock<crate::ParallelTier>,
     workers: std::sync::OnceLock<usize>,
-    pump_signal: std::sync::OnceLock<Arc<crate::parallel::PumpSignal>>,
+    pump_signal: Mutex<Option<Arc<crate::parallel::PumpSignal>>>,
     parallel_programs: Mutex<ParallelProgramTable>,
     /// Run-wide packed `(live_carriers: u32) << 32 | (untimed_blocked_carriers: u32)` for
     /// linearizable cross-domain parallel deadlock detection (#1639 / #3214 / #3223).
@@ -1024,7 +1024,7 @@ impl Runtime {
             host_caps,
             waits,
             mode,
-            external_wake,
+            external_wake: AtomicBool::new(external_wake),
             domains,
             worlds: Mutex::new(HashMap::new()),
             ifaces: Mutex::new(IfaceInterner::default()),
@@ -1047,7 +1047,7 @@ impl Runtime {
             parallel_platform: std::sync::OnceLock::new(),
             parallel_tier: std::sync::OnceLock::new(),
             workers: std::sync::OnceLock::new(),
-            pump_signal: std::sync::OnceLock::new(),
+            pump_signal: Mutex::new(None),
             parallel_programs: Mutex::new(ParallelProgramTable::default()),
             carrier_state,
             carrier_wake_seq,
@@ -1161,12 +1161,30 @@ impl Runtime {
         self.workers.get().copied()
     }
 
+    #[inline]
+    pub(crate) fn is_external_wake(&self) -> bool {
+        self.external_wake.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_external_wake(&self, enabled: bool) -> bool {
+        self.external_wake.swap(enabled, Ordering::AcqRel)
+    }
+
     pub(crate) fn set_pump_signal(&self, sig: Arc<crate::parallel::PumpSignal>) {
-        let _ = self.pump_signal.set(sig);
+        *self.pump_signal.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
+    }
+
+    pub(crate) fn clear_pump_signal(&self) {
+        *self.pump_signal.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) fn notify_pump(&self) {
-        if let Some(sig) = self.pump_signal.get() {
+        let sig = self
+            .pump_signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sig) = sig {
             sig.notify();
         }
     }
@@ -1444,6 +1462,14 @@ impl Runtime {
                     break;
                 }
                 if !can_deadlock() {
+                    if self.is_external_wake() && !self.waits.has_pending_wakes() {
+                        // All live carriers are parked waiting on an external event (e.g.
+                        // `SIGCONT`, external offer, or `stdin`): stay blocked on `cv.wait`
+                        // (preserving `blocked >= live`) and wake the embedder's `ParallelRun`
+                        // pump so it observes `ParallelStep::Idle` instead of busy-spinning.
+                        self.notify_pump();
+                        break;
+                    }
                     state.0 = state.0.wrapping_add(1);
                     let drained = std::mem::take(&mut state.1);
                     if drained > 0 {

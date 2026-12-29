@@ -4,7 +4,7 @@
 
 This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` split with one canonical view over `temen-runtime` (`INVARIANTS.md` #14, #15). Pure-ISA op lowering lives in [`OPS_PARITY.md`](OPS_PARITY.md).
 
-**356 of 356 cells audited** (278 ✅ Full · 43 🔶 Conditional · 27 ⛔ Declines · 8 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
+**356 of 356 cells audited** (268 ✅ Full · 53 🔶 Conditional · 27 ⛔ Declines · 8 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
 
 ## Legend
 
@@ -108,17 +108,17 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 
 | a guest that… | Coop | Parallel | Cranelift | Browser | wasm-JIT | Held | Freeze/Thaw | Debugger | Session | Targets |
 |----|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
-| spawns threads | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
-| runs fibers | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
-| spawns a child domain (§14) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
-| forks itself (clone_caller) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
+| spawns threads | ✅ | ✅ | 🔶 | ✅ | 🔶 | 🔶 | 🔶 | ✅ | 🔶 | 🔶 |
+| runs fibers | ✅ | ✅ | 🔶 | ✅ | 🔶 | 🔶 | 🔶 | ✅ | 🔶 | 🔶 |
+| spawns a child domain (§14) | ✅ | ✅ | 🔶 | ✅ | 🔶 | 🔶 | 🔶 | ✅ | 🔶 | 🔶 |
+| forks itself (clone_caller) | ✅ | ✅ | 🔶 | ✅ | 🔶 | 🔶 | 🔶 | ✅ | 🔶 | 🔶 |
 | execs another image (exec_module) | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ⛔ | ✅ |
 | makes a call the embedder answers | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | makes a call a pool thread answers | ✅ | ✅ | ✅ | ⛔ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 |
 | reads input that arrives later | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | is stopped and continued (job control) | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | grows its window | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| maps a shared region (§13) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
+| maps a shared region (§13) | ✅ | ✅ | 🔶 | ✅ | 🔶 | 🔶 | 🔶 | ✅ | 🔶 | 🔶 |
 | compiles code at runtime (§22) | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | links a Stage 4 PIC library | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | serves calls on its offer | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -127,30 +127,40 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 
 **spawns threads**
 - *Cranelift* 🔶 — Cranelift JIT: Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
+- *Held* 🔶 — Held (CoopPump · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; Freeze/Thaw (Cross-Engine Bytecode↔Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
+- *Session* 🔶 — DomainSession (call_func · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; DomainSession (begin_pump · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
 
 **runs fibers**
 - *Cranelift* 🔶 — Cranelift JIT: Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
+- *Held* 🔶 — Held (CoopPump · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; Freeze/Thaw (Cross-Engine Bytecode↔Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
+- *Session* 🔶 — DomainSession (call_func · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; DomainSession (begin_pump · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
 
 **spawns a child domain (§14)**
 - *Cranelift* 🔶 — Cranelift JIT: Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
+- *Held* 🔶 — Held (CoopPump · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; Freeze/Thaw (Cross-Engine Bytecode↔Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
+- *Session* 🔶 — DomainSession (call_func · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; DomainSession (begin_pump · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
 
 **forks itself (clone_caller)**
 - *Cranelift* 🔶 — Cranelift JIT: Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
+- *Held* 🔶 — Held (CoopPump · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; Freeze/Thaw (Cross-Engine Bytecode↔Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
+- *Session* 🔶 — DomainSession (call_func · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; DomainSession (begin_pump · Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
 
 **execs another image (exec_module)**
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (DomainSession): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature
-- *Session* ⛔ — DomainSession (call_func): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; DomainSession (begin_pump): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature
+- *Session* ⛔ — DomainSession (call_func · Coop): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; DomainSession (begin_pump · Coop): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; DomainSession (call_func · Parallel): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; DomainSession (begin_pump · Parallel): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; DomainSession (call_func · Cranelift): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; DomainSession (begin_pump · Cranelift): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature
 
 **makes a call a pool thread answers**
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (Browser + wasm-JIT): single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers
 
 **maps a shared region (§13)**
 - *Cranelift* 🔶 — Cranelift JIT: Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift
+- *Held* 🔶 — Held (CoopPump · Cranelift): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (Cranelift): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift; Freeze/Thaw (Cross-Engine Bytecode↔Cranelift): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift
+- *Session* 🔶 — DomainSession (call_func · Cranelift): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift; DomainSession (begin_pump · Cranelift): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift
 
 ## 3. Mode compositions
 
@@ -169,10 +179,10 @@ Explicit orthogonal mode combinations, with `passed / total` probe counts derive
 | Debugger (Forward + Reverse) · Bytecode Coop | ✅ | 14/14 |  |
 | Debugger (Live-Attach) · Frozen Cranelift → Bytecode | ✅ | 1/1 | Cranelift freezes mid-run → RuntimeDebugSession::from_artifact_bytes attaches, steps backward, and resumes (#3344) |
 | Held (CoopPump) · Bytecode Coop & Parallel | ✅ | 28/28 |  |
-| Held · Cranelift | 🚧 | — | embedder-held stepping is currently Bytecode-only; holding Cranelift is tracked in #2561 |
+| Held · Cranelift | 🔶 | 14/14 | spawns threads, runs fibers, spawns a child domain (§14), forks itself (clone_caller): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; maps a shared region (§13): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift |
 | Held (CoopPump) · Browser & wasm-JIT | 🔶 | 26/28 | makes a call a pool thread answers: single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers; runs identically with wasm-JIT armed; non-leaf cap/concurrency ops fold to Engine::Bytecode (DESIGN §3) (11 mechanics); grows its window, maps a shared region (§13): memory/data plane runs natively emitted through SoftMMU PTEs (#3446); only AddressSpace/SharedRegion cap syscalls outline-bounce to Engine::Bytecode |
 | DomainSession · One-shot & Held | 🔶 | 26/28 | execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature |
-| DomainSession · Bytecode Parallel & Cranelift | 🚧 | — | DomainSession currently runs on Bytecode Coop; Parallel & Cranelift DomainSessions tracked in #2662 |
+| DomainSession · Bytecode Parallel & Cranelift | 🔶 | 52/56 | execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; spawns threads, runs fibers, spawns a child domain (§14), forks itself (clone_caller): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; maps a shared region (§13): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift |
 | Warm Snapshot · Browser & wasm-JIT | 🔶 | 12/14 | execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; makes a call a pool thread answers: single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers |
 
 ## Conformance runners
@@ -184,6 +194,7 @@ Explicit orthogonal mode combinations, with `passed / total` probe counts derive
 - **Cranelift JIT**
 - **Held (CoopPump · Coop)**
 - **Held (CoopPump · Parallel)**
+- **Held (CoopPump · Cranelift)**
 - **Freeze/Thaw (Bytecode Coop)**
 - **Freeze/Thaw (Bytecode Parallel)**
 - **Freeze/Thaw (Cranelift)**
@@ -192,8 +203,12 @@ Explicit orthogonal mode combinations, with `passed / total` probe counts derive
 - **Freeze/Thaw (Debugger Live-Attach)**
 - **Freeze/Thaw (DomainSession)**
 - **Debugger (RuntimeDebugSession)**
-- **DomainSession (call_func)**
-- **DomainSession (begin_pump)**
+- **DomainSession (call_func · Coop)**
+- **DomainSession (begin_pump · Coop)**
+- **DomainSession (call_func · Parallel)**
+- **DomainSession (begin_pump · Parallel)**
+- **DomainSession (call_func · Cranelift)**
+- **DomainSession (begin_pump · Cranelift)**
 
 ### Browser (`browser/src/compat_runner.rs` · wasm32 Node / Chromium / wasmi)
 

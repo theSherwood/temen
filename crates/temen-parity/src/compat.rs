@@ -215,6 +215,8 @@ pub enum Runner {
     HeldCoop,
     /// `CoopPump` on `Engine::Bytecode` (`RunMode::Parallel`).
     HeldParallel,
+    /// `CoopPump` (backed by `ParallelRun`) on `Engine::Cranelift` (`#2561`).
+    HeldCranelift,
     /// Freeze + thaw (`v61` `FrameSnap`) on `Engine::Bytecode` (`RunMode::Cooperative`).
     FreezeCoop,
     /// Freeze + thaw (`v61` `FrameSnap`) on `Engine::Bytecode` (`RunMode::Parallel`).
@@ -231,19 +233,28 @@ pub enum Runner {
     FreezeSession,
     /// `RuntimeDebugSession` forward execution (plus reverse step smoke).
     Debugger,
-    /// `DomainSession::call_func` (2 calls over one window and powerbox).
+    /// `DomainSession::call_func` on `Engine::Bytecode` (`RunMode::Cooperative`).
     SessionOneShot,
-    /// `DomainSession::begin_pump` (2 held calls over one window and powerbox).
+    /// `DomainSession::begin_pump` on `Engine::Bytecode` (`RunMode::Cooperative`).
     SessionHeld,
+    /// `DomainSession::call_func` on `Engine::Bytecode` (`RunMode::Parallel`, `#2662`).
+    SessionParallelOneShot,
+    /// `DomainSession::begin_pump` on `Engine::Bytecode` (`RunMode::Parallel`, `#2662`).
+    SessionParallelHeld,
+    /// `DomainSession::call_func` on `Engine::Cranelift` (`#2662`).
+    SessionCraneliftOneShot,
+    /// `DomainSession::begin_pump` on `Engine::Cranelift` (`#2561`, `#2662`).
+    SessionCraneliftHeld,
 }
 
 impl Runner {
-    pub const NATIVE_ALL: [Runner; 15] = [
+    pub const NATIVE_ALL: [Runner; 20] = [
         Runner::Coop,
         Runner::Parallel,
         Runner::Cranelift,
         Runner::HeldCoop,
         Runner::HeldParallel,
+        Runner::HeldCranelift,
         Runner::FreezeCoop,
         Runner::FreezeParallel,
         Runner::FreezeCranelift,
@@ -254,6 +265,10 @@ impl Runner {
         Runner::Debugger,
         Runner::SessionOneShot,
         Runner::SessionHeld,
+        Runner::SessionParallelOneShot,
+        Runner::SessionParallelHeld,
+        Runner::SessionCraneliftOneShot,
+        Runner::SessionCraneliftHeld,
     ];
 
     pub fn label(self) -> &'static str {
@@ -263,6 +278,7 @@ impl Runner {
             Runner::Cranelift => "Cranelift JIT",
             Runner::HeldCoop => "Held (CoopPump · Coop)",
             Runner::HeldParallel => "Held (CoopPump · Parallel)",
+            Runner::HeldCranelift => "Held (CoopPump · Cranelift)",
             Runner::FreezeCoop => "Freeze/Thaw (Bytecode Coop)",
             Runner::FreezeParallel => "Freeze/Thaw (Bytecode Parallel)",
             Runner::FreezeCranelift => "Freeze/Thaw (Cranelift)",
@@ -271,15 +287,24 @@ impl Runner {
             Runner::FreezeDebugger => "Freeze/Thaw (Debugger Live-Attach)",
             Runner::FreezeSession => "Freeze/Thaw (DomainSession)",
             Runner::Debugger => "Debugger (RuntimeDebugSession)",
-            Runner::SessionOneShot => "DomainSession (call_func)",
-            Runner::SessionHeld => "DomainSession (begin_pump)",
+            Runner::SessionOneShot => "DomainSession (call_func · Coop)",
+            Runner::SessionHeld => "DomainSession (begin_pump · Coop)",
+            Runner::SessionParallelOneShot => "DomainSession (call_func · Parallel)",
+            Runner::SessionParallelHeld => "DomainSession (begin_pump · Parallel)",
+            Runner::SessionCraneliftOneShot => "DomainSession (call_func · Cranelift)",
+            Runner::SessionCraneliftHeld => "DomainSession (begin_pump · Cranelift)",
         }
     }
 
     pub fn uses_cranelift(self) -> bool {
         matches!(
             self,
-            Runner::Cranelift | Runner::FreezeCranelift | Runner::FreezeCrossEngine
+            Runner::Cranelift
+                | Runner::HeldCranelift
+                | Runner::FreezeCranelift
+                | Runner::FreezeCrossEngine
+                | Runner::SessionCraneliftOneShot
+                | Runner::SessionCraneliftHeld
         )
     }
 
@@ -295,6 +320,8 @@ impl Runner {
                 | Runner::FreezeCrossEngine
                 | Runner::FreezeSession
                 | Runner::SessionOneShot
+                | Runner::SessionParallelOneShot
+                | Runner::SessionCraneliftOneShot
         )
     }
 }
@@ -305,7 +332,11 @@ pub fn runners_for_axis(axis: Axis) -> &'static [Runner] {
         Axis::Coop => &[Runner::Coop],
         Axis::Parallel => &[Runner::Parallel],
         Axis::Cranelift => &[Runner::Cranelift],
-        Axis::Held => &[Runner::HeldCoop, Runner::HeldParallel],
+        Axis::Held => &[
+            Runner::HeldCoop,
+            Runner::HeldParallel,
+            Runner::HeldCranelift,
+        ],
         Axis::FreezeThaw => &[
             Runner::FreezeCoop,
             Runner::FreezeParallel,
@@ -316,7 +347,14 @@ pub fn runners_for_axis(axis: Axis) -> &'static [Runner] {
             Runner::FreezeSession,
         ],
         Axis::Debugger => &[Runner::Debugger],
-        Axis::Session => &[Runner::SessionOneShot, Runner::SessionHeld],
+        Axis::Session => &[
+            Runner::SessionOneShot,
+            Runner::SessionHeld,
+            Runner::SessionParallelOneShot,
+            Runner::SessionParallelHeld,
+            Runner::SessionCraneliftOneShot,
+            Runner::SessionCraneliftHeld,
+        ],
         Axis::Targets => &[Runner::Coop, Runner::Parallel, Runner::Cranelift],
         Axis::Browser | Axis::WasmJit | Axis::Nesting | Axis::CodeOrigin => &[],
     }
@@ -349,7 +387,16 @@ pub fn mechanic_exception(m: Mechanic, r: Runner) -> Option<Cell> {
 
         // Exec inside a multi-call DomainSession replaces the image on call 0 so call 1 cannot
         // re-enter call 0's signature with the original arguments.
-        (Exec, SessionOneShot | SessionHeld | FreezeSession) => declines(EXEC_SESSION),
+        (
+            Exec,
+            SessionOneShot
+            | SessionHeld
+            | SessionParallelOneShot
+            | SessionParallelHeld
+            | SessionCraneliftOneShot
+            | SessionCraneliftHeld
+            | FreezeSession,
+        ) => declines(EXEC_SESSION),
 
         _ => return None,
     })
@@ -940,14 +987,19 @@ impl Composition {
             Composition::FreezeSession => &[Runner::FreezeSession],
             Composition::DebuggerForwardReverse => &[Runner::Debugger],
             Composition::HeldNative => &[Runner::HeldCoop, Runner::HeldParallel],
+            Composition::HeldCranelift => &[Runner::HeldCranelift],
             Composition::SessionNative => &[Runner::SessionOneShot, Runner::SessionHeld],
+            Composition::SessionParallelAndCranelift => &[
+                Runner::SessionParallelOneShot,
+                Runner::SessionParallelHeld,
+                Runner::SessionCraneliftOneShot,
+                Runner::SessionCraneliftHeld,
+            ],
             // Dedicated scenario test (not all 14 mechanics): pinned directly in compat_conformance.
             Composition::DebuggerLiveAttachCranelift => &[],
-            // Open native gaps / browser-only (#3357).
+            // Browser-only compositions (#3357).
             Composition::FreezeBrowserWasmJit
-            | Composition::HeldCranelift
             | Composition::HeldBrowser
-            | Composition::SessionParallelAndCranelift
             | Composition::WarmBrowser => &[],
         }
     }
@@ -1075,18 +1127,6 @@ pub fn composition_row(comp: Composition) -> CompositionRow {
             status: Status::Full,
             counts: Some((1, 1)),
             note: "Cranelift freezes mid-run → RuntimeDebugSession::from_artifact_bytes attaches, steps backward, and resumes (#3344)".into(),
-        },
-        Composition::HeldCranelift => CompositionRow {
-            composition: comp,
-            status: Status::NotYet,
-            counts: None,
-            note: "embedder-held stepping is currently Bytecode-only; holding Cranelift is tracked in #2561".into(),
-        },
-        Composition::SessionParallelAndCranelift => CompositionRow {
-            composition: comp,
-            status: Status::NotYet,
-            counts: None,
-            note: "DomainSession currently runs on Bytecode Coop; Parallel & Cranelift DomainSessions tracked in #2662".into(),
         },
         _ => unreachable!("all runner-backed compositions handled above"),
     }
