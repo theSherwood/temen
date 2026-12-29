@@ -48,6 +48,26 @@ codes! {
     }
 }
 
+impl TextureFormat {
+    /// Bytes per texel for GPU memory metering (`#2330` B.1).
+    pub const fn bytes_per_texel(self) -> u64 {
+        match self {
+            TextureFormat::R8Unorm => 1,
+            TextureFormat::Rg8Unorm | TextureFormat::R16Float => 2,
+            TextureFormat::Rgba8Unorm
+            | TextureFormat::Rgba8UnormSrgb
+            | TextureFormat::Bgra8Unorm
+            | TextureFormat::Bgra8UnormSrgb
+            | TextureFormat::Rg16Float
+            | TextureFormat::R32Float
+            | TextureFormat::R32Uint
+            | TextureFormat::Rgb10a2Unorm => 4,
+            TextureFormat::Rgba16Float | TextureFormat::Rg32Float => 8,
+            TextureFormat::Rgba32Float => 16,
+        }
+    }
+}
+
 codes! {
     TextureDimension {
         D1 = 1 => "1d",

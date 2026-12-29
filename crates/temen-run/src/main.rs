@@ -74,6 +74,7 @@ fn try_main() -> Result<(), String> {
     let mut link_files: Vec<String> = Vec::new();
     let mut stdin_path: Option<String> = None;
     let mut interactive = false;
+    let mut webgpu = false;
     // Everything after a `--` is the guest's own argument vector (the §3e args buffer): it becomes
     // `argv[1..]`, with `argv[0]` set to the input file name — so a `main(int, char**)` program sees
     // them exactly as a native invocation would.
@@ -110,6 +111,7 @@ fn try_main() -> Result<(), String> {
                 stdin_path = Some(it.next().ok_or("--stdin needs a file argument")?.clone())
             }
             "--interactive" => interactive = true,
+            "--webgpu" => webgpu = true,
             "--link" => link = true,
             "--assemble" => assemble = true,
             "--specialize" => specialize = true,
@@ -255,10 +257,26 @@ fn try_main() -> Result<(), String> {
                 .chain(guest_args.iter().map(|s| s.as_bytes()))
                 .collect()
         };
+        let extra_caps: Vec<(&str, temen_run::HostCap)> = if webgpu {
+            #[cfg(feature = "webgpu")]
+            {
+                vec![(
+                    "webgpu",
+                    temen_run::webgpu::webgpu_cap(temen_run::webgpu::Surface::None),
+                )]
+            }
+            #[cfg(not(feature = "webgpu"))]
+            {
+                return Err("--webgpu requires building temen-run with `--features webgpu`".into());
+            }
+        } else {
+            Vec::new()
+        };
+        let use_interactive = interactive && extra_caps.is_empty();
         // Interactive: the guest's `read` pulls the real stdin a line at a time, and each `write`
         // to its stdout goes straight to the real stream (a tee, flushed per write) — the run
         // still captures stdout, so it is *not* echoed again below.
-        let run = if interactive {
+        let run = if use_interactive {
             run_powerbox_interactive(backend, &module, &argv, &[], limits)?
         } else {
             let config = RunConfig {
@@ -267,12 +285,12 @@ fn try_main() -> Result<(), String> {
                 args: argv.iter().map(|s| s.to_vec()).collect(),
                 ..RunConfig::default()
             };
-            instantiate(module)?.run_with_caps(backend, &config, &[])?
+            instantiate(module)?.run_with_caps(backend, &config, &extra_caps)?
         };
         // Flush captured output to the real streams (process::exit skips destructors, so flush
         // explicitly), then terminate with the guest's exit code.
         let mut out = std::io::stdout().lock();
-        if !interactive {
+        if !use_interactive {
             out.write_all(&run.stdout).ok();
         }
         out.flush().ok();
@@ -436,6 +454,7 @@ fn print_usage() {
          \n  --stdin FILE   the guest's stdin (default: empty)\n\
          \n  --interactive  the guest reads the real stdin a line at a time and its stdout\n\
          \n                 streams live (a REPL guest is live); the default on a terminal\n\
+         \n  --webgpu       grant the `webgpu` capability (requires `--features webgpu`)\n\
          \n  env: TEMEN_DEADLINE_MS (kill a runaway guest after N ms),\n\
          \n       TEMEN_FUEL / TEMEN_MEM / TEMEN_CHANNEL / TEMEN_SPAWN / TEMEN_MAPS (the run's\n\
          \n       grant: fuel, bytes of memory and of pipe buffers, live vCPUs with the root's own,\n\

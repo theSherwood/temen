@@ -40,6 +40,8 @@ pub mod exec;
 pub mod fs;
 pub mod posix;
 mod runtime_bridge;
+#[cfg(feature = "webgpu")]
+pub mod webgpu;
 
 /// Forward-only debugger & state-capture inspector over `temen-runtime::RuntimeDebugSession`
 /// (`Engine::Bytecode`), replacing retired `temen_interp::Inspector` for programmatic capture.

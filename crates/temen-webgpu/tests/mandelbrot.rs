@@ -26,7 +26,7 @@ fn demo_webgpu_mandelbrot() {
         let caps = [
             (
                 "webgpu",
-                temen_webgpu::webgpu_cap(temen_webgpu::Surface::None),
+                temen_run::webgpu::webgpu_cap(temen_webgpu::Surface::None),
             ),
             ("fs", temen_run::fs::host_fs(root.clone())),
         ];

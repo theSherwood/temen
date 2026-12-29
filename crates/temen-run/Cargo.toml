@@ -27,6 +27,11 @@ path = "src/main.rs"
 name = "temen-strip"
 path = "src/bin/temen_strip.rs"
 
+[features]
+# Opt-in native WebGPU capability (`#2839`, `#2330`). Kept off by default so the workspace build
+# never compiles `wgpu`/`naga`.
+webgpu = ["dep:temen-webgpu"]
+
 [dependencies]
 # A start decodes and verifies a large module's function bodies on the host's threads (#2596).
 temen-ir = { workspace = true, features = ["std"] }
@@ -54,6 +59,7 @@ temen-opt.workspace = true
 # time from a handle, so a link the host makes in the tree mid-op can't redirect it (on Windows,
 # `fs/win.rs` takes the last step of five ops on handles too).
 cap-std = "4"
+temen-webgpu = { path = "../temen-webgpu", optional = true }
 
 [dev-dependencies]
 # #1236: the Forth session freeze/thaw tests decode the engine-neutral `temen-snapshot::runtime`

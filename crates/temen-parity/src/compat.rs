@@ -30,10 +30,6 @@ const fn declines(note: &'static str) -> Cell {
     cell(Status::Declines, note)
 }
 
-const fn not_yet(note: &'static str) -> Cell {
-    cell(Status::NotYet, note)
-}
-
 const fn conditional(note: &'static str) -> Cell {
     cell(Status::Conditional, note)
 }
@@ -818,18 +814,18 @@ pub fn capability_axes(cap: Capability) -> [Cell; 12] {
             nat_targets,
         ],
         Capability::WebGpu => [
-            not_yet("WebGPU capability is not yet promoted into temen-run / standard native runtime (#2839)"),
-            not_yet("WebGPU capability is not yet promoted into temen-run / standard native runtime (#2839)"),
-            not_yet("WebGPU capability is not yet promoted into temen-run / standard native runtime (#2839)"),
+            conditional("promoted behind temen-run's opt-in webgpu feature when a hardware or software (lavapipe) adapter is available (#2839, #2330)"),
+            conditional("promoted behind temen-run's opt-in webgpu feature when an adapter is available (#2839, #2330)"),
+            conditional("promoted behind temen-run's opt-in webgpu feature when an adapter is available (#2839, #2330)"),
             conditional("available in browser where navigator.gpu (or lavapipe in CI) provides an adapter"),
             leaf,
-            not_yet("WebGPU capability is not yet promoted into temen-run (#2839)"),
+            conditional("CoopPump / ParallelRun over temen-run --features webgpu when an adapter is available (#2839)"),
             declines("live GPU device/buffer handles are external host state and non-durable"),
-            not_yet("WebGPU capability is not yet promoted into temen-run (#2839)"),
-            not_yet("WebGPU capability is not yet promoted into temen-run (#2839)"),
-            not_yet("WebGPU nesting promotion tracked in #2839"),
-            not_yet("WebGPU code-origin promotion tracked in #2839"),
-            conditional("tested on Linux lavapipe (temen-webgpu CI job) and browser; #2839 promotes across all targets"),
+            conditional("RuntimeDebugSession over temen-run --features webgpu when an adapter is available (#2839)"),
+            conditional("DomainSession persistent GPU objects over temen-run --features webgpu when an adapter is available (#2839)"),
+            conditional("re-grantable into §14 children via Instantiator op 0 over temen-run --features webgpu (#2839)"),
+            conditional("identical from §22 guest-JIT units over temen-run --features webgpu (#2839)"),
+            conditional("native over wgpu (opt-in temen-run webgpu feature; tested on Linux lavapipe in CI) and browser over navigator.gpu"),
         ],
         Capability::HostIface => [
             F,
