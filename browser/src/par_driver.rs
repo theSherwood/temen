@@ -1261,6 +1261,47 @@ pub extern "C" fn temen_x2_set_tls(val: i64) {
     x2_call(|c| c.tls = val);
 }
 
+/// `#1997` — draw up to `max_slice` fuel units from the active parallel task's `FuelCell` /
+/// `BudgetTree` for an emitted wasm-JIT slice. Returns `>= 0`, or `-1` on kill/end (staging the
+/// exact trap in `X2_BOUNCE_TRAP`).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_fuel_draw(max_slice: u64) -> i64 {
+    match x2_call(|c| c.draw_fuel(max_slice)) {
+        Some(Ok(n)) => n as i64,
+        Some(Err(t)) => {
+            X2_BOUNCE_TRAP.with(|b| b.set(Some(t)));
+            -1
+        }
+        None => max_slice.min(i64::MAX as u64) as i64,
+    }
+}
+
+/// `#1997` — refund `remaining` unburned fuel units back to the active parallel task's `FuelCell`.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_fuel_refund(remaining: i64) {
+    if remaining > 0 {
+        let _ = x2_call(|c| c.refund_fuel(remaining as u64));
+    }
+}
+
+/// `#1997` / `#2280` — refill emitted `$fuel` at an `env.trap(OUT_OF_FUEL)` checkpoint on a Web
+/// Worker carrier: blocks while `SIGSTOP`-paused, aborts on `SIGKILL`/ended, and draws from the
+/// task's `BudgetTree`. Returns `M - 1 >= 0` to continue, or `-1` to abort.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_fuel_refill(max_slice: u64, extra_burned: u64) -> i64 {
+    match x2_call(|c| c.refill_fuel(max_slice, extra_burned)) {
+        Some(Ok(Some(n))) => n as i64,
+        Some(Ok(None)) | None => -1,
+        Some(Err(t)) => {
+            X2_BOUNCE_TRAP.with(|b| b.set(Some(t)));
+            -1
+        }
+    }
+}
+
 /// #2443 — execution context slot within a detached child's foreign window header (`0` for root,
 /// `1..DETACHED_CONTEXTS` for concurrent emitted child threads).
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]

@@ -8014,3 +8014,619 @@ export 0 func "_start" 0
         temen_coop_close();
     }
 }
+
+/// `#1997`: emitted wasm-JIT draws, refills, and refunds fuel from the task's `FuelCell` /
+/// `BudgetTree` across slices and cross-tier bounces (`emitted -> env.call_interp -> emitted`),
+/// trapping `OutOfFuel` at the exact same safepoint as the bytecode interpreter oracle (including
+/// for detached children under a tight `Budget` fuel ceiling).
+#[test]
+fn budget_chain_fuel_parity_and_reentrant_bounce_1997() {
+    use temen_runtime::{
+        compile_bytecode, CoopPump, Hotness, ProgramEmit, PumpStep, RunConfig, TierUpConfig,
+    };
+
+    // f0: calls f1(30). f1 loops 30 times, bouncing to interpreted helper f2 (which resolves a
+    // name and runs an inner loop) every 6 iterations.
+    let src = r#"memory 16
+data ro 40960 "stdout"
+func () -> (i64) {
+block 0 () {
+  vn = i64.const 30
+  vr = call 1 (vn)
+  return vr
+  }
+}
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  br 1 (vn, vz, vz)
+  }
+block 1 (vn1: i64, vi: i64, vacc: i64) {
+  vdone = i64.ge_u vi vn1
+  br_if vdone 5 (vacc) 2 (vn1, vi, vacc)
+  }
+block 2 (vn2: i64, vi2: i64, vacc2: i64) {
+  v6 = i64.const 6
+  vr = i64.rem_u vi2 v6
+  vz = i64.const 0
+  vis = i64.eq vr vz
+  br_if vis 3 (vn2, vi2, vacc2) 4 (vn2, vi2, vacc2)
+  }
+block 3 (vn3: i64, vi3: i64, vacc3: i64) {
+  vb = call 2 (vi3)
+  va2 = i64.add vacc3 vb
+  br 4 (vn3, vi3, va2)
+  }
+block 4 (vn4: i64, vi4: i64, va: i64) {
+  v1 = i64.const 1
+  vnext = i64.add vi4 v1
+  va3 = i64.add va v1
+  br 1 (vn4, vnext, va3)
+  }
+block 5 (vout: i64) {
+  return vout
+  }
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vp = i64.const 40960
+  vl = i64.const 6
+  _h = self.resolve vp vl
+  v2 = i64.const 2
+  vr = i64.add vx v2
+  return vr
+  }
+}
+"#;
+    let m = temen_text::parse_module(src).expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    let eng = compile_bytecode(&m).expect("compile");
+
+    // Measure exact oracle fuel threshold by binary-searching the bytecode interpreter.
+    let run_oracle = |fuel: u64| -> temen_kernel::ContextExit {
+        let mut cfg = RunConfig::default();
+        cfg.limits.fuel = fuel;
+        let mut pump = CoopPump::new(eng.clone(), 0, &[], cfg).expect("oracle pump");
+        match pump.run_clockless() {
+            PumpStep::Done(out) => out.exit,
+            _ => panic!("oracle must finish"),
+        }
+    };
+    let full = run_oracle(10_000);
+    let temen_kernel::ContextExit::Returned(ref want_vals) = full else {
+        panic!("oracle must return cleanly: {full:?}");
+    };
+    let mut lo = 1u64;
+    let mut hi = 500u64;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if matches!(run_oracle(mid), temen_kernel::ContextExit::Returned(_)) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let exact_fuel = lo;
+    assert_eq!(
+        run_oracle(exact_fuel - 1),
+        temen_kernel::ContextExit::Trapped(temen_kernel::Trap::OutOfFuel),
+        "oracle must trap OutOfFuel at exact_fuel - 1 = {}",
+        exact_fuel - 1
+    );
+    assert_eq!(
+        run_oracle(exact_fuel),
+        temen_kernel::ContextExit::Returned(want_vals.clone()),
+        "oracle must succeed at exact_fuel = {exact_fuel}"
+    );
+
+    // Compile module to real wasm-JIT with B2 cross-tier bounces and drive on wasmi using a tiny
+    // slice cap (7 units) to force multiple refills + pre/post-bounce refunds!
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
+    let (wasm, eligible) = temen_wasm_jit::compile_module_tierup_b2_paged(
+        &m,
+        false,
+        4,
+        page_log2,
+        temen_wasm_jit::BounceHost::default(),
+    )
+    .expect("emit B2 paged");
+    assert!(
+        eligible[1] && !eligible[2],
+        "f1 emitted, f2 interpreted: {eligible:?}"
+    );
+
+    let run_emitted = |fuel: u64,
+                       slice_cap: u64|
+     -> (temen_kernel::ContextExit, usize, usize, usize) {
+        let mut cfg = RunConfig::default();
+        cfg.limits.fuel = fuel;
+        let tierup = TierUpConfig {
+            root_fallback: None,
+            root: ProgramEmit {
+                eligible: eligible.clone().into(),
+                page_checked: true,
+                hot: Hotness {
+                    per_call: 0,
+                    window: 0,
+                },
+            },
+            leaf: None,
+            modules: None,
+        };
+        let mut pump =
+            CoopPump::new_with_tierup(eng.clone(), 0, &[], cfg, tierup).expect("emitted pump");
+
+        struct Host {
+            pump: *mut CoopPump,
+            fuel_global: Option<wasmi::Global>,
+            mem: Option<wasmi::Memory>,
+            slice_cap: u64,
+            armed: i64,
+            active: bool,
+            last_trap: Option<i32>,
+            bounces: usize,
+            refills: usize,
+        }
+
+        let engine = wasmi::Engine::default();
+        let module = wasmi::Module::new(&engine, &wasm).expect("wasmi module");
+        let mut store = wasmi::Store::new(
+            &engine,
+            Host {
+                pump: core::ptr::null_mut(),
+                fuel_global: None,
+                mem: None,
+                slice_cap,
+                armed: 0,
+                active: false,
+                last_trap: None,
+                bounces: 0,
+                refills: 0,
+            },
+        );
+        let mem = wasmi::Memory::new(&mut store, wasmi::MemoryType::new(16, None)).unwrap();
+        let tbl = wasmi::Table::new(
+            &mut store,
+            wasmi::TableType::new(wasmi::core::ValType::FuncRef, 16, None),
+            wasmi::Val::FuncRef(wasmi::FuncRef::null()),
+        )
+        .unwrap();
+        store.data_mut().mem = Some(mem);
+
+        let mut linker = wasmi::Linker::<Host>::new(&engine);
+        linker.define("env", "memory", mem).unwrap();
+        linker
+            .define("env", "__indirect_function_table", tbl)
+            .unwrap();
+        linker
+            .func_wrap(
+                "env",
+                "trap",
+                |mut c: wasmi::Caller<'_, Host>, code: i32| {
+                    if code == 11 {
+                        let fg = c.data().fuel_global.unwrap();
+                        let cap = c.data().slice_cap;
+                        let pump = unsafe { &mut *c.data().pump };
+                        c.data_mut().armed = 0;
+                        c.data_mut().active = false;
+                        if let Ok(Some(more)) = pump.refill_emitted_fuel(cap, 0) {
+                            c.data_mut().refills += 1;
+                            c.data_mut().armed = more as i64;
+                            c.data_mut().active = true;
+                            fg.set(&mut c, wasmi::Val::I64(more as i64)).unwrap();
+                            return;
+                        }
+                    }
+                    c.data_mut().last_trap = Some(code);
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "env",
+                "call_interp",
+                |mut c: wasmi::Caller<'_, Host>,
+                 target: i32,
+                 args_ptr: i32|
+                 -> Result<(), wasmi::Error> {
+                    let fg = c.data().fuel_global.unwrap();
+                    if c.data().active {
+                        let cur = fg.get(&c).i64().unwrap_or(0);
+                        let rem = cur.max(0) as u64;
+                        c.data_mut().active = false;
+                        c.data_mut().armed = 0;
+                        let pump = unsafe { &mut *c.data().pump };
+                        pump.refund_emitted_fuel(rem);
+                    }
+                    let mem = c.data().mem.unwrap();
+                    let mut raw = [0u8; 64];
+                    mem.read(&c, args_ptr as usize, &mut raw).unwrap();
+                    let mut io = [0i64; 8];
+                    for i in 0..8 {
+                        io[i] = i64::from_le_bytes(raw[i * 8..(i + 1) * 8].try_into().unwrap());
+                    }
+                    let pump = unsafe { &mut *c.data().pump };
+                    c.data_mut().bounces += 1;
+                    match pump.bounce(target as u32, &mut io, None) {
+                        Ok(Some(_)) => {
+                            for i in 0..8 {
+                                raw[i * 8..(i + 1) * 8].copy_from_slice(&io[i].to_le_bytes());
+                            }
+                            mem.write(&mut c, args_ptr as usize, &raw).unwrap();
+                            let cap = c.data().slice_cap;
+                            let drawn = pump.draw_emitted_fuel(cap).unwrap_or(-1i64 as u64) as i64;
+                            c.data_mut().armed = drawn;
+                            c.data_mut().active = drawn >= 0;
+                            fg.set(&mut c, wasmi::Val::I64(drawn)).unwrap();
+                            Ok(())
+                        }
+                        _ => Err(wasmi::Error::new("bounce trap")),
+                    }
+                },
+            )
+            .unwrap();
+
+        let inst = linker
+            .instantiate(&mut store, &module)
+            .unwrap()
+            .start(&mut store)
+            .unwrap();
+        let fg = inst.get_global(&store, "fuel").unwrap();
+        let mg = inst.get_global(&store, "mapped").unwrap();
+        let psg = inst.get_global(&store, "pagestate").unwrap();
+        store.data_mut().fuel_global = Some(fg);
+
+        let mut tier_hits = 0usize;
+        let exit = loop {
+            match pump.pump() {
+                PumpStep::Done(out) => break out.exit,
+                PumpStep::TierUp {
+                    func, argv, mapped, ..
+                } => {
+                    tier_hits += 1;
+                    store.data_mut().pump = &mut pump as *mut CoopPump;
+                    store.data_mut().last_trap = None;
+                    let (ptr, plen, cover) = pump.mem_live_pagestate().expect("pte table");
+                    // SAFETY: `mem_live_pagestate` points into the active domain's live PTE table.
+                    let raw = unsafe { std::slice::from_raw_parts(ptr, plen) };
+                    let table = relocate_ptes_for_wasmi(raw, WIN_BASE);
+                    let table_at = (WIN_BASE as usize + 65536).next_multiple_of(4);
+                    mem.write(&mut store, table_at, &table).unwrap();
+                    mg.set(&mut store, wasmi::Val::I64(cover.max(mapped) as i64))
+                        .unwrap();
+                    psg.set(&mut store, wasmi::Val::I32(table_at as i32))
+                        .unwrap();
+                    let drawn = pump.draw_emitted_fuel(slice_cap).unwrap() as i64;
+                    store.data_mut().armed = drawn;
+                    store.data_mut().active = true;
+                    fg.set(&mut store, wasmi::Val::I64(drawn)).unwrap();
+                    let f = inst
+                        .get_func(&store, &format!("f{func}"))
+                        .expect("emitted func");
+                    let mut args = vec![
+                        wasmi::Val::I32(WIN_BASE as i32),
+                        wasmi::Val::I32(ENV_PTR as i32),
+                    ];
+                    for &a in argv.iter() {
+                        args.push(wasmi::Val::I64(a));
+                    }
+                    let mut res = vec![wasmi::Val::I64(0)];
+                    let call_res = f.call(&mut store, &args, &mut res);
+                    if store.data().active {
+                        let cur = fg.get(&store).i64().unwrap_or(0);
+                        store.data_mut().active = false;
+                        if cur > 0 {
+                            pump.refund_emitted_fuel(cur as u64);
+                        }
+                    }
+                    match call_res {
+                        Ok(()) => {
+                            let vals: Vec<i64> =
+                                res.into_iter().map(|v| v.i64().unwrap()).collect();
+                            pump.deliver_tierup(&vals);
+                        }
+                        Err(_) => {
+                            let code = store.data().last_trap.unwrap_or(11);
+                            let trap = temen_kernel::Trap::from_code(i64::from(code))
+                                .unwrap_or(temen_kernel::Trap::OutOfFuel);
+                            pump.deliver_tierup_trap(trap);
+                        }
+                    }
+                }
+                _ => panic!("unexpected pump step"),
+            }
+        };
+        let bounces = store.data().bounces;
+        let refills = store.data().refills;
+        (exit, tier_hits, bounces, refills)
+    };
+
+    // Exact single-safepoint parity: exact_fuel - 1 traps OutOfFuel, exact_fuel succeeds!
+    let (exit_short, hits_short, bounces_short, refills_short) = run_emitted(exact_fuel - 1, 7);
+    assert_eq!(
+        exit_short,
+        temen_kernel::ContextExit::Trapped(temen_kernel::Trap::OutOfFuel),
+        "emitted wasm-JIT must trap OutOfFuel at exact_fuel - 1 = {}",
+        exact_fuel - 1
+    );
+    assert!(hits_short >= 1 && bounces_short >= 1 && refills_short >= 1);
+
+    let (exit_exact, hits_exact, bounces_exact, refills_exact) = run_emitted(exact_fuel, 7);
+    assert_eq!(
+        exit_exact,
+        temen_kernel::ContextExit::Returned(want_vals.clone()),
+        "emitted wasm-JIT must succeed at exact_fuel = {exact_fuel}"
+    );
+    assert!(hits_exact >= 1 && bounces_exact >= 1 && refills_exact >= 1);
+}
+
+/// `#2280`: an emitted leaf (`LeafOffer { parks: true, .. }`) that busy-waits in a tight loop
+/// without parking yields cleanly at its fuel slice checkpoint (`CoopPump::yield_emitted_leaf`) so
+/// sibling tasks run, parks cleanly on `SIGSTOP` (`set_paused(true)`) and resumes on `SIGCONT`, and
+/// terminates promptly on `SIGKILL` (`kill()`).
+#[test]
+fn emitted_leaf_slice_preemption_yield_pause_kill_2280() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use temen_runtime::{
+        compile_bytecode, CapHandler, CoopPump, GrantKind, InitialGrant, OpParks, PumpStep,
+        RunConfig, TierUpConfig,
+    };
+
+    struct PreemptCaps {
+        sibling_calls: Arc<AtomicUsize>,
+    }
+    impl CapHandler for PreemptCaps {
+        fn call(
+            &self,
+            _domain: temen_kernel::DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            if op == 1 {
+                self.sibling_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            temen_kernel::CapOutcome::Ready(vec![0])
+        }
+        fn host_procs_park(&self) -> OpParks {
+            OpParks::OnHost
+        }
+    }
+
+    // Leaf module with a non-builtin host cap call so `offer_leaf` marks `parks: true`.
+    let leaf_src = r#"memory 16
+data ro 40960 "ping"
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 40960
+  vl = i64.const 4
+  vh = self.resolve vp vl
+  vr = call.cap 268435457 0 () -> (i64) vh ()
+  v7 = i64.const 7
+  vo = i64.add vr v7
+  return vo
+  }
+}
+"#;
+    let leaf_m = temen_text::parse_module(leaf_src).expect("parse leaf");
+    temen_verify::verify_module(&leaf_m).expect("verify leaf");
+    let leaf_eng = compile_bytecode(&leaf_m).expect("compile leaf");
+
+    // Part A: root `parks: true` leaf — alone fast-path (`Ok(false)`), SIGSTOP/SIGCONT, SIGKILL.
+    {
+        let sibling_calls = Arc::new(AtomicUsize::new(0));
+        let cfg = RunConfig {
+            caps: Arc::new(PreemptCaps {
+                sibling_calls: Arc::clone(&sibling_calls),
+            }),
+            initial_grants: vec![InitialGrant {
+                name: "ping".into(),
+                kind: GrantKind::Host {
+                    type_id: 268435457,
+                    inner_handle: 1,
+                },
+            }],
+            ..Default::default()
+        };
+        let tierup = TierUpConfig {
+            root_fallback: None,
+            root: Default::default(),
+            leaf: Some(Arc::new(|o| o.module == 0 && o.parks)),
+            modules: None,
+        };
+        let mut pump =
+            CoopPump::new_with_tierup(leaf_eng.clone(), 0, &[], cfg, tierup).expect("root pump");
+
+        match pump.pump() {
+            PumpStep::TierUp {
+                module: 0, func: 0, ..
+            } => {}
+            _ => panic!("expected root leaf TierUp"),
+        }
+        // Fast path when alone and not paused: returns `Ok(false)` without suspending.
+        assert!(
+            !pump.yield_emitted_leaf().expect("alone fast-path"),
+            "leaf with no peers and not paused must take zero-suspend fast path"
+        );
+        // SIGSTOP (`set_paused(true)`) + SIGCONT (`set_paused(false)`).
+        let ctl = pump.domain_ctl();
+        ctl.set_paused(true);
+        assert!(
+            pump.yield_emitted_leaf().expect("pause yield"),
+            "paused leaf must park in `paused` queue"
+        );
+        assert!(
+            matches!(pump.pump(), PumpStep::Idle { .. }),
+            "paused leaf with no other runnable tasks must idle"
+        );
+        ctl.set_paused(false);
+        match pump.pump() {
+            PumpStep::Resume { results } => assert!(results.is_empty()),
+            _ => panic!("expected PumpStep::Resume after SIGCONT"),
+        }
+        // SIGKILL (`ctl.kill()`) at the leaf checkpoint.
+        ctl.kill();
+        assert_eq!(
+            pump.refill_emitted_fuel(32, 0),
+            Err(temen_kernel::Trap::Killed),
+            "SIGKILL must interrupt emitted leaf at its next fuel checkpoint with Trap::Killed"
+        );
+        pump.deliver_tierup_trap(temen_kernel::Trap::Killed);
+        match pump.pump() {
+            PumpStep::Done(out) => {
+                assert_eq!(
+                    out.exit,
+                    temen_kernel::ContextExit::Trapped(temen_kernel::Trap::Killed)
+                );
+            }
+            _ => panic!("expected Done(Killed)"),
+        }
+    }
+
+    // Part B: multi-task cooperative leaf preemption — spinning child_a yields to runnable sibling
+    // thread in parent!
+    {
+        let parent_src = r#"memory 16
+data ro 40960 "instantiator"
+data ro 40976 "budget"
+data ro 40984 "child_a"
+data ro 40992 "ping"
+func () -> (i64) {
+block 0 () {
+  vip = i64.const 40960
+  vil = i64.const 12
+  vinst = self.resolve vip vil
+  vbp = i64.const 40976
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vap = i64.const 40984
+  val = i64.const 7
+  vca = self.resolve vap val
+  vrec = i64.const 49152
+  vw0 = i64.const -4294967296
+  i64.store vrec vw0
+  i32.store vrec vca offset=8
+  i32.store vrec vb offset=12
+  vw6 = i64.const 4294967295
+  i64.store vrec vw6 offset=48
+  vha = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vz = i64.const 0
+  vth = thread.spawn 1 vz vz
+  _sa, vra = call.cap 6 1 (i32) -> (i64, i64) vinst (vha)
+  _st, _rj = thread.join vth
+  return vra
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (_sp: i64, _arg: i64) {
+  vpp = i64.const 40992
+  vpl = i64.const 4
+  vp = self.resolve vpp vpl
+  vn = i64.const 2000
+  vz = i64.const 0
+  br 1 (vp, vz, vn)
+  }
+block 1 (vp1: i32, vi: i64, vn1: i64) {
+  vd = i64.ge_u vi vn1
+  br_if vd 3 (vi) 2 (vp1, vi, vn1)
+  }
+block 2 (vp2: i32, vi2: i64, vn2: i64) {
+  _r = call.cap 268435457 1 () -> (i64) vp2 ()
+  v1 = i64.const 1
+  vnext = i64.add vi2 v1
+  br 1 (vp2, vnext, vn2)
+  }
+block 3 (vout: i64) {
+  return vout
+  }
+}
+"#;
+        let parent_m = temen_text::parse_module(parent_src).expect("parse parent");
+        temen_verify::verify_module(&parent_m).expect("verify parent");
+        let parent_eng = compile_bytecode(&parent_m).expect("compile parent");
+
+        let sibling_calls = Arc::new(AtomicUsize::new(0));
+        let cfg = RunConfig {
+            caps: Arc::new(PreemptCaps {
+                sibling_calls: Arc::clone(&sibling_calls),
+            }),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "instantiator".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "ping".into(),
+                    kind: GrantKind::Host {
+                        type_id: 268435457,
+                        inner_handle: 1,
+                    },
+                },
+                InitialGrant {
+                    name: "child_a".into(),
+                    kind: GrantKind::Module(leaf_eng),
+                },
+            ],
+            ..Default::default()
+        };
+        // Accept ONLY child_a (module 1, parks: true) as an emitted leaf.
+        let tierup = TierUpConfig {
+            root_fallback: None,
+            root: Default::default(),
+            leaf: Some(Arc::new(|o| o.module == 1 && o.parks)),
+            modules: None,
+        };
+        let mut pump =
+            CoopPump::new_with_tierup(parent_eng, 0, &[], cfg, tierup).expect("multi pump");
+
+        // Parent spawns child_a and sibling thread, then blocks on child_a -> child_a enters
+        // TierUp while sibling thread sits in `pump.runnable`.
+        match pump.pump() {
+            PumpStep::TierUp {
+                module: 1, func: 0, ..
+            } => {}
+            _ => panic!("expected child_a leaf TierUp"),
+        }
+        let before = sibling_calls.load(Ordering::SeqCst);
+        let _ = pump.draw_emitted_fuel(32).expect("draw");
+        let more = pump
+            .refill_emitted_fuel(32, 0)
+            .expect("refill")
+            .expect("unlimited");
+        assert_eq!(more, 31);
+        pump.refund_emitted_fuel(more);
+        assert!(
+            pump.yield_emitted_leaf().expect("yield to sibling"),
+            "spinning emitted leaf must yield when sibling thread is runnable"
+        );
+
+        // Next `pump.pump()` runs sibling thread (advancing `sibling_calls`), then surfaces
+        // `PumpStep::Resume` for child_a!
+        match pump.pump() {
+            PumpStep::Resume { results } => assert!(results.is_empty()),
+            _ => panic!("expected PumpStep::Resume for child_a after sibling ran"),
+        }
+        let after = sibling_calls.load(Ordering::SeqCst);
+        assert!(
+            after > before,
+            "sibling thread must make progress during child_a's fuel-slice yield (before={before}, after={after})"
+        );
+        pump.deliver_tierup(&[7]);
+        match pump.pump() {
+            PumpStep::Done(out) => {
+                assert_eq!(out.exit, temen_kernel::ContextExit::Returned(vec![7]));
+            }
+            _ => panic!("expected parent Done([7])"),
+        }
+    }
+}

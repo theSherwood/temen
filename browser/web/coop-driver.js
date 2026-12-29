@@ -227,6 +227,66 @@ export function emittedTier(ex, memory, x) {
   const saveTls = () => {
     if (x.setTls) x.setTls(dvOf().getBigInt64(envCell + tlsOff, true));
   };
+  // #1997: budget-chain fuel accounting across slices, multi-instance tiers, and nested bounces.
+  // `fuelArmed` is the value last published to every `fuelGlobals` entry; `fuelActive` tracks
+  // whether a drawn slice is currently held by emitted frames (preventing double-refunds).
+  let fuelArmed = 0n;
+  let fuelActive = false;
+  let fuelSpent = 0n;
+  const resetFuelSpent = () => { fuelSpent = 0n; };
+  const takeFuelSpent = () => {
+    const s = fuelSpent;
+    fuelSpent = 0n;
+    return s;
+  };
+  const resetFuelArmed = () => {
+    fuelArmed = 0n;
+    fuelActive = false;
+  };
+  const armFuelExact = (n) => {
+    fuelArmed = n;
+    fuelActive = n >= 0n;
+    for (const g of fuelGlobals) g.value = n;
+    return n;
+  };
+  const armFuel = (cap) => {
+    const drawn = x.drawFuel ? x.drawFuel(cap) : (1n << 61n);
+    return armFuelExact(drawn);
+  };
+  const commitFuel = () => {
+    if (!fuelActive) return 0n;
+    let burned = 0n;
+    for (const g of fuelGlobals) {
+      const d = fuelArmed - g.value;
+      if (d > 0n) burned += d;
+    }
+    const rem = fuelArmed > burned ? fuelArmed - burned : 0n;
+    const spent = fuelArmed > rem ? fuelArmed - rem : 0n;
+    fuelSpent += spent;
+    fuelArmed = 0n;
+    fuelActive = false;
+    if (x.refundFuel && rem > 0n) x.refundFuel(rem);
+    return spent;
+  };
+  const refillOnTrap = (cap) => {
+    // The triggering instance's global just stepped from 0 -> -1 (spending `fuelArmed + 1n`).
+    // Any other instance on this tier may also have burned fuel during this slice.
+    let extra = 0n;
+    if (fuelActive) {
+      for (const g of fuelGlobals) {
+        if (g.value >= 0n) {
+          const d = fuelArmed - g.value;
+          if (d > 0n) extra += d;
+        }
+      }
+      fuelSpent += fuelArmed + 1n + extra;
+    }
+    fuelArmed = 0n;
+    fuelActive = false;
+    if (x.refillFuel) return x.refillFuel(extra, cap);
+    if (x.fuelOut) return x.fuelOut();
+    return undefined;
+  };
   // #1822 — the code the running emitted frames last passed to `env.trap` before aborting (a memory
   // fault, spent fuel, a spill overflow), handed to the trap deliver so the guest sees that trap. Each
   // event's entry resets it (`armEnv`); `0` — no `env.trap` — is a native wasm trap (`nativeTrap`).
@@ -234,11 +294,12 @@ export function emittedTier(ex, memory, x) {
   const recordTrap = (code) => { lastTrap = code; };
   // The `env.trap` every instance made here imports. Emitted code calls it with `OUT_OF_FUEL` when
   // its fuel runs out, and runs on if the counter was refilled.
-  const trap = x.fuelOut
+  const trap = (x.refillFuel || x.fuelOut)
     ? (code) => {
-      const more = code === 11 /* temen_ir::trap_code::OUT_OF_FUEL */ ? x.fuelOut() : undefined;
-      if (more === undefined) return recordTrap(code);
-      for (const g of fuelGlobals) g.value = more;
+      if (code !== 11 /* temen_ir::trap_code::OUT_OF_FUEL */) return recordTrap(code);
+      const more = refillOnTrap();
+      if (more === undefined || more < 0n) return recordTrap(code);
+      armFuelExact(more);
     }
     : recordTrap;
   const armEnv = () => {
@@ -247,7 +308,7 @@ export function emittedTier(ex, memory, x) {
     lastPs = null;
     lastWin = null;
     const dv = dvOf();
-    dv.setBigInt64(envCell, 1n << 61n, true);
+    dv.setBigInt64(envCell, fuelActive ? fuelArmed : (1n << 61n), true);
     if (spillBase) {
       dv.setUint32(envCell + spillOff, spillBase, true);
       dv.setUint32(envCell + spillOff + 4, spillBase + spillBytes, true);
@@ -255,6 +316,9 @@ export function emittedTier(ex, memory, x) {
     loadTls();
   };
   const bounce = (target, argsPtr) => {
+    // #1997: refund exact unburned fuel to the task's `FuelCell` before entering the interpreter
+    // so bounces (and nested bounces) share one fuel accounting chain without double-spending.
+    commitFuel();
     saveTls();
     // #1627: a spilling run hands the bounce the words its emitted frames pushed, `[base, cursor)`.
     const spillLen = spillBase
@@ -271,7 +335,7 @@ export function emittedTier(ex, memory, x) {
   // skip the per-bounce `tableGen()` FFI probe there.
   const hasSharedTable = tsize > 1 || x.nfuncs() > 0;
   // What a bounce's return fans out to the live instances — and a parked call's (#1896).
-  const afterBounce = (rc) => {
+  const afterBounce = (rc, fuelCap) => {
     // #1233: the bounce may have been a `Jit.install`/`uninstall` issued from the emitted frame
     // itself (Forth's outer interpreter defining a word, then `call.dyn`ing it) — the table moved
     // mid-event, and the frame's next `call_indirect` must find the new occupant, not a stale or
@@ -314,6 +378,7 @@ export function emittedTier(ex, memory, x) {
       }
     }
     loadTls();
+    if (rc === 0) armFuel(fuelCap);
   };
   const callInterp = (target, argsPtr) => {
     const rc = bounce(target, argsPtr);
@@ -346,11 +411,11 @@ export function emittedTier(ex, memory, x) {
     return inst.exports;
   };
   // #1233: the synchronous twin, for a rebuild inside a bounce (no event boundary to await at). An
-  // instance created mid-event never passes the per-event fuel re-arm — budget it now.
+  // instance created mid-event gets the active slice budget when `afterBounce` calls `armFuel`.
   const instantiateUnitSync = (bytes) => {
     const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports());
     register(inst.exports);
-    if (inst.exports.fuel) inst.exports.fuel.value = 1n << 61n;
+    if (inst.exports.fuel) inst.exports.fuel.value = fuelActive ? fuelArmed : (1n << 61n);
     return inst.exports;
   };
   const shimFor = async (slot, code) => {
@@ -533,7 +598,8 @@ export function emittedTier(ex, memory, x) {
   };
   return {
     memory, imports, register, mappedGlobals, fuelGlobals, pagestateGlobals, envCell, armEnv, saveTls, bounce,
-    afterBounce, callInterp, recordTrap, trapOf, unitFor, unitForSync, syncTable, syncTableSync,
+    afterBounce, callInterp, trap, recordTrap, trapOf, unitFor, unitForSync, syncTable, syncTableSync,
+    armFuel, armFuelExact, commitFuel, resetFuelArmed, resetFuelSpent, takeFuelSpent, refillOnTrap,
     // The region emit's exports, whose `f{i}` fill the table's natural prefix.
     program: () => program,
     setProgram: (exports) => {
@@ -815,6 +881,11 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     spillBytes: () => ex.temen_coop_spill_bytes(),
     spillPtr: () => ex.temen_coop_spill_ptr(),
   };
+  const COOP_FUEL_SLICE = 1n << 20n;
+  const LEAF_SLICE_DEFAULT = 1n << 18n;
+  const sliceLeaves = suspendsLeaves && budget !== undefined;
+  const leafFuel = BigInt(leafBudget ?? 0);
+  const leafSliceCap = sliceLeaves && leafFuel > 0n ? leafFuel : LEAF_SLICE_DEFAULT;
   const run = {
     tableGen: runTable.tableGen,
     callInterp: (target, argsPtr, spillLen) => ex.temen_coop_call_interp(target, argsPtr, spillLen),
@@ -823,6 +894,12 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     mapped: () => ex.temen_coop_mapped(),
     mappedNow: () => ex.temen_coop_mapped_now(),
     deliverFaultAddr: (addr) => ex.temen_coop_deliver_fault_addr(addr),
+    drawFuel: (cap = COOP_FUEL_SLICE) => ex.temen_coop_fuel_draw(cap),
+    refundFuel: (rem) => ex.temen_coop_fuel_refund(rem),
+    refillFuel: (extra = 0n, cap = COOP_FUEL_SLICE) => {
+      const res = ex.temen_coop_fuel_refill(cap, extra);
+      return res < 0n ? undefined : res;
+    },
     tls: () => ex.temen_coop_tls(),
     setTls: (v) => ex.temen_coop_set_tls(v),
   };
@@ -871,31 +948,56 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
           parked();
         });
       }
-      tier.afterBounce(rc);
+      tier.afterBounce(rc, leafSliceCap);
       if (rc !== 0) throw new Error('bounce trap');
     })
     : tier.callInterp;
-  // #1954 — a sliced leaf's budget checkpoint under JSPI. Its emitted code calls `env.trap(OUT_OF_FUEL)`
-  // when its fuel counter runs out and aborts only if the counter is still negative afterwards; this
-  // import suspends the leaf's frames there, hands over what its calls printed, gives the embedder
-  // its turn (`onSlice`), and refills the counter, so the frames run on. `onSlice` resolving `false`
-  // drops the frames instead and tells `settle` the run is stopped. Any other trap code is recorded
-  // (`recordTrap`) and returns, and the emitted code aborts as it always does.
-  const sliceLeaves = suspendsLeaves && budget !== undefined;
-  const leafFuel = BigInt(leafBudget ?? 0);
-  const leafFuelGlobals = []; // the sliced leaves' "fuel" globals, armed with `leafFuel` per event
+  // #1954 / #1997 / #2280 — a leaf's budget & preemption checkpoint under JSPI. Emitted code calls
+  // `env.trap(OUT_OF_FUEL)` when `$fuel` decrements below 0 and aborts only if `$fuel` is still
+  // negative afterwards. Here we refill from the task's `BudgetTree`, optionally yield to the
+  // embedder (`onSlice`), and cooperatively yield back to `CoopPump` (`temen_coop_leaf_yield`)
+  // when sibling tasks exist or the domain is `SIGSTOP`-paused. Returns synchronously (no JSPI
+  // suspend cost) when no sibling task or `onSlice` needs control.
   let stopLeaf = () => {}; // tells `settle` the embedder stopped the run at a leaf's checkpoint
-  const leafTrap = (tier) => sliceLeaves
-    ? new WebAssembly.Suspending(async (code) => {
+  const leafTrap = (tier) => (suspendsLeaves && !session)
+    ? new WebAssembly.Suspending((code) => {
       if (code !== 11 /* temen_ir::trap_code::OUT_OF_FUEL */) return tier.recordTrap(code);
-      handOutput();
-      if (onSlice && (await onSlice()) === false) {
-        stopLeaf();
-        return new Promise(() => {}); // never resumed: the session closes under the frames
+      const more = tier.refillOnTrap(leafSliceCap);
+      if (more === undefined) return tier.recordTrap(code);
+      const afterSlice = () => {
+        const y = ex.temen_coop_leaf_yield();
+        if (y < 0) {
+          if (more > 0n) ex.temen_coop_fuel_refund(more);
+          tier.resetFuelArmed();
+          return tier.recordTrap(code);
+        }
+        if (y > 0) {
+          if (more > 0n) ex.temen_coop_fuel_refund(more);
+          tier.resetFuelArmed();
+          return new Promise((resolve) => {
+            parking = { tier, argsPtr: 0, resolve, fuelYield: true };
+            parked();
+          });
+        }
+        tier.armFuelExact(more);
+      };
+      if (sliceLeaves) {
+        handOutput();
+        if (onSlice) {
+          return Promise.resolve(onSlice()).then((keep) => {
+            if (keep === false) {
+              if (more > 0n) ex.temen_coop_fuel_refund(more);
+              tier.resetFuelArmed();
+              stopLeaf();
+              return new Promise(() => {}); // never resumed: the session closes under the frames
+            }
+            return afterSlice();
+          });
+        }
       }
-      for (const g of leafFuelGlobals) g.value = leafFuel;
+      return afterSlice();
     })
-    : tier.recordTrap;
+    : tier.trap;
 
   // The run's own emit (program 0), compiled once for the run and instantiated over each tier that
   // runs it. A nimony build (`temen_nim_open`) emits none of its own: its programs are the leaf images
@@ -972,7 +1074,6 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
           ? (d.leafImports ??= tier.imports(leafCallInterp(tier), leafTrap(tier)))
           : tier.imports();
         p = (await WebAssembly.instantiate(module, imports)).exports;
-        if (leaf && sliceLeaves && p.fuel) leafFuelGlobals.push(p.fuel);
         tier.register(p);
         if (session && leaf) (tier.leaves ??= new Map()).set(key, p);
       }
@@ -1025,9 +1126,11 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       suspended.set(task, { run, ...parking });
       parking = null;
     } else if ('trapped' in end) {
+      tier.commitFuel();
       tier.saveTls();
       ex.temen_coop_deliver_trap(tier.trapOf(end.trapped));
     } else {
+      tier.commitFuel();
       tier.saveTls();
       deliver(end.ret);
     }
@@ -1117,20 +1220,19 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         continue;
       }
       if (ev === 4 /* COOP_RUN_RESUME */) {
-        // #1896: a leaf's parked call returned. Its results go to the call's scratch, the globals
-        // fan out as after any bounce, and the leaf's frames run on.
+        // #1896 / #2280: a leaf's parked call returned (or a fuel-yielded leaf was re-scheduled).
         counts.resumes++;
         const task = ex.temen_coop_task();
         const leaf = suspended.get(task);
         suspended.delete(task);
         const { tier } = leaf;
-        const from = Number(ex.temen_coop_argv_ptr()) >> 3;
-        const to = new BigInt64Array(tier.memory.buffer);
-        for (let i = 0; i < ex.temen_coop_argv_len(); i++) to[(leaf.argsPtr >> 3) + i] = i64()[from + i];
+        if (!leaf.fuelYield) {
+          const from = Number(ex.temen_coop_argv_ptr()) >> 3;
+          const to = new BigInt64Array(tier.memory.buffer);
+          for (let i = 0; i < ex.temen_coop_argv_len(); i++) to[(leaf.argsPtr >> 3) + i] = i64()[from + i];
+        }
         await tier.syncTable();
-        tier.afterBounce(0);
-        for (const g of tier.fuelGlobals) g.value = 1n << 61n;
-        for (const g of leafFuelGlobals) g.value = leafFuel;
+        tier.afterBounce(0, leafSliceCap);
         tier.armEnv();
         const stop = await settle(task, tier, () => {
           leaf.resolve();
@@ -1158,13 +1260,15 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         for (let i = 0; i < n; i++) args.push(tierupJitArg(i64()[(argvPtr >> 3) + i], ptypes[i]));
         const mapped = ex.temen_coop_mapped();
         for (const g of tier.mappedGlobals) g.value = mapped;
-        for (const g of tier.fuelGlobals) g.value = 1n << 61n;
+        tier.resetFuelSpent();
+        tier.armFuel(COOP_FUEL_SLICE);
         // #1334 paged: the unit's `call_indirect` can reach a paged program `f{i}` — point its page
         // check at the table the engine refreshed for this event (as the TIERUP arm does below).
         pointPagestate(tier);
         tier.armEnv();
         try {
           const ret = unit['f0'](winOf(tier), tier.envCell, ...args);
+          tier.commitFuel();
           tier.saveTls();
           const rets = ret === undefined ? [] : Array.isArray(ret) ? ret : [ret];
           const rn = ex.temen_coop_jit_result_types_len();
@@ -1175,6 +1279,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
           ex.temen_coop_deliver_jit(rptr, rets.length);
           ex.temen_dealloc(rptr, rlen);
         } catch (e) {
+          tier.commitFuel();
           tier.saveTls();
           ex.temen_coop_deliver_jit_trap(tier.trapOf(e));
         }
@@ -1200,8 +1305,9 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       // bounds checks admit exactly what the interpreter's page map does for this call.
       const tmapped = ex.temen_coop_mapped();
       for (const g of tier.mappedGlobals) g.value = tmapped;
-      for (const g of tier.fuelGlobals) g.value = 1n << 61n; // re-arm across events on the reused instance
-      for (const g of leafFuelGlobals) g.value = leafFuel; // #1954: a sliced leaf's own slice
+      const fuelCap = leaf && suspendsLeaves && !session ? leafSliceCap : COOP_FUEL_SLICE;
+      tier.resetFuelSpent();
+      tier.armFuel(fuelCap);
       // #1009 paged: point the emitted page check at the freshly rebuilt table. Empty set /
       // `_paged==0` on an unpaged run.
       pointPagestate(tier);
@@ -1216,19 +1322,22 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         }
         continue;
       }
-      const fuel = program.fuel, armed = fuel?.value;
       try {
         const ret = program['f' + func](winOf(tier), tier.envCell, ...args);
+        tier.commitFuel();
         tier.saveTls();
         // #2474: the work the call did, for the run's tier-up profile.
-        if (fuel && armed > fuel.value) ex.temen_coop_set_emitted_work(armed - fuel.value);
+        const work = tier.takeFuelSpent();
+        if (work > 0n) ex.temen_coop_set_emitted_work(work);
         deliver(ret);
       } catch (e) {
+        tier.commitFuel();
         tier.saveTls();
         ex.temen_coop_deliver_trap(tier.trapOf(e));
       }
     }
   } finally {
+    suspended.clear();
     if (!session) engine?.free();
     if (held.at) {
       ex.temen_dealloc(held.at, scratchBytes);

@@ -1945,3 +1945,288 @@ block 2 (vn0: i32, vt: i32) {
     assert_eq!(out.exit, ContextExit::Returned(vec![43]));
     assert!(checked_fast_path.load(Ordering::Relaxed) >= 1);
 }
+
+/// `#1997` + `#2280`: Executor 2 (`ParallelRun` + `EmittedCall`) honors `BudgetTree` fuel ceilings
+/// across slices (`draw_fuel`/`refill_fuel`/`refund_fuel`), blocks cleanly while `SIGSTOP`-paused
+/// (`set_paused(true)` -> `set_paused(false)`), and aborts spinning emitted loops promptly on
+/// `SIGKILL` (`kill()`).
+#[test]
+fn x2_emitted_budget_fuel_and_pause_kill_1997_2280() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    // Subtest A (#1997): tight loop of 1000 iterations on emitted wasm-JIT via `wasmi` inside
+    // `ParallelTier`. Budget of 300 fuel traps `OutOfFuel`; budget of 5000 fuel completes cleanly.
+    let loop_src = r#"memory 16
+func () -> (i64) {
+block 0 () {
+  vn = i64.const 1000
+  vr = call 1 (vn)
+  return vr
+  }
+}
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  br 1 (vn, vz, vz)
+  }
+block 1 (vn1: i64, vi: i64, vacc: i64) {
+  vdone = i64.ge_u vi vn1
+  br_if vdone 3 (vacc) 2 (vn1, vi, vacc)
+  }
+block 2 (vn2: i64, vi2: i64, vacc2: i64) {
+  v1 = i64.const 1
+  vnext = i64.add vi2 v1
+  va2 = i64.add vacc2 vnext
+  br 1 (vn2, vnext, va2)
+  }
+block 3 (vout: i64) {
+  return vout
+  }
+}
+"#;
+    let m = temen_text::parse_module(loop_src).expect("parse loop");
+    temen_verify::verify_module(&m).expect("verify loop");
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
+    let (wasm, eligible) = temen_wasm_jit::compile_module_tierup_b2_paged(
+        &m,
+        false,
+        4,
+        page_log2,
+        temen_wasm_jit::BounceHost::default(),
+    )
+    .expect("emit loop");
+    assert!(eligible[1]);
+
+    let run_x2_loop = |fuel: u64, slice_cap: u64| -> (ContextExit, usize) {
+        let wasm = Arc::new(wasm.clone());
+        let refills = Arc::new(AtomicUsize::new(0));
+        let refills_cb = Arc::clone(&refills);
+        let page = temen_mem::host_page_size();
+        let mut cfg = base_cfg();
+        cfg.limits.fuel = fuel;
+        cfg.external_region = Some(Arc::new(
+            temen_mem::Region::owned_zeroed(1 << 16, page).unwrap(),
+        ));
+        cfg.parallel_tier = Some(ParallelTier {
+            config: TierUpConfig {
+                root_fallback: None,
+                root: ProgramEmit {
+                    eligible: eligible.clone().into(),
+                    page_checked: false,
+                    hot: temen_runtime::Hotness {
+                        per_call: 0,
+                        window: 0,
+                    },
+                },
+                leaf: None,
+                modules: None,
+            },
+            spill_words: 0,
+            run: Arc::new(move |call| {
+                let temen_runtime::EmittedTarget::Region { func, .. } = call.target else {
+                    return Err(Trap::Malformed);
+                };
+                struct X2Host {
+                    call: *mut temen_runtime::EmittedCall<'static>,
+                    fg: Option<wasmi::Global>,
+                    slice_cap: u64,
+                    trap: Option<Trap>,
+                    refills: Arc<AtomicUsize>,
+                }
+                let engine = wasmi::Engine::default();
+                let module = wasmi::Module::new(&engine, &*wasm).unwrap();
+                let call_ptr: *mut temen_runtime::EmittedCall<'static> =
+                    unsafe { std::mem::transmute(call as *mut temen_runtime::EmittedCall<'_>) };
+                let mut store = wasmi::Store::new(
+                    &engine,
+                    X2Host {
+                        call: call_ptr,
+                        fg: None,
+                        slice_cap,
+                        trap: None,
+                        refills: Arc::clone(&refills_cb),
+                    },
+                );
+                let mem = wasmi::Memory::new(&mut store, wasmi::MemoryType::new(16, None)).unwrap();
+                let tbl = wasmi::Table::new(
+                    &mut store,
+                    wasmi::TableType::new(wasmi::core::ValType::FuncRef, 16, None),
+                    wasmi::Val::FuncRef(wasmi::FuncRef::null()),
+                )
+                .unwrap();
+                let mut linker = wasmi::Linker::<X2Host>::new(&engine);
+                linker.define("env", "memory", mem).unwrap();
+                linker
+                    .define("env", "__indirect_function_table", tbl)
+                    .unwrap();
+                linker
+                    .func_wrap(
+                        "env",
+                        "trap",
+                        |mut c: wasmi::Caller<'_, X2Host>, code: i32| {
+                            if code == 11 {
+                                let cap = c.data().slice_cap;
+                                let fg = c.data().fg.unwrap();
+                                let call = unsafe { &mut *c.data().call };
+                                match call.refill_fuel(cap, 0) {
+                                    Ok(Some(more)) => {
+                                        c.data().refills.fetch_add(1, Ordering::Relaxed);
+                                        fg.set(&mut c, wasmi::Val::I64(more as i64)).unwrap();
+                                        return;
+                                    }
+                                    Ok(None) => {
+                                        c.data_mut().trap = Some(Trap::OutOfFuel);
+                                        return;
+                                    }
+                                    Err(t) => {
+                                        c.data_mut().trap = Some(t);
+                                        return;
+                                    }
+                                }
+                            }
+                            c.data_mut().trap = Trap::from_code(i64::from(code));
+                        },
+                    )
+                    .unwrap();
+                linker
+                    .func_wrap(
+                        "env",
+                        "call_interp",
+                        |_: i32, _: i32| -> Result<(), wasmi::Error> {
+                            Err(wasmi::Error::new("unexpected bounce"))
+                        },
+                    )
+                    .unwrap();
+                let inst = linker
+                    .instantiate(&mut store, &module)
+                    .unwrap()
+                    .start(&mut store)
+                    .unwrap();
+                let fg = inst.get_global(&store, "fuel").unwrap();
+                store.data_mut().fg = Some(fg);
+                let drawn = unsafe { &mut *call_ptr }.draw_fuel(slice_cap)? as i64;
+                fg.set(&mut store, wasmi::Val::I64(drawn)).unwrap();
+                let f = inst.get_func(&store, &format!("f{func}")).unwrap();
+                let mut args = vec![wasmi::Val::I32(0), wasmi::Val::I32(0)];
+                for &a in unsafe { &*call_ptr }.argv {
+                    args.push(wasmi::Val::I64(a));
+                }
+                let mut res = vec![wasmi::Val::I64(0)];
+                let r = f.call(&mut store, &args, &mut res);
+                let rem = fg.get(&store).i64().unwrap_or(0);
+                if rem > 0 {
+                    unsafe { &mut *call_ptr }.refund_fuel(rem as u64);
+                }
+                match r {
+                    Ok(()) => {
+                        unsafe { &mut *call_ptr }.results =
+                            res.into_iter().map(|v| v.i64().unwrap()).collect();
+                        Ok(())
+                    }
+                    Err(_) => Err(store.data().trap.unwrap_or(Trap::OutOfFuel)),
+                }
+            }),
+        });
+        let out = run_parallel(&m, &[], cfg);
+        (out.exit, refills.load(Ordering::Relaxed))
+    };
+
+    let (exit_low, refills_low) = run_x2_loop(300, 64);
+    assert_eq!(
+        exit_low,
+        ContextExit::Trapped(Trap::OutOfFuel),
+        "emitted parallel loop must respect BudgetTree fuel ceiling"
+    );
+    assert!(refills_low >= 1, "must have refilled across 64-unit slices");
+
+    let (exit_ok, refills_ok) = run_x2_loop(5000, 64);
+    assert_eq!(exit_ok, ContextExit::Returned(vec![500_500]));
+    assert!(refills_ok >= 10);
+
+    // Subtest B (#2280): infinite-loop emitted leaf on parallel carrier pauses cleanly on
+    // `set_paused(true)`, resumes on `set_paused(false)`, and aborts cleanly on `kill()`.
+    let spin_src = r#"memory 16
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  br 1 (vz)
+  }
+block 1 (v: i64) {
+  v1 = i64.const 1
+  vn = i64.add v v1
+  br 1 (vn)
+  }
+}
+"#;
+    let sm = temen_text::parse_module(spin_src).expect("parse spin");
+    temen_verify::verify_module(&sm).expect("verify spin");
+    let seng = compile_bytecode(&sm).expect("compile spin");
+    let slices = Arc::new(AtomicUsize::new(0));
+    let slices_cb = Arc::clone(&slices);
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_cb = Arc::clone(&entered);
+    let page = temen_mem::host_page_size();
+    let mut cfg = base_cfg();
+    cfg.external_region = Some(Arc::new(
+        temen_mem::Region::owned_zeroed(1 << 16, page).unwrap(),
+    ));
+    cfg.parallel_tier = Some(ParallelTier {
+        config: TierUpConfig {
+            root_fallback: None,
+            root: ProgramEmit::default(),
+            leaf: Some(Arc::new(|_| true)),
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            entered_cb.store(true, Ordering::Release);
+            let _ = call.draw_fuel(64)?;
+            loop {
+                slices_cb.fetch_add(1, Ordering::Release);
+                match call.refill_fuel(64, 0)? {
+                    Some(_) => {}
+                    None => return Err(Trap::OutOfFuel),
+                }
+            }
+        }),
+    });
+    let mut run = ParallelRun::new(seng, 0, &[], cfg, true).expect("parallel spin");
+    let ctl = run.domain_ctl();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered.load(Ordering::Acquire) || slices.load(Ordering::Acquire) < 2 {
+        assert!(Instant::now() < deadline, "spin leaf failed to start");
+        std::thread::yield_now();
+    }
+    // SIGSTOP: pause the spinning leaf and confirm slices stop advancing.
+    ctl.set_paused(true);
+    std::thread::sleep(Duration::from_millis(20));
+    let paused_count = slices.load(Ordering::Acquire);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        slices.load(Ordering::Acquire),
+        paused_count,
+        "paused parallel emitted leaf must stay blocked inside refill_fuel"
+    );
+    // SIGCONT: unpause and confirm slices resume advancing.
+    ctl.set_paused(false);
+    let resume_deadline = Instant::now() + Duration::from_secs(5);
+    while slices.load(Ordering::Acquire) <= paused_count {
+        assert!(
+            Instant::now() < resume_deadline,
+            "leaf did not resume after SIGCONT"
+        );
+        std::thread::yield_now();
+    }
+    // SIGKILL: kill the spinning leaf and verify ParallelRun finishes with Trap::Killed.
+    ctl.kill();
+    let out = loop {
+        match run.step() {
+            ParallelStep::Done(out) => break out,
+            ParallelStep::Idle => run.wait(),
+            ParallelStep::Paused => {}
+            ParallelStep::CapPark { .. } => panic!("unexpected CapPark"),
+        }
+    };
+    assert_eq!(out.exit, ContextExit::Trapped(Trap::Killed));
+}

@@ -445,6 +445,42 @@ impl<'a> EmittedCall<'a> {
         res
     }
 
+    /// `#1997` — draw up to `max_slice` fuel units from the active task's `FuelCell` /
+    /// `BudgetTree` for an emitted wasm-JIT slice. Returns `Err(Trap::Killed)` /
+    /// `Err(Trap::OutOfFuel)` when the domain is already killed or ended.
+    pub fn draw_fuel(&mut self, max_slice: u64) -> Result<u64, Trap> {
+        self.world.draw_emitted_fuel(self.fuel, max_slice)
+    }
+
+    /// `#1997` — refund `remaining` unburned fuel units from an emitted wasm-JIT slice back to the
+    /// active task's `FuelCell` (before a cross-tier bounce, on return, or on trap).
+    pub fn refund_fuel(&mut self, remaining: u64) {
+        self.world.refund_emitted_fuel(self.fuel, remaining);
+    }
+
+    /// `#1997` / `#2280` — handle an emitted wasm-JIT `env.trap(OUT_OF_FUEL)` checkpoint on a
+    /// parallel carrier thread:
+    /// - blocks cleanly while the domain is paused (`SIGSTOP` / `PollFlags::PAUSED`),
+    /// - aborts immediately on `SIGKILL` / `PollFlags::ENDED`,
+    /// - refills up to `max_slice` units from the task's `BudgetTree` (returning `Ok(Some(M - 1))`
+    ///   to pay for the triggering safepoint, or `Ok(None)` when the budget chain is exhausted).
+    pub fn refill_fuel(&mut self, max_slice: u64, extra_burned: u64) -> Result<Option<u64>, Trap> {
+        let flags = self.world.domain.poll_flags();
+        if flags.contains(temen_kernel::PollFlags::PAUSED) {
+            let resumed = self.world.wait_while_paused_with_deadlock_check()?;
+            if !resumed {
+                let pf = self.world.domain.poll_flags();
+                return Err(if pf.contains(temen_kernel::PollFlags::KILL) {
+                    Trap::Killed
+                } else {
+                    Trap::OutOfFuel
+                });
+            }
+        }
+        self.world
+            .refill_emitted_fuel(self.fuel, max_slice, extra_burned)
+    }
+
     /// Current committed window extent in bytes (re-queried after bounces that may `vm_map`),
     /// or the live page-state table's coverage in bytes when page-checked (`#2591`, `#2592`).
     pub fn mapped_now(&self) -> u64 {

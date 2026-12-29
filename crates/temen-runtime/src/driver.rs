@@ -4263,6 +4263,86 @@ impl DomainWorld {
         }
     }
 
+    /// `#1997` / `#2280` — draw up to `max_slice` fuel units from `cell` (refilling from this
+    /// domain's `BudgetTree` chunk when `cell.remaining == 0`) for an emitted wasm-JIT slice.
+    /// Returns `Ok(0)` when a metered budget is currently empty (caller arms `$fuel = 0` so the
+    /// next safepoint traps `OutOfFuel` while an immediate return succeeds, matching the oracle),
+    /// or `Err(Trap::Killed)` / `Err(Trap::OutOfFuel)` if the domain has already been killed/ended.
+    pub(crate) fn draw_emitted_fuel(
+        &self,
+        cell: &mut FuelCell,
+        max_slice: u64,
+    ) -> Result<u64, Trap> {
+        let flags = self.domain.poll_flags();
+        if flags.contains(PollFlags::ENDED) {
+            return Err(Trap::OutOfFuel);
+        }
+        if flags.contains(PollFlags::KILL) {
+            return Err(Trap::Killed);
+        }
+        let cap = max_slice.min(i64::MAX as u64);
+        if !cell.metered {
+            return Ok(cap);
+        }
+        if cell.remaining == 0 && !self.draw_fuel(cell) {
+            return Ok(0);
+        }
+        let take = cell.remaining.min(cap);
+        cell.remaining -= take;
+        Ok(take)
+    }
+
+    /// `#1997` — refund `remaining` unburned fuel units from an emitted wasm-JIT slice back into
+    /// `cell` (before a cross-tier bounce, on return, or on trap).
+    pub(crate) fn refund_emitted_fuel(&self, cell: &mut FuelCell, remaining: u64) {
+        if cell.metered && remaining > 0 {
+            cell.remaining = cell.remaining.saturating_add(remaining);
+        }
+    }
+
+    /// `#1997` / `#2280` — handle an emitted wasm-JIT `env.trap(OUT_OF_FUEL)` refill checkpoint
+    /// (where `$fuel` decremented from `0` to `-1`, so the triggering safepoint needs 1 unit).
+    /// Deducts any `extra_burned` units spent by secondary instances on the same tier, draws
+    /// `M` (`1..=max_slice`) units from `cell` / `BudgetTree`, and returns `Ok(Some(M - 1))` to
+    /// refill `$fuel`, `Ok(None)` when the budget chain is exhausted, or `Err(trap)` on kill/end.
+    pub(crate) fn refill_emitted_fuel(
+        &self,
+        cell: &mut FuelCell,
+        max_slice: u64,
+        extra_burned: u64,
+    ) -> Result<Option<u64>, Trap> {
+        let flags = self.domain.poll_flags();
+        if flags.contains(PollFlags::ENDED) {
+            return Err(Trap::OutOfFuel);
+        }
+        if flags.contains(PollFlags::KILL) {
+            return Err(Trap::Killed);
+        }
+        let cap = max_slice.min(i64::MAX as u64).max(1);
+        if !cell.metered {
+            return Ok(Some(cap - 1));
+        }
+        let mut debt = extra_burned;
+        while debt > 0 {
+            if cell.remaining == 0 && !self.draw_fuel(cell) {
+                return Ok(None);
+            }
+            let pay = cell.remaining.min(debt);
+            cell.remaining -= pay;
+            debt -= pay;
+        }
+        if cell.remaining == 0 && !self.draw_fuel(cell) {
+            return Ok(None);
+        }
+        let take = cell.remaining.min(cap);
+        cell.remaining -= take;
+        if take == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(take - 1))
+        }
+    }
+
     pub(crate) fn check_futex_eq(&self, addr: u64, expected: i64, width64: bool) -> bool {
         if !self.domain.poll_flags().is_empty() {
             return false;
@@ -6933,6 +7013,7 @@ fn step_carrier_once_inner<O: StepObserver>(
                                     paged: emit.page_checked,
                                     parks: false,
                                     is_leaf: false,
+                                    resume: false,
                                 });
                             }
                             child_exec.set_tierup(module, emit);
@@ -8105,6 +8186,11 @@ fn step_carrier_once_inner<O: StepObserver>(
                         img.bytecode_mem.as_deref(),
                         task.exec.tierup_page_checked(),
                     ) {
+                        // `BcOp::Call`/`CallDyn` debited the callee-entry safepoint before
+                        // pausing for `Step::TierUp`; hand that 1 unit back so the emitted
+                        // callee's entry `emit_fuel_check` consumes it without double-charging
+                        // (INVARIANTS.md #9, #1997).
+                        world.refund_emitted_fuel(fuel, 1);
                         return CarrierPause::TierUp {
                             module,
                             func,
@@ -8280,6 +8366,7 @@ fn attach_parallel_tierup(
                         paged: leaf.paged,
                         parks: leaf.parks,
                         is_leaf: true,
+                        resume: false,
                     });
                 }
             }
@@ -8320,6 +8407,7 @@ fn attach_parallel_tierup(
                         paged: emit.page_checked,
                         parks: false,
                         is_leaf: false,
+                        resume: false,
                     });
                     world.set_parallel_tier_info(mod_id, emit.clone());
                     exec.set_tierup(mod_id, emit);
@@ -9279,6 +9367,9 @@ struct PendingLeaf {
     paged: bool,
     parks: bool,
     is_leaf: bool,
+    /// `#2280`: `true` when this leaf was preempted at a JSPI fuel checkpoint and should re-enter
+    /// via `PumpStep::Resume` rather than a fresh `PumpStep::TierUp`.
+    resume: bool,
 }
 
 enum TierUpDst {
@@ -14744,6 +14835,7 @@ impl CoopPump {
                             paged: leaf.paged,
                             parks: leaf.parks,
                             is_leaf: true,
+                            resume: false,
                         });
                         return;
                     }
@@ -14826,6 +14918,7 @@ impl CoopPump {
                                 paged: emit.page_checked,
                                 parks: false,
                                 is_leaf: false,
+                                resume: false,
                             });
                         }
                         entry.task.exec.set_tierup(mod_id, emit);
@@ -14864,6 +14957,7 @@ impl CoopPump {
                         paged: emit.page_checked,
                         parks: false,
                         is_leaf: false,
+                        resume: false,
                     });
                 }
             }
@@ -15148,6 +15242,108 @@ impl CoopPump {
         } else if let Some(ref mut pt) = self.pending_tierup {
             pt.entry.task.tls = tls;
         }
+    }
+
+    /// `#1997` — draw up to `max_slice` fuel units from the pending emitted call's task `FuelCell`
+    /// / `BudgetTree`. Returns `Err(Trap::Killed)` / `Err(Trap::OutOfFuel)` if the domain ended.
+    pub fn draw_emitted_fuel(&mut self, max_slice: u64) -> Result<u64, Trap> {
+        if let Some(ref mut pj) = self.pending_jit {
+            pj.entry
+                .world
+                .draw_emitted_fuel(&mut pj.entry.fuel, max_slice)
+        } else if let Some(ref mut pt) = self.pending_tierup {
+            pt.entry
+                .world
+                .draw_emitted_fuel(&mut pt.entry.fuel, max_slice)
+        } else {
+            Ok(max_slice.min(i64::MAX as u64))
+        }
+    }
+
+    /// `#1997` — refund `remaining` unburned fuel units from the pending emitted call back to its
+    /// task's `FuelCell` (before a cross-tier bounce, on normal return, or on trap).
+    pub fn refund_emitted_fuel(&mut self, remaining: u64) {
+        if let Some(ref mut pj) = self.pending_jit {
+            pj.entry
+                .world
+                .refund_emitted_fuel(&mut pj.entry.fuel, remaining);
+        } else if let Some(ref mut pt) = self.pending_tierup {
+            pt.entry
+                .world
+                .refund_emitted_fuel(&mut pt.entry.fuel, remaining);
+        }
+    }
+
+    /// `#1997` — handle an emitted wasm-JIT `env.trap(OUT_OF_FUEL)` refill checkpoint on the
+    /// pending cooperative call. Returns `Ok(Some(M - 1))` to continue, `Ok(None)` when the budget
+    /// chain is exhausted, or `Err(trap)` if the domain was killed/ended.
+    pub fn refill_emitted_fuel(
+        &mut self,
+        max_slice: u64,
+        extra_burned: u64,
+    ) -> Result<Option<u64>, Trap> {
+        if let Some(ref mut pj) = self.pending_jit {
+            pj.entry
+                .world
+                .refill_emitted_fuel(&mut pj.entry.fuel, max_slice, extra_burned)
+        } else if let Some(ref mut pt) = self.pending_tierup {
+            pt.entry
+                .world
+                .refill_emitted_fuel(&mut pt.entry.fuel, max_slice, extra_burned)
+        } else {
+            Ok(Some(max_slice.min(i64::MAX as u64).saturating_sub(1)))
+        }
+    }
+
+    /// `#2280` — cooperative preemption checkpoint for a JSPI-suspending emitted leaf:
+    /// - returns `Err(Trap::Killed)` / `Err(Trap::OutOfFuel)` if the domain was killed or ended,
+    /// - if the domain is `PAUSED` (`SIGSTOP`) or sibling tasks/parked waits exist in the pump,
+    ///   parks/requeues the leaf (`PendingLeaf { resume: true, .. }`) and returns `Ok(true)` so
+    ///   JS suspends the leaf via JSPI until `PumpStep::Resume`,
+    /// - otherwise returns `Ok(false)` so the leaf continues inline with zero JSPI suspend cost.
+    pub fn yield_emitted_leaf(&mut self) -> Result<bool, Trap> {
+        let Some(ref pt) = self.pending_tierup else {
+            return Ok(false);
+        };
+        let TierUpDst::Entry {
+            module,
+            parks: true,
+        } = pt.dst
+        else {
+            return Ok(false);
+        };
+        let flags = pt.entry.world.domain.poll_flags();
+        if flags.contains(PollFlags::ENDED) {
+            return Err(Trap::OutOfFuel);
+        }
+        if flags.contains(PollFlags::KILL) {
+            return Err(Trap::Killed);
+        }
+        let is_paused = flags.contains(PollFlags::PAUSED);
+        let has_peers =
+            !self.runnable.is_empty() || !self.parked.is_empty() || !self.paused.is_empty();
+        if !is_paused && !has_peers {
+            return Ok(false);
+        }
+        let PendingTierUp { mut entry, .. } = self
+            .pending_tierup
+            .take()
+            .expect("checked pending_tierup above");
+        entry.pending_leaf = Some(PendingLeaf {
+            module,
+            entry_func: 0,
+            entry_args: Vec::new(),
+            paged: false,
+            parks: true,
+            is_leaf: true,
+            resume: true,
+        });
+        if is_paused {
+            self.paused.push(entry);
+        } else {
+            self.runnable.push_back(entry);
+        }
+        Ok(true)
     }
 
     /// Deliver raw i64 result slots from the emitted `TierUp` call and resume the paused task.
@@ -15621,9 +15817,40 @@ impl CoopPump {
                 return PumpStep::Idle { next_deadline_ns };
             };
 
-            // Whole-process leaf start (`#1896`): if accepted, not freezing (`#3343`), and window
-            // fits, surface `TierUp` directly at entry before running any bytecode.
+            // Whole-process leaf start (`#1896`) or resumed fuel-yielded leaf (`#2280`): if
+            // accepted, not freezing (`#3343`), and window fits, surface `TierUp` or `Resume`.
             if let Some(leaf) = entry.pending_leaf.take() {
+                if leaf.resume {
+                    let flags = entry.world.domain.poll_flags();
+                    if flags.contains(PollFlags::ENDED) || flags.contains(PollFlags::KILL) {
+                        let exit = entry.world.domain.terminal_exit().unwrap_or_else(|| {
+                            ContextExit::Trapped(if flags.contains(PollFlags::KILL) {
+                                Trap::Killed
+                            } else {
+                                Trap::OutOfFuel
+                            })
+                        });
+                        if let Some(step) = self.handle_entry_finished(entry, exit) {
+                            return step;
+                        }
+                        continue;
+                    }
+                    if flags.contains(PollFlags::PAUSED) {
+                        entry.pending_leaf = Some(leaf);
+                        self.paused.push(entry);
+                        continue;
+                    }
+                    self.pending_tierup = Some(PendingTierUp {
+                        entry,
+                        dst: TierUpDst::Entry {
+                            module: leaf.module,
+                            parks: leaf.parks,
+                        },
+                    });
+                    return PumpStep::Resume {
+                        results: Box::new([]),
+                    };
+                }
                 if !tierup_blocked_by_freeze(&entry.world) {
                     let extent = {
                         let img = entry.world.image();

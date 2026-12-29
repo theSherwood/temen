@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**312 exports** in 38 families — 281 referenced from JS, 31 referenced by nothing, 66 behind a `cfg`.
+**319 exports** in 38 families — 288 referenced from JS, 31 referenced by nothing, 69 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -12,7 +12,7 @@
 | `bash` | 7 | 7 | 0 |
 | `callprof` | 4 | 4 | 4 |
 | `compat` | 1 | 1 | 0 |
-| `coop` | 75 | 68 | 0 |
+| `coop` | 79 | 72 | 0 |
 | `dap` | 8 | 8 | 0 |
 | `dealloc` | 1 | 1 | 0 |
 | `durable` | 4 | 4 | 0 |
@@ -43,7 +43,7 @@
 | `trap` | 2 | 2 | 0 |
 | `warm` | 5 | 5 | 0 |
 | `wasmjit` | 12 | 12 | 0 |
-| `x2` | 37 | 37 | 37 |
+| `x2` | 40 | 40 | 40 |
 
 ## Exports by family
 
@@ -114,6 +114,9 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_deliver_trap`
 - `temen_coop_fs_image`
 - `temen_coop_fs_ptr`
+- `temen_coop_fuel_draw`
+- `temen_coop_fuel_refill`
+- `temen_coop_fuel_refund`
 - `temen_coop_func`
 - `temen_coop_idle_timer`
 - `temen_coop_jit_code`
@@ -125,6 +128,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_jit_wasm_len`
 - `temen_coop_jit_wasm_ptr`
 - `temen_coop_leaf_emits`
+- `temen_coop_leaf_yield`
 - `temen_coop_mapped`
 - `temen_coop_mapped_now`
 - `temen_coop_module`
@@ -447,6 +451,9 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_x2_feed_cap` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_feed_end` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_feed_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_fuel_draw` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_fuel_refill` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_fuel_refund` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_leaf_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_mapped_now` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_nfuncs` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
