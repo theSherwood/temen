@@ -266,7 +266,7 @@ index 6b81d92d..b6ca46c7 100644
  import ".." / models / [tags]
  import nimony_model, decls, programs
 -from semos import shellArgs, hostExeName, hostBuildArgs, stdcacheArg, writeFileIfChanged
-+from semos import shellArgs, hostExeName, hostBuildArgs, hostBackend, nimonyDir, stdcacheArg, writeFileIfChanged
++from semos import shellArgs, hostExeName, hostBuildArgs, HostBuildArg, hostBackend, nimonyDir, stdcacheArg, writeFileIfChanged
  from ".." / lengc / mangler import mangleToC
  
  type
@@ -312,7 +312,7 @@ index 6b81d92d..b6ca46c7 100644
    deps.addParRi()
    try:
      writeFile(depsFile, toString(deps, true))
-@@ -354,8 +368,10 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
+@@ -354,12 +368,18 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
      echo "Macro plugin: failed to write ", depsFile
      return ""
  
@@ -325,7 +325,16 @@ index 6b81d92d..b6ca46c7 100644
    # A macro plugin is a host program, not part of the target. Build it with
    # the native backend wherever the host supports it: that skips the C compiler
    # round-trip and makes it libc-free even when the outer target is not.
-@@ -369,22 +385,23 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
+   # Its stdlib goes under `--stdcache`'s root, in its options' directory.
+-  let backendArgs = hostBuildArgs() & stdcacheArg(stdcacheRoot)
++  # In the shared outer cache (`shared`), keep the outer build's backend
++  # (`HostBuildArg`, no `--native`): `--native` adds `nimNativeBackend`/
++  # `nimNoLibc` to `nimsem`, mismatching an outer `c` build's cache and
++  # rejecting `-d:temen`'s `.compile`d `temen_spawn.c`.
++  let backendArgs = (if shared: HostBuildArg else: hostBuildArgs()) & stdcacheArg(stdcacheRoot)
+ 
+   # Pre-populate the isolated plugin cache with a host-bits stdlib. `nimony s`
+@@ -369,22 +389,23 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
    # `emitImportStdMacros`); compiling those pulls in the whole host-bits stdlib
    # closure the plugin needs (incl. the NimNode/NIF-reader machinery).
    # `nimony c` is incremental so repeat calls are cheap.
@@ -365,7 +374,7 @@ index 6b81d92d..b6ca46c7 100644
  
    # Forward `--nimcache:` so the sub-compile reads the `.p.deps.nif` from the
    # same per-worker directory we wrote it to. Without this, `nimony s` falls
-@@ -400,7 +417,7 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
+@@ -400,7 +421,7 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
    # Same rationale as `semos.runProgram`.
    let cmd = quoteShell(nimonyExe) & shellArgs(hostCommandLineArgs) &
              backendArgs &
@@ -480,7 +489,8 @@ index f316587b..dcc530c0 100644
 +  elif defined(windows): path & ".exe"
 +  else: path
  
- const HostBuildArg = " --noargsfile"
+-const HostBuildArg = " --noargsfile"
++const HostBuildArg* = " --noargsfile"
    ## Every build of a host program -- a compile-time evaluator, a macro
 @@ -822,7 +832,7 @@ proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string; depFile =
      cmd.add quoteShell(depFile)

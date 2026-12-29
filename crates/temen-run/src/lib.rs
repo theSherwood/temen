@@ -984,15 +984,15 @@ block 2 (inst: i32, c: i32) {{
     )
 }
 
-/// The search paths nimony itself puts first, as [`nim_module_suffix`] takes them, for a build run at
-/// the root of nimony's tree (`semos.setupPaths`): its stdlib, and `src/lib`, the compiler-internal
-/// modules it has kept on the path since nim-lang/nimony bdf5398c.
-pub const NIMONY_TREE_PATHS: [&str; 2] = ["lib", "src/lib"];
+/// The search paths nimony names toolchain files against (`semos.moduleSuffix` for files under
+/// `lib/` or `src/`), as [`nim_module_suffix`] takes them, for a build run at the root of nimony's
+/// tree: its stdlib (`lib`), its compiler-internal modules (`src/lib`), and `src`.
+pub const NIMONY_TREE_PATHS: [&str; 3] = ["lib", "src/lib", "src"];
 
 /// nimony's **module stem** for a source path — the `<stem>` in `<nimcache>/<stem>.p.nif`.
 ///
 /// A faithful port of `nimony/src/gear2/modnames.nim`'s `moduleSuffix`: the first three characters
-/// of the module name, then `uhash` of the *shortest* spelling of the path rendered in base 36,
+/// of the module name, then `uhash` of the chosen spelling of the path rendered in base 36,
 /// least-significant digit first. `uhash` (`nimony/src/lib/tinyhashes.nim`) is a Jenkins
 /// one-at-a-time over `u32`, deliberately independent of nim's own `hash` because the value ends up
 /// inside NIF files.
@@ -1004,10 +1004,11 @@ pub const NIMONY_TREE_PATHS: [&str; 2] = ["lib", "src/lib"];
 /// the file nimsem will actually ask for.
 ///
 /// `search_paths` mirrors nimony's search path list, spelled from the same place as `path` (both
-/// relative to one cwd, or both absolute): the shortest of the given spelling and its `relativePath`
-/// from each search path wins, `../` walks included. A walk can win: nimony keeps its tree's `src/lib`
-/// on the path ([`NIMONY_TREE_PATHS`]), so `src/nifmake/nifmake.nim` is hashed as
-/// `../nifmake/nifmake.nim`.
+/// relative to one cwd, or both absolute): a file *under* a search path (no `..` walk and not
+/// absolute) is named relative to the closest such search path; otherwise the shortest of `path`
+/// and its `relativePath` from each search path wins, `../` walks included. With
+/// [`NIMONY_TREE_PATHS`] (`semos.moduleSuffix`), `src/nifmake/nifmake.nim` lies under `src`, so it
+/// is hashed as `nifmake/nifmake.nim`.
 pub fn nim_module_suffix(path: &str, search_paths: &[&str]) -> String {
     /// `tinyhashes.uhash` — mix each byte, then finish. All arithmetic wraps at 32 bits.
     fn uhash(s: &str) -> u32 {
@@ -1038,11 +1039,27 @@ pub fn nim_module_suffix(path: &str, search_paths: &[&str]) -> String {
         out.join("/")
     }
 
-    let mut f = path.to_string();
+    // Pass 1 (`modnames.nim`): a file under a search path is named relative to the closest one,
+    // regardless of cwd.
+    let mut f = String::new();
     for sp in search_paths {
         let candidate = relative_path(path, sp);
-        if candidate.len() < f.len() {
+        if !candidate.starts_with("..")
+            && !candidate.starts_with('/')
+            && (f.is_empty() || candidate.len() < f.len())
+        {
             f = candidate;
+        }
+    }
+    // Pass 2: any other file takes the shortest of its cwd-relative spelling and `relativePath`
+    // from each search path.
+    if f.is_empty() {
+        f = path.to_string();
+        for sp in search_paths {
+            let candidate = relative_path(path, sp);
+            if candidate.len() < f.len() {
+                f = candidate;
+            }
         }
     }
     let f = f.as_str();
@@ -2989,14 +3006,15 @@ mod nim_module_suffix_tests {
     #[test]
     fn it_reproduces_the_build_directories_nimony_names_in_its_own_tree() {
         use super::NIMONY_TREE_PATHS;
-        // Observed verbatim: nimony 4a965c9b, run at the root of its tree, built these programs in
-        // `nimcache/c/<stem>/`. `src/lib` is on its search path, so the stem is hashed from a `../`
-        // walk, one character shorter than the spelling it was given.
+        // Observed verbatim: nimony fdd23d29 (0.6.5), run at the root of its tree, built these
+        // programs in `nimcache/t/<stem>/`. `semos.moduleSuffix` names files under `lib/` or
+        // `src/` relative to `[lib, src/lib, src]`, so each tool hashes relative to `src/`.
         for (prog, stem) in [
-            ("src/nifmake/nifmake.nim", "niffw7j0b1"),
-            ("src/nifler2/nifler2.nim", "nif6gnbnq1"),
-            ("src/nimony/nimony.nim", "nimwe39eh1"),
-            ("src/lengc/shoggoth/shoggoth.nim", "shonb1wwj"),
+            ("src/nimony/nimsem.nim", "nimofi8uh1"),
+            ("src/nifmake/nifmake.nim", "nifsqwedv1"),
+            ("src/nifler2/nifler2.nim", "nifw86jkr1"),
+            ("src/nimony/nimony.nim", "nimflexri"),
+            ("src/lengc/shoggoth/shoggoth.nim", "sho824li31"),
         ] {
             assert_eq!(nim_module_suffix(prog, &NIMONY_TREE_PATHS), stem, "{prog}");
         }
