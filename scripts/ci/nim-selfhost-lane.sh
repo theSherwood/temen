@@ -110,7 +110,7 @@ cp -r "$N/bin" "$N/lib" "$N/src" "$N/doc" "$M/"
 cat >"$M/prog.nim" <<'NIM'
 import std/[syncio, macros]
 macro hello(): untyped =
-  result = newCall("echo", [newStrLitNode("hello from a macro")])
+  result = newCall("echo", newStrLitNode("hello from a macro"))
 hello()
 NIM
 (cd "$M" && ./bin/nimony c -d:temen --isMain prog.nim >/dev/null)

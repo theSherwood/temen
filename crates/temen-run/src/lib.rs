@@ -1143,6 +1143,19 @@ pub fn nim_tree_files(tree: &std::path::Path, at: &str) -> Vec<(String, Vec<u8>)
 /// build compiles only its own modules (#958). `examples/nim_card_bundle.rs` ships the card's.
 pub fn nim_library_pack(posix: &temen_posix::Posix, at: &str) -> Vec<(String, Vec<u8>)> {
     let cache = format!("{at}/nimcache/");
+    // Upstream's `semos.parsedPath` names a non-shared parse `<stem>.<cwdhash>.p.nif` (shared
+    // parses keep `<stem>.p.nif`). Index every root-level `.p.nif` by its stem so both forms match.
+    let mut parse_by_stem: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for name in posix.file_names() {
+        let Some(rest) = name.strip_prefix(&cache) else {
+            continue;
+        };
+        if !rest.contains('/') && rest.ends_with(".p.nif") {
+            let stem = rest.split('.').next().unwrap_or(rest).to_string();
+            parse_by_stem.entry(stem).or_insert(name);
+        }
+    }
     let mut library = std::collections::HashMap::new();
     let mut pack = Vec::new();
     for name in posix.file_names_by_write() {
@@ -1161,8 +1174,9 @@ pub fn nim_library_pack(posix: &temen_posix::Posix, at: &str) -> Vec<(String, Ve
         let keep = rest.rsplit('/').next() == Some(OPTIONS_MEMO)
             || (!rest.contains('/') && temen_encode::wire::is_module_blob(&bytes))
             || *library.entry(stem).or_insert_with_key(|stem| {
-                posix
-                    .read_file(&format!("{cache}{stem}.p.nif"))
+                parse_by_stem
+                    .get(stem)
+                    .and_then(|p| posix.read_file(p))
                     .is_some_and(|nif| {
                         nif_source(&nif)
                             .is_some_and(|src| src.starts_with("lib/") || src.starts_with("src/"))

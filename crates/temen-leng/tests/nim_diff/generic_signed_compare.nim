@@ -14,14 +14,14 @@
 # resolve in nimony either — `math` reaches it through concepts — so this stays on `<`.)
 import std/syncio
 
-proc negp[T: SomeInteger](x: T): bool = x < T(0)
+proc negp[T: SomeInteger and Comparable](x: T): bool = x < T(0)
 
-proc ltp[T: SomeInteger](a, b: T): bool = a < b
+proc ltp[T: SomeInteger and Comparable](a, b: T): bool = a < b
 
 type Holder[T] = object
   val: T
 
-proc fieldNeg[T: SomeInteger](h: Holder[T]): bool = h.val < T(0)
+proc fieldNeg[T: SomeInteger and Comparable](h: Holder[T]): bool = h.val < T(0)
 
 proc main() =
   # A constrained generic at each signed width: the negative case must be `true`.

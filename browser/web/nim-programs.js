@@ -82,9 +82,9 @@ import std/[syncio, macros]
 
 macro squareSum(a, b: untyped): untyped =
   # Expands squareSum(a, b) to a*a + b*b.
-  result = newTree(nnkInfix, [ident("+"),
-    newTree(nnkInfix, [ident("*"), a, a]),
-    newTree(nnkInfix, [ident("*"), b, b])])
+  result = newTree(nnkInfix, ident("+"),
+    newTree(nnkInfix, ident("*"), a, a),
+    newTree(nnkInfix, ident("*"), b, b))
 
 echo "3*3 + 4*4 = ", squareSum(3, 4)
 echo "5*5 + 12*12 = ", squareSum(5, 12)
@@ -167,7 +167,7 @@ main()
   },
   {
     name: 'Parallel for',
-    src: `# Count the primes below 100,000 with a parallel for: \`||\` splits the range
+    src: `# Count the primes below 100,000 with a parallel for: \`||<\` splits the range
 # into chunks for a pool of threads, and the loop ends when all of them are
 # done. Each iteration writes only its own slot, so nothing races. On this card
 # the pool's threads run on the one Worker, taking turns.
@@ -183,8 +183,7 @@ proc isPrime(n: int): bool =
 
 proc countPrimes(n: int): int =
   var flags = newSeq[bool](n)
-  # \`||\` binds as tightly as \`-\`, so the upper bound takes parentheses.
-  for i in 0 || (n - 1):
+  for i in 0 ||< n:
     flags[i] = isPrime(i)
   result = 0
   for f in flags:

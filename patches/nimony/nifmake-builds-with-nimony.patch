@@ -9,7 +9,7 @@ yielding a float, multi-argument `writeLine`, `except ValueError`/`OSError`, a c
 comparator, a nil `ptr`, raising table and OS calls outside `try`, globals with no word on their
 synchronization). It also fixes a latent bug:
 `countProcessors()` is 0 when the count cannot be detected, and `-j` then scheduled nothing and
-reported the unbuilt graph as a success. Not fixed upstream as of nim-lang/nimony master 4a965c9b (2026-10-27).
+reported the unbuilt graph as a success. Not fixed upstream as of nim-lang/nimony master fdd23d29 (2026-12-28).
 And nimony's borrow checker, which classic Nim does not have, rejects `visit` iterating
 `nodes[nodeId].deps` while it passes `nodes` on as `var` (upstream's borrow checking from 2026-10-16;
 #2613), so `visit` walks the deps by index.
@@ -22,16 +22,16 @@ pinned devel) and with nimony, and either binary drives `nimony c` to the same r
 
 Applied to a COPY of the pinned sources at build time (`scripts/nim-toolchain.sh`), and to the
 submodule for the native build and then reverted (`scripts/ci/provision-nimony.sh`); the vendored
-`nimony/` submodule is never left modified. Against the submodule pin (4a965c9b). Drop it when
+`nimony/` submodule is never left modified. Against the submodule pin (fdd23d29). Drop it when
 upstream nifmake builds with nimony.
 diff --git a/src/nifmake/nifmake.nim b/src/nifmake/nifmake.nim
-index 7b6e92cc..e26f5197 100644
+index f04f4fe9..a6c3c59a 100644
 --- a/src/nifmake/nifmake.nim
 +++ b/src/nifmake/nifmake.nim
-@@ -12,9 +12,39 @@ import std/[assertions, os, strutils, sequtils, tables, hashes, times, monotimes
+@@ -12,9 +12,36 @@ import std/[assertions, os, strutils, sequtils, tables, hashes, times, monotimes
  import ".." / lib / [bitabs, lineinfos, nifreader, tooldirs, argsfinder, vfs, nifpools, nimversion]
  when defined(windows):
-   import std/winlean
+   import std/[winlean, widestrs]
 +elif defined(nimony):
 +  import std/posix/posix
  else:
@@ -42,9 +42,10 @@ index 7b6e92cc..e26f5197 100644
 +when defined(nimony):
 +  # Built by nimony too (Temen's self-hosted toolchain, #1609), whose stdlib lacks a few of
 +  # classic Nim's conveniences. Each shim is exactly what the call site needs.
-+  import std/cpuinfo
++  import std/[cpuinfo, envvars]
 +  # nifmake runs its jobs as processes, on one thread, so its globals need no synchronization.
 +  {.feature: "assumeSync".}
++  {.feature: "lenientnils".}
 +
 +  proc align(s: string; width: int): string =
 +    result = repeat(' ', max(0, width - s.len)) & s
@@ -59,43 +60,21 @@ index 7b6e92cc..e26f5197 100644
 +  proc getpid(): cint {.importc: "getpid", sideEffect.}
 +  proc getCurrentProcessId(): int = int(getpid())
 +
-+  proc moveFile(src, dst: string) =
-+    if not vfsMoveInto(src, dst) and not vfsExists(dst):
-+      quit "nifmake: cannot move " & src & " to " & dst
-+
 +  proc removeFile(path: string) = vfsRemove(path)
 +
- # Inspired by https://gittup.org/tup/build_system_rules_and_algorithms.pdf
- #[
- build_partial_DAG(DAG, change_list)
-@@ -233,7 +263,7 @@ proc expandInputsOf(dag: var Dag) =
-     let name = dag.commands[node.cmdIdx].name
-     if name notin byCommand: byCommand[name] = @[]
-     for output in node.outputs:
--      byCommand[name].add output
-+      byCommand.getOrQuit(name).add output
-   for nodeId in 0 ..< dag.nodes.len:
-     if dag.nodes[nodeId].inputsOf.len == 0: continue
-     var seen = initHashSet[string]()
-@@ -241,7 +271,7 @@ proc expandInputsOf(dag: var Dag) =
-     for x in dag.nodes[nodeId].inputsOf:
-       if x.cmd notin byCommand:
-         quit "`inputsof` names a command with no nodes: " & x.cmd
--      for output in byCommand[x.cmd]:
-+      for output in byCommand.getOrQuit(x.cmd):
-         if output.endsWith(x.suffix) and not seen.containsOrIncl(output):
-           dag.nodes[nodeId].inputs.add output
- 
-@@ -251,7 +281,7 @@ proc findDependencies(dag: var Dag; nodeId: int) =
- 
-   for input in node.inputs:
-     if input in dag.nameToId:
--      let depId = dag.nameToId[input]
-+      let depId = dag.nameToId.getOrQuit(input)
-       if depId != nodeId and depId notin node.deps:
-         node.deps.add(depId)
- 
-@@ -261,14 +291,19 @@ proc touchOutputs(node: Node; opt: set[CliOption]) =
+ when defined(haiku):
+   # On Haiku wait4 lives in libbsd
+   {.passl: "-lbsd".}
+@@ -273,7 +300,7 @@ proc resolveInputsOf(dag: var Dag) =
+         let barrierId = dag.nodes.len
+         var barrier = Node(cmdIdx: -1, barrier: true, state: nsUnvisited)
+         var files: seq[string] = @[]
+-        for producerId in byCommand[x.cmd]:
++        for producerId in byCommand.getOrQuit(x.cmd):
+           var feeds = false
+           for output in dag.nodes[producerId].outputs:
+             if output.endsWith(x.suffix):
+@@ -308,14 +335,19 @@ proc touchOutputs(node: Node; opt: set[CliOption]) =
    ## deleting the outputs first: a const-eval or plugin sub-compile shares the
    ## nimcache and may be reading them right now (writes are atomic renames,
    ## so replacing a file under a reader is fine; removing it is not).
@@ -118,8 +97,8 @@ index 7b6e92cc..e26f5197 100644
  
  type
    StatEntry = tuple[exists: bool, mtime: int64]
-@@ -282,8 +317,8 @@ type
-     entries: Table[string, StatEntry]
+@@ -353,8 +385,8 @@ proc initStatCache(dag: Dag): StatCache =
+             phases: newSeq[PhaseStamp](dag.phases.len))
  
  proc stat(sc: var StatCache; path: string): StatEntry =
 -  sc.entries.withValue(path, e):
@@ -129,7 +108,37 @@ index 7b6e92cc..e26f5197 100644
    let exists = vfsExists(path)
    result = (exists, if exists: vfsMtime(path) else: low(int64))
    sc.entries[path] = result
-@@ -330,7 +365,8 @@ proc visit(nodes: var seq[Node]; nodeId: int; sortedNodes: var seq[int]; maxDept
+@@ -395,7 +427,7 @@ proc forget(sc: var StatCache; dag: Dag; node: Node) =
+ proc depfileEntries(path: string): seq[string] =
+   ## The prerequisites in a gcc/clang depfile (`-MD -MF`); `@[""]` (a
+   ## missing file) if it cannot be read.
+-  let s = try: vfsRead(path) except IOError, OSError: return @[""]
++  let s = try: vfsRead(path) except: return @[""]
+   var i = 0
+   while i < s.len and not (s[i] == ':' and (i+1 == s.len or s[i+1] in Whitespace)): inc i
+   result = @[]
+@@ -415,7 +447,7 @@ proc absolutizeDepfile(path: string) =
+   if not vfsExists(path): return
+   var s = "deps:"
+   for e in depfileEntries(path):
+-    s.add " " & absolutePath(e).multiReplace(("$", "$$"), ("#", "\\#"), (" ", "\\ "))
++    s.add " " & onRaiseQuit(absolutePath(e)).multiReplace([("$", "$$"), ("#", "\\#"), (" ", "\\ ")])
+   vfsWrite(path, s & "\n")
+ 
+ type
+@@ -509,6 +541,11 @@ when defined(windows):
+                       dwHighDateTime: cast[DWORD](uint32(v shr 32)))
+     result = setFileTime(h, nil, nil, addr ft) != 0
+     discard closeHandle(h)
++elif defined(nimony):
++  proc setMtimeNs(path: string; ns: int64): bool =
++    # nimony's `std/posix` does not bind `utimensat`; `bumpOutputs` handles
++    # `false` by leaving the node un-bumped.
++    false
+ else:
+   var AtFdCwd {.importc: "AT_FDCWD", header: "<fcntl.h>".}: cint
+   var UtimeOmit {.importc: "UTIME_OMIT", header: "<sys/stat.h>".}: clong
+@@ -551,7 +588,8 @@ proc visit(nodes: var seq[Node]; nodeId: int; sortedNodes: var seq[int]; maxDept
    of nsUnvisited:
      nodes[nodeId].state = nsInStack
      var nodeDepth = 0
@@ -139,7 +148,7 @@ index 7b6e92cc..e26f5197 100644
        if not visit(nodes, depId, sortedNodes, maxDepth):
          result = false
          return
-@@ -356,8 +392,12 @@ proc topologicalSort(dag: var Dag): seq[int] =
+@@ -577,8 +615,12 @@ proc topologicalSort(dag: var Dag): seq[int] =
        if not visit(dag.nodes, i, result, dag.maxDepth):
          quit "Circular dependency detected in build graph"
  
@@ -154,17 +163,8 @@ index 7b6e92cc..e26f5197 100644
  
  proc failed(command: string; exitCode = 0) =
    ## Name the command that failed. A build that fans out over many processes is
-@@ -490,7 +530,7 @@ proc commitAtomic(node: Node; tmpOutputs: seq[string]; success: bool) =
-     if success and fileExists(tmp):
-       try:
-         moveFile(tmp, node.outputs[i])
--      except OSError:
-+      except:
-         # Windows refuses to replace a file that is open, e.g. while another
-         # build links it. That build produced the same output the same way,
-         # so it is as good as ours.
-@@ -498,7 +538,7 @@ proc commitAtomic(node: Node; tmpOutputs: seq[string]; success: bool) =
-           quit "nifmake: cannot move " & tmp & " to " & node.outputs[i]
+@@ -728,7 +770,7 @@ proc commitAtomic(node: Node; tmpOutputs: seq[string]; success: bool) =
+         quit "nifmake: cannot move " & tmp & " to " & node.outputs[i]
      if fileExists(tmp):
        try: removeFile(tmp)
 -      except OSError: discard
@@ -172,17 +172,18 @@ index 7b6e92cc..e26f5197 100644
  
  proc initScheduler(dag: Dag; sortedNodes: seq[int]): Scheduler =
    result = Scheduler(
-@@ -582,6 +622,19 @@ proc waitForAnyJob(pool: seq[RunningJob]; exitCode, peakKiB: var int): int =
-           exitCode = try: peekExitCode(pool[idx].process) except CatchableError: -1
+@@ -814,6 +856,20 @@ proc waitForAnyJob(pool: seq[RunningJob]; exitCode, peakKiB: var int;
            return idx
+       if not blocking: return -1
        sleep 1
 +  elif defined(nimony):
 +    # nimony's `posix` binds `wait4` without a `rusage`, so there is no peak to
 +    # report. As below, osproc never learns of the exit.
 +    while true:
 +      var status: cint = 0
-+      let pid = waitpid(Pid(-1), status, 0)
-+      if pid < 0:
++      let pid = waitpid(Pid(-1), status, (if blocking: cint(0) else: WNOHANG))
++      if pid == Pid(0): return -1
++      if pid < Pid(0):
 +        if errno() == EINTR: continue
 +        quit "nifmake: waitpid failed"
 +      for idx in 0 ..< pool.len:
@@ -192,7 +193,68 @@ index 7b6e92cc..e26f5197 100644
    else:
      # Reaps with `wait4` rather than through osproc because only `wait4` hands
      # back the child's `ru_maxrss`, which covers the `sh -c` wrapper's own
-@@ -642,9 +695,11 @@ proc runDag(dag: var Dag; opt: set[CliOption]; profile: ptr ProfileData = nil;
+@@ -885,7 +941,7 @@ when defined(windows):
+ 
+ proc openNodeLocks(path: string): NodeLocks =
+   result = NodeLocks(file: nil, held: initTable[int64, int](),
+-                     key: $cast[uint](hash(absolutePath(path))),
++                     key: $cast[uint](hash(onRaiseQuit(absolutePath(path)))),
+                      ancestors: initHashSet[int64](),
+                      inherited: getEnv(HeldEnv))
+   if not open(result.file, path, fmAppend):
+@@ -895,7 +951,7 @@ proc openNodeLocks(path: string): NodeLocks =
+     if dot > 0 and entry.substr(0, dot-1) == result.key:
+       try:
+         result.ancestors.incl parseBiggestInt(entry.substr(dot+1))
+-      except ValueError:
++      except:
+         discard "not ours to judge: leave it to the build that wrote it"
+ 
+ proc heldByAncestor(l: NodeLocks; offs: openArray[int64]): bool =
+@@ -919,7 +975,7 @@ proc lockOffsets(node: Node): seq[int64] =
+   ## build reached first. Sorted, so builds take shared bytes in one order.
+   result = @[]
+   for output in node.outputs:
+-    result.add int64(hash(absolutePath(output)) and Hash(LockSlots - 1))
++    result.add int64(hash(onRaiseQuit(absolutePath(output))) and Hash(LockSlots - 1))
+   sort result
+ 
+ proc osLock(f: File; off: int64; lock: bool): bool =
+@@ -935,6 +991,9 @@ proc osLock(f: File; off: int64; lock: bool): bool =
+     result = if lock: lockFileEx(h, LockfileExclusiveLock or LockfileFailImmediately,
+                                  0, 1, 0, addr ov) != 0
+              else: unlockFileEx(h, 0, 1, 0, addr ov) != 0
++  elif defined(nimony):
++    # nimony's `std/posix` does not bind `lockf`.
++    result = true
+   else:
+     result = false
+     let fd = getFileHandle(f)
+@@ -946,7 +1005,7 @@ proc osLock(f: File; off: int64; lock: bool): bool =
+ 
+ proc tryAcquire(l: var NodeLocks; off: int64): bool =
+   if l.held.hasKey(off):
+-    inc l.held[off]
++    l.held[off] = l.held.getOrQuit(off) + 1
+     result = true
+   elif osLock(l.file, off, true):
+     l.held[off] = 1
+@@ -955,10 +1014,12 @@ proc tryAcquire(l: var NodeLocks; off: int64): bool =
+     result = false
+ 
+ proc release(l: var NodeLocks; off: int64) =
+-  dec l.held[off]
+-  if l.held[off] == 0:
++  let left = l.held.getOrQuit(off) - 1
++  if left == 0:
+     l.held.del off
+     discard osLock(l.file, off, false)
++  else:
++    l.held[off] = left
+ 
+ proc releaseAll(l: var NodeLocks; offs: openArray[int64]) =
+   for off in offs: l.release off
+@@ -1007,9 +1068,11 @@ proc runDag(dag: var Dag; opt: set[CliOption]; locks: var NodeLocks;
    # dependencies have actually been written, so unchanged interface files keep
    # pruning their dependents exactly as before. A sequential run is this with
    # a single slot: `rank` dispatches in topological order.
@@ -205,19 +267,35 @@ index 7b6e92cc..e26f5197 100644
    var sched = initScheduler(dag, sortedNodes)
    var pool: seq[RunningJob] = @[]
    var aborted = false
-@@ -666,8 +721,8 @@ proc runDag(dag: var Dag; opt: set[CliOption]; profile: ptr ProfileData = nil;
-         if Verbose in opt:
-           echo "Command: ", expandedCmd
+@@ -1072,12 +1135,12 @@ proc runDag(dag: var Dag; opt: set[CliOption]; locks: var NodeLocks;
+         let before = outputMtimes(sc, node[])
+         if lockOffs.len > 0:
+           # The child inherits our environment: what it must not wait for.
+-          putEnv(HeldEnv, locks.jobHeldEnv(lockOffs))
+-        let process = startProcess(expandedCmd,
+-                                   options = {poStdErrToStdOut, poParentStreams, poEvalCommand})
++          onRaiseQuit(putEnv(HeldEnv, locks.jobHeldEnv(lockOffs)))
++        let process = onRaiseQuit(startProcess(expandedCmd,
++                                   options = {poStdErrToStdOut, poParentStreams, poEvalCommand}))
+         if lockOffs.len > 0:
+-          if locks.inherited.len > 0: putEnv(HeldEnv, locks.inherited)
+-          else: delEnv(HeldEnv)
++          if locks.inherited.len > 0: onRaiseQuit(putEnv(HeldEnv, locks.inherited))
++          else: onRaiseQuit(delEnv(HeldEnv))
          pool.add RunningJob(
--          process: startProcess(expandedCmd,
--                                options = {poStdErrToStdOut, poParentStreams, poEvalCommand}),
-+          process: onRaiseQuit(startProcess(expandedCmd,
-+                                options = {poStdErrToStdOut, poParentStreams, poEvalCommand})),
+           process: process,
            nodeId: nodeId,
-           command: expandedCmd,
-           cmdName: dag.commands[node.cmdIdx].name,
-@@ -689,7 +744,7 @@ proc runDag(dag: var Dag; opt: set[CliOption]; profile: ptr ProfileData = nil;
-     let k = waitForAnyJob(pool, exitCode, peakKiB)
+@@ -1097,7 +1160,7 @@ proc runDag(dag: var Dag; opt: set[CliOption]; locks: var NodeLocks;
+     let waiting = busy.len > 0
+     if waiting:
+       # Ask again once a lock may have come free, or one of ours finished.
+-      sched.ready.add busy
++      for b in busy: sched.ready.add b
+       busy.setLen 0
+     if pool.len == 0:
+       # Nothing running and nothing ready: either the DAG is finished, or a
+@@ -1114,7 +1177,7 @@ proc runDag(dag: var Dag; opt: set[CliOption]; locks: var NodeLocks;
+       continue
      let job = pool[k]
      pool.del k
 -    close job.process
@@ -225,7 +303,7 @@ index 7b6e92cc..e26f5197 100644
      if profile != nil:
        profile[].recordCmd(job.cmdName, job.label, job.start, getMonoTime(),
                            peakKiB)
-@@ -765,7 +820,7 @@ proc generateMakefile(dag: Dag; filename: string) =
+@@ -1212,7 +1275,7 @@ proc generateMakefile(dag: Dag; filename: string) =
        content.add " " & mescape(output)
    content.add "\n"
  
@@ -234,7 +312,7 @@ index 7b6e92cc..e26f5197 100644
  
  proc parseCommandDefinition(n: var Cursor; dag: var Dag) =
    if n.kind == SymbolDef:
-@@ -999,36 +1054,38 @@ proc concurrentPeak(profile: ProfileData): tuple[kib, jobs: int] =
+@@ -1460,36 +1523,38 @@ proc concurrentPeak(profile: ProfileData): tuple[kib, jobs: int] =
      if cur > result.kib: result = (cur, live)
  
  proc fmtKiB(kib: int): string =
@@ -282,9 +360,9 @@ index 7b6e92cc..e26f5197 100644
    stderr.writeLine "---"
  
  proc main() =
-@@ -1041,7 +1098,8 @@ proc main() =
-     progressLo = 0
+@@ -1503,7 +1568,8 @@ proc main() =
      progressHi = 100
+     lockFile = ""
  
 -  var p = initOptParser(allowWhitespaceAfterColon = false)
 +  var p = when defined(nimony): initOptParser()
@@ -292,7 +370,7 @@ index 7b6e92cc..e26f5197 100644
    for kind, key, val in p.getopt():
      case kind
      of cmdArgument:
-@@ -1069,7 +1127,7 @@ proc main() =
+@@ -1531,7 +1597,7 @@ proc main() =
          if val.len > 0:
            try:
              gMaxJobs = parseInt(val)
@@ -301,41 +379,36 @@ index 7b6e92cc..e26f5197 100644
              quit "invalid value for --parallel: " & val
            if gMaxJobs < 1: quit "--parallel value must be >= 1"
        of "makefile": outputMakefile = val
-@@ -1089,7 +1147,7 @@ proc main() =
+@@ -1555,7 +1621,7 @@ proc main() =
              try:
                progressLo = parseInt(parts[0])
                progressHi = parseInt(parts[1])
 -            except ValueError:
 +            except:
-               quit "invalid --progress range: " & val
+               quit "invalid --" & key & " range: " & val
            else:
-             quit "invalid --progress range: " & val
-@@ -1106,19 +1164,16 @@ proc main() =
-     if inputFile == "":
-       quit "Input file required for 'run' command"
- 
+             quit "invalid --" & key & " range: " & val
+@@ -1582,17 +1648,14 @@ proc main() =
+       # started it, it fails instead of waiting for us: see `HeldEnv`.
+       if {Force, Rerun} * opt == {} and not anyStale(dag): return
+       locks = openNodeLocks(lockFile)
 -    if Profile in opt or Report in opt:
 -      var profile = ProfileData()
--      let parseStart = getMonoTime()
--      var dag = parseNifFile(inputFile, baseDir)
 -      profile.parseTime = toSeconds(getMonoTime() - parseStart)
--      let ok = runDag(dag, opt, addr profile, progressLo, progressHi)
+-      let ok = runDag(dag, opt, locks, addr profile, progressLo, progressHi)
 -      if Profile in opt: printProfile(profile)
 -      if Report in opt: printReport(profile)
 -      if not ok: quit 1
 -    else:
--      var dag = parseNifFile(inputFile, baseDir)
--      if not runDag(dag, opt, nil, progressLo, progressHi):
+-      if not runDag(dag, opt, locks, nil, progressLo, progressHi):
 -        quit 1
-+    # Always a profile, printed only when asked for: no nil `ptr`, which nimony (whose pointers
-+    # are not-nil by default) would need spelled differently than classic Nim.
++    # Always a profile, printed only when asked for.
 +    var profile = ProfileData()
-+    let parseStart = getMonoTime()
-+    var dag = parseNifFile(inputFile, baseDir)
 +    profile.parseTime = toSeconds(getMonoTime() - parseStart)
-+    let ok = runDag(dag, opt, addr profile, progressLo, progressHi)
++    let ok = runDag(dag, opt, locks, addr profile, progressLo, progressHi)
 +    if Profile in opt: printProfile(profile)
 +    if Report in opt: printReport(profile)
+     if locks.file != nil: close locks.file
 +    if not ok: quit 1
  
    of cmdMakefile:

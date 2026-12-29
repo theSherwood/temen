@@ -10,7 +10,7 @@ lays the object out with C's rules, so the two must agree. They did not in two w
 - a field's `{.align: N.}` was not read: `u8; int32 {.align: 16.}` was 8 bytes, 32 laid out.
 A binding's size check reads the compile-time size: unir-schemac's Nim bindings for unir's store
 session did not compile. Hexer's `passByConstRef` reads the same sizes. Neither is fixed upstream as
-of nim-lang/nimony master (2026-11-18).
+of nim-lang/nimony master (2026-12-28).
 
 What: each field is sized on its own, its alignment raised to its `{.align: N.}`, and `combine`
 places it, rounding the running size up to its alignment first, unless the object is packed. A
@@ -19,15 +19,15 @@ scalar field then gets exactly what `update` gave it. A packed aggregate's `maxA
 
 Applied to a COPY of the pinned sources at build time (`scripts/nim-toolchain.sh`), and to the
 submodule for the native build and then reverted (`scripts/ci/provision-nimony.sh`); the vendored
-`nimony/` submodule is never left modified. Against the submodule pin (4a965c9b). Drop it when
+`nimony/` submodule is never left modified. Against the submodule pin (fdd23d29). Drop it when
 upstream lays objects out as C does at compile time.
 
 diff --git a/src/nimony/sizeof.nim b/src/nimony/sizeof.nim
-index 5b80b60..f138b16 100644
+index cbe55d02..65421194 100644
 --- a/src/nimony/sizeof.nim
 +++ b/src/nimony/sizeof.nim
-@@ -28,6 +28,9 @@ proc update(c: var SizeofValue; size, align: int) =
- proc combine(c: var SizeofValue; inner: SizeofValue) =
+@@ -28,6 +28,9 @@ func update(c: var SizeofValue; size, align: int) =
+ func combine(c: var SizeofValue; inner: SizeofValue) =
    if c.maxAlign != 0:
      c.maxAlign = max(c.maxAlign, inner.maxAlign)
 +    # An aggregate starts at its alignment, as a scalar does in `update`; a packed one (`maxAlign`
@@ -54,7 +54,7 @@ index 5b80b60..f138b16 100644
 +        else:
 +          skip n
 +
- proc `<`(x: xint; b: int64): bool = x < createXint(b)
+ func `<`(x: xint; b: int64): bool = x < createXint(b)
  
  proc getSize(c: var SizeofValue; cache: var Table[SymId, SizeofValue]; n: Cursor; ptrSize: int)
 @@ -124,12 +141,14 @@ proc getSizeObject(c: var SizeofValue; cache: var Table[SymId, SizeofValue]; ite
