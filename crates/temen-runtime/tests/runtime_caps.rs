@@ -3743,3 +3743,434 @@ block 0 () {
         "freeze must fail closed when SharedRegion mapped via map_any has outside_writers == true"
     );
 }
+
+/// `#2555`: `self.exec_module` (op 13) replaces the running image natively on both Bytecode
+/// (Cooperative & Parallel) and Cranelift via unified `temen-runtime` `ReplaceImage` + `HostUnwind`,
+/// and returns `-ENOENT` cleanly without unwinding on an invalid module handle.
+#[test]
+fn exec_module_native_on_cranelift_and_bytecode_2555() {
+    let target = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v = i64.const 42
+  return v
+}
+}
+"#,
+    );
+    let mut caller = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 28672
+  vl = i64.const 6
+  vh = self.resolve vp vl
+  vh64 = i64.extend_i32_s vh
+  vz = i64.const 0
+  v16 = i64.const 16
+  v0 = i32.const 0
+  ; First test an invalid handle (-99) returns -ENOENT without unwinding.
+  vbad = i64.const -99
+  verr = call.cap 4294967295 13 (i64, i64, i64, i64, i64) -> (i64) v0 (vbad, vz, vz, vz, v16)
+  venoent = i64.const -2
+  vok = i64.eq verr venoent
+  br_if vok 1() 2()
+}
+block 1 () {
+  vr = call.cap 4294967295 13 (i64, i64, i64, i64, i64) -> (i64) v0 (vh64, vz, vz, vz, v16)
+  return vr
+}
+block 2 () {
+  vfail = i64.const -999
+  return vfail
+}
+}
+"#,
+    );
+    push_str(&mut caller, 28672, b"target");
+
+    run_all_engines(
+        &caller,
+        &[],
+        |mode, clif| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "target".into(),
+                kind: GrantKind::Module(compile_for(&target, clif)),
+            }],
+            ..RunConfig::default()
+        },
+        |tag, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![42]),
+                "{tag}: self.exec_module must return 42 from replaced image"
+            );
+        },
+    );
+}
+
+/// `#1682`: `ModuleLoader` and modules minted via `ModuleLoader.from_bytes` survive Freeze/Thaw
+/// (including cross-engine Bytecode <-> Cranelift thaw), while failing closed when the restoring
+/// host withholds `ModuleLoader` / matching `GrantKind::Module` authority (INVARIANTS #3).
+#[test]
+fn module_loader_and_loaded_modules_durable_freeze_thaw_1682() {
+    let child_mod = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v = i64.const 42
+  return v
+}
+}
+"#,
+    );
+    let child_bytes = temen_encode::encode_module(&child_mod);
+    let child_len = child_bytes.len() as u64;
+
+    let mut parent = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vpl = i64.const 28672
+  vll = i64.const 6
+  vldr = self.resolve vpl vll
+
+  vpi = i64.const 28688
+  vli = i64.const 4
+  vinst = self.resolve vpi vli
+
+  vpf = i64.const 28704
+  vlf = i64.const 6
+  vfrz = self.resolve vpf vlf
+
+  vpb = i64.const 28720
+  vlb = i64.const 6
+  vbud = self.resolve vpb vlb
+
+  vir = i64.const 36864
+  vir_len = i64.const {child_len}
+  ; Mint a module BEFORE freeze using ModuleLoader.from_bytes (cap 7, op 0).
+  vmod1 = call.cap 7 0 (i64, i64) -> (i32) vldr (vir, vir_len)
+
+  ; Trigger freeze while holding both ModuleLoader (`vldr`) and minted module (`vmod1`).
+  _tick = call.cap 100 0 () -> (i64) vfrz ()
+
+  ; After thaw: spawn & join child 1 from pre-freeze minted handle `vmod1`.
+  vrec = i64.const 40960
+  vrec_mod = i64.const 40968
+  vrec_bud = i64.const 40972
+  i32.store vrec_bud vbud
+  i32.store vrec_mod vmod1
+  vc1 = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vs1, vv1 = call.cap 6 1 (i32) -> (i64, i64) vinst (vc1)
+
+  ; After thaw: use restored ModuleLoader `vldr` to mint a second module and spawn & join it.
+  vmod2 = call.cap 7 0 (i64, i64) -> (i32) vldr (vir, vir_len)
+  i32.store vrec_mod vmod2
+  vc2 = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vs2, vv2 = call.cap 6 1 (i32) -> (i64, i64) vinst (vc2)
+
+  vsum = i64.add vv1 vv2
+  vbad = i64.or vs1 vs2
+  vres = i64.add vsum vbad
+  return vres
+}}
+}}
+"#
+    ));
+    push_str(&mut parent, 28672, b"loader");
+    push_str(&mut parent, 28688, b"inst");
+    push_str(&mut parent, 28704, b"freeze");
+    push_str(&mut parent, 28720, b"budget");
+    parent.data.push(Data {
+        offset: 36864,
+        readonly: true,
+        bytes: child_bytes.clone(),
+    });
+    parent.data.push(Data {
+        offset: 40960,
+        readonly: false,
+        bytes: SpawnRec {
+            size_log2: 16,
+            pager: u32::MAX,
+            modh: 0,
+            budget: 0,
+            grants_ptr: 0,
+            grants_n: 0,
+            args: (0, 0),
+            region: -1,
+            child_off: 0,
+        }
+        .encode(),
+    });
+    let parent_digest = module_digest(&parent);
+
+    let make_cfg = |mode: RunMode, with_loader: bool, arm_freeze: bool| {
+        let cap = FreezeOnCallCap::new(arm_freeze);
+        let cap_hook = Arc::clone(&cap);
+        let mut router = CapRouter::new();
+        router.route_type(100, cap);
+        let mut grants = vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+            },
+            InitialGrant {
+                name: "freeze".into(),
+                kind: GrantKind::Host {
+                    type_id: 100,
+                    inner_handle: 1,
+                },
+            },
+            InitialGrant {
+                name: "freeze_auth".into(),
+                kind: GrantKind::FreezeAuthority,
+            },
+        ];
+        if with_loader {
+            grants.push(InitialGrant {
+                name: "loader".into(),
+                kind: GrantKind::ModuleLoader,
+            });
+        }
+        RunConfig {
+            mode,
+            module_digest: Some(parent_digest),
+            caps: Arc::new(router),
+            initial_grants: grants,
+            on_domain_created: if arm_freeze {
+                Some(Arc::new(move |_id, ctl| {
+                    *cap_hook.ctl.lock().unwrap() = Some(ctl);
+                }))
+            } else {
+                None
+            },
+            ..RunConfig::default()
+        }
+    };
+
+    // 1. Freeze on Bytecode -> thaw on Bytecode (and Cranelift) with ModuleLoader re-granted.
+    let out_bc = run(
+        compile_bytecode(&parent).expect("compile bc"),
+        0,
+        &[],
+        make_cfg(RunMode::Cooperative, true, true),
+    );
+    let snap_bc = out_bc
+        .snapshot
+        .expect("domain holding ModuleLoader + minted module must freeze cleanly");
+
+    let thawed_bc = thaw(
+        compile_bytecode(&parent).expect("compile bc"),
+        parent_digest,
+        0,
+        &snap_bc,
+        make_cfg(RunMode::Cooperative, true, false),
+    )
+    .expect("thaw with ModuleLoader on Bytecode");
+    assert_eq!(
+        thawed_bc.exit,
+        ContextExit::Returned(vec![84]),
+        "Bytecode -> Bytecode thaw must use both pre-freeze minted module and restored loader"
+    );
+
+    // Authority check (INVARIANTS #3): withholding ModuleLoader on thaw must fail closed.
+    let refused = thaw(
+        compile_bytecode(&parent).expect("compile bc"),
+        parent_digest,
+        0,
+        &snap_bc,
+        make_cfg(RunMode::Cooperative, false, false),
+    );
+    assert!(
+        refused.is_err(),
+        "thaw without GrantKind::ModuleLoader must fail closed"
+    );
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let thawed_cross = thaw(
+            compile_cranelift(&parent).expect("compile clif"),
+            parent_digest,
+            0,
+            &snap_bc,
+            make_cfg(RunMode::Parallel, true, false),
+        )
+        .expect("Bytecode -> Cranelift cross-engine thaw with ModuleLoader");
+        assert_eq!(
+            thawed_cross.exit,
+            ContextExit::Returned(vec![84]),
+            "Bytecode -> Cranelift thaw must recompile minted module and keep loader live"
+        );
+
+        let out_clif = run(
+            compile_cranelift(&parent).expect("compile clif"),
+            0,
+            &[],
+            make_cfg(RunMode::Parallel, true, true),
+        );
+        let snap_clif = out_clif
+            .snapshot
+            .expect("Cranelift domain holding ModuleLoader + minted module must freeze");
+        let thawed_clif = thaw(
+            compile_cranelift(&parent).expect("compile clif"),
+            parent_digest,
+            0,
+            &snap_clif,
+            make_cfg(RunMode::Parallel, true, false),
+        )
+        .expect("Cranelift -> Cranelift thaw with ModuleLoader");
+        assert_eq!(
+            thawed_clif.exit,
+            ContextExit::Returned(vec![84]),
+            "Cranelift -> Cranelift thaw must succeed"
+        );
+    }
+
+    // 2. Host-granted `GrantKind::Module` (without `ModuleLoader`): re-resolves by digest on thaw
+    //    and fails closed with `DigestMismatch` when withheld.
+    let mut host_mod_parent = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vpm = i64.const 28672
+  vlm = i64.const 5
+  vmod = self.resolve vpm vlm
+
+  vpi = i64.const 28688
+  vli = i64.const 4
+  vinst = self.resolve vpi vli
+
+  vpf = i64.const 28704
+  vlf = i64.const 6
+  vfrz = self.resolve vpf vlf
+
+  vpb = i64.const 28720
+  vlb = i64.const 6
+  vbud = self.resolve vpb vlb
+
+  _tick = call.cap 100 0 () -> (i64) vfrz ()
+
+  vrec = i64.const 40960
+  vrec_mod = i64.const 40968
+  vrec_bud = i64.const 40972
+  i32.store vrec_bud vbud
+  i32.store vrec_mod vmod
+  vc = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vs, vv = call.cap 6 1 (i32) -> (i64, i64) vinst (vc)
+  vres = i64.add vv vs
+  return vres
+}
+}
+"#,
+    );
+    push_str(&mut host_mod_parent, 28672, b"child");
+    push_str(&mut host_mod_parent, 28688, b"inst");
+    push_str(&mut host_mod_parent, 28704, b"freeze");
+    push_str(&mut host_mod_parent, 28720, b"budget");
+    host_mod_parent.data.push(Data {
+        offset: 40960,
+        readonly: false,
+        bytes: SpawnRec {
+            size_log2: 16,
+            pager: u32::MAX,
+            modh: 0,
+            budget: 0,
+            grants_ptr: 0,
+            grants_n: 0,
+            args: (0, 0),
+            region: -1,
+            child_off: 0,
+        }
+        .encode(),
+    });
+    let hmp_digest = module_digest(&host_mod_parent);
+    let make_hm_cfg = |with_child: bool, arm_freeze: bool| {
+        let cap = FreezeOnCallCap::new(arm_freeze);
+        let cap_hook = Arc::clone(&cap);
+        let mut router = CapRouter::new();
+        router.route_type(100, cap);
+        let mut grants = vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+            },
+            InitialGrant {
+                name: "freeze".into(),
+                kind: GrantKind::Host {
+                    type_id: 100,
+                    inner_handle: 1,
+                },
+            },
+            InitialGrant {
+                name: "freeze_auth".into(),
+                kind: GrantKind::FreezeAuthority,
+            },
+        ];
+        if with_child {
+            grants.push(InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(compile_bytecode(&child_mod).expect("child bc")),
+            });
+        }
+        RunConfig {
+            mode: RunMode::Cooperative,
+            module_digest: Some(hmp_digest),
+            caps: Arc::new(router),
+            initial_grants: grants,
+            on_domain_created: if arm_freeze {
+                Some(Arc::new(move |_id, ctl| {
+                    *cap_hook.ctl.lock().unwrap() = Some(ctl);
+                }))
+            } else {
+                None
+            },
+            ..RunConfig::default()
+        }
+    };
+    let hm_snap = run(
+        compile_bytecode(&host_mod_parent).expect("compile hmp"),
+        0,
+        &[],
+        make_hm_cfg(true, true),
+    )
+    .snapshot
+    .expect("host-granted Module must freeze");
+    let hm_thaw = thaw(
+        compile_bytecode(&host_mod_parent).expect("compile hmp"),
+        hmp_digest,
+        0,
+        &hm_snap,
+        make_hm_cfg(true, false),
+    )
+    .expect("thaw with matching GrantKind::Module");
+    assert_eq!(hm_thaw.exit, ContextExit::Returned(vec![42]));
+    assert!(
+        matches!(
+            thaw(
+                compile_bytecode(&host_mod_parent).expect("compile hmp"),
+                hmp_digest,
+                0,
+                &hm_snap,
+                make_hm_cfg(false, false),
+            ),
+            Err(RuntimeSnapshotError::DigestMismatch)
+        ),
+        "thaw withholding GrantKind::Module must fail closed with DigestMismatch"
+    );
+}

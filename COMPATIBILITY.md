@@ -4,7 +4,7 @@
 
 This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` split with one canonical view over `temen-runtime` (`INVARIANTS.md` #14, #15). Pure-ISA op lowering lives in [`OPS_PARITY.md`](OPS_PARITY.md).
 
-**356 of 356 cells audited** (278 ✅ Full · 42 🔶 Conditional · 27 ⛔ Declines · 9 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
+**356 of 356 cells audited** (278 ✅ Full · 43 🔶 Conditional · 27 ⛔ Declines · 8 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
 
 ## Legend
 
@@ -43,7 +43,7 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 | `Instantiator` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ |
 | `Budget` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ |
 | `Code` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 | ✅ | ✅ |
-| `ModuleLoader` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🚧 | ✅ | ✅ | ⛔ | ✅ | ✅ |
+| `ModuleLoader` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ⛔ | ✅ | ✅ |
 | `Jit` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `FreezeAuthority` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `Attester` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -77,7 +77,7 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 - *Nesting* 🔶 — standalone Module/CompiledLibrary/LinkedProgram re-grants into children; domain-local JitUnit handles stay bound to their Jit table
 
 **`ModuleLoader`**
-- *Freeze/Thaw* 🚧 — NonDurableKind::ModuleLoader — a live loader refuses freeze (#1682)
+- *Freeze/Thaw* 🔶 — re-granted through restoring host initial_grants; loader-minted modules re-resolve by digest or re-verify under a thawed ModuleLoader (#1682)
 - *Nesting* ⛔ — not re-grantable into children: minting authority must be granted explicitly
 
 **`Attester`**

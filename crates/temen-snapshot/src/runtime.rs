@@ -124,6 +124,8 @@ const HANDLE_LINKED_PROGRAM: u8 = 9;
 const HANDLE_EXTERNAL_OFFER: u8 = 10;
 const HANDLE_LIVE_OFFER: u8 = 11;
 const HANDLE_REVOKED_OFFER: u8 = 13;
+const HANDLE_MODULE_LOADER: u8 = 14;
+const HANDLE_MODULE: u8 = 15;
 
 /// Canonical `OfferPolicy::Single` wire tag for `PassiveDomainSnap`.
 pub const OFFER_POLICY_SINGLE: u8 = 0;
@@ -355,6 +357,18 @@ pub enum DurableHandleKind {
     /// handle whose valid ops return `-EBADF` (Invariant #5) and out-of-range ops trap `CapFault`.
     RevokedOffer {
         ops: Vec<(String, temen_ir::FuncType)>,
+    },
+    /// Coordinate-free `ModuleLoader` authority (`#1682`). Restored only when the restoring host
+    /// re-grants `GrantKind::ModuleLoader`; fails closed on thaw otherwise (INVARIANTS #3).
+    ModuleLoader,
+    /// Durable standalone `CodeCap::Module` handle (`#1682`). Re-resolves on thaw by `digest`
+    /// against the restoring host's `GrantKind::Module` grants (or root digest), or — when
+    /// `module_ir` was minted by `ModuleLoader.from_bytes` and the restoring host re-grants
+    /// `ModuleLoader` — re-verifies `module_ir`, confirms its digest matches, and compiles it for
+    /// the restoring engine.
+    Module {
+        digest: [u8; 32],
+        module_ir: Option<Vec<u8>>,
     },
 }
 
@@ -1242,6 +1256,21 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                         b.push(HANDLE_REVOKED_OFFER);
                         encode_offer_ops(b, ops);
                     }
+                    DurableHandleKind::ModuleLoader => {
+                        b.push(HANDLE_MODULE_LOADER);
+                    }
+                    DurableHandleKind::Module { digest, module_ir } => {
+                        b.push(HANDLE_MODULE);
+                        b.extend_from_slice(digest);
+                        match module_ir {
+                            None => b.push(0),
+                            Some(ir) => {
+                                b.push(1);
+                                put_uleb(b, ir.len() as u64);
+                                b.extend_from_slice(ir);
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -2097,6 +2126,29 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         }
                         HANDLE_EXTERNAL_OFFER | HANDLE_LIVE_OFFER | HANDLE_REVOKED_OFFER => {
                             decode_offer_handle_kind(kind_tag, &mut sr)?
+                        }
+                        HANDLE_MODULE_LOADER => DurableHandleKind::ModuleLoader,
+                        HANDLE_MODULE => {
+                            let mut digest = [0u8; 32];
+                            digest.copy_from_slice(sr.take(32)?);
+                            let module_ir = match sr.u8()? {
+                                0 => None,
+                                1 => {
+                                    let len = sr.usize_uleb()?;
+                                    if len == 0 || len > 16 * 1024 * 1024 {
+                                        return Err(RuntimeSnapshotError::Malformed(
+                                            "module handle module_ir length out of range",
+                                        ));
+                                    }
+                                    Some(sr.take(len)?.to_vec())
+                                }
+                                _ => {
+                                    return Err(RuntimeSnapshotError::Malformed(
+                                        "bad module handle ir flag",
+                                    ));
+                                }
+                            };
+                            DurableHandleKind::Module { digest, module_ir }
                         }
                         _ => return Err(RuntimeSnapshotError::Malformed("unknown handle kind")),
                     };
@@ -4123,6 +4175,27 @@ mod tests {
                     handle: 7,
                     name: Some("worker_prog".into()),
                     kind: DurableHandleKind::LinkedProgram { digest: [0x5A; 32] },
+                },
+                DurableHandleSnap {
+                    handle: 8,
+                    name: Some("loader".into()),
+                    kind: DurableHandleKind::ModuleLoader,
+                },
+                DurableHandleSnap {
+                    handle: 9,
+                    name: Some("host_mod".into()),
+                    kind: DurableHandleKind::Module {
+                        digest: [0x11; 32],
+                        module_ir: None,
+                    },
+                },
+                DurableHandleSnap {
+                    handle: 10,
+                    name: None,
+                    kind: DurableHandleKind::Module {
+                        digest: [0x22; 32],
+                        module_ir: Some(b"ir-bytes".to_vec()),
+                    },
                 },
             ],
             jit_table_log2: 6,

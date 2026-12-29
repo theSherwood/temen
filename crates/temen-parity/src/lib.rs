@@ -140,8 +140,6 @@ const SETJMP_RT: &str =
 const NO_WASM_OP: &str = "no core-wasm opcode (relaxed-SIMD / scalar-fma only)";
 const SERVE: &str =
     "native serve-loop core (svc.poll/svc.wait) for a serve-qualified module; else folds to Bytecode";
-const EXEC_GAP: &str =
-    "image-replace on Bytecode (Op::ExecModule); Cranelift declines the module (#2555, FORK.md §8.6)";
 
 /// Reserved cap-interface ids and self-namespace op numbers that appear **directly** in `call.cap`
 /// IR encoding. Pinned equal to `temen-ir`'s ABI constants by `tests/conformance.rs`.
@@ -191,10 +189,8 @@ pub fn parity_capcall(type_id: u32, op: u32) -> [Cell; 4] {
         // and Cranelift; leaf-folds on wasm-JIT.
         (t, o) if t == self_ty && o == capcall::FUEL_REMAINING => [F, F, F, leaf],
 
-        // `exec_module` (13): `execve` image-replace.
-        (t, o) if t == self_ty && o == capcall::EXEC => {
-            [F, F, cell(Status::NotYet, EXEC_GAP), leaf]
-        }
+        // `exec_module` (13): `execve` image-replace natively across Bytecode and Cranelift (#2555).
+        (t, o) if t == self_ty && o == capcall::EXEC => [F, F, F, leaf],
 
         // Generic host `call.cap` (Stream / Clock / Memory / host-fn / JIT-compile / …) and every
         // other cap sub-op: native on both interpreters and Cranelift's cap-call thunk; wasm leaf.

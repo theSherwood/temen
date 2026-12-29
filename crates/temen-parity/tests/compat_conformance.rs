@@ -1517,13 +1517,11 @@ block 0 (x: i64) {
     })
     .is_ok());
 
-    // Non-durable caps (`ModuleLoader`, `Attester`).
-    assert!(matches!(
-        try_freeze_holding(|pb| {
-            pb.grant_module_loader();
-        }),
-        Err(RuntimeSnapshotError::NonDurable(_))
-    ));
+    // Durable re-grantable cap (`ModuleLoader`, `#1682`); non-durable cap (`Attester`).
+    assert!(try_freeze_holding(|pb| {
+        pb.grant_module_loader();
+    })
+    .is_ok());
     assert!(matches!(
         try_freeze_holding(|pb| {
             pb.grant_attester();
