@@ -428,3 +428,55 @@ fn a_link_unit_exports_a_function_folded_into_an_alias() {
         temen_run::Outcome::Returned(vec![Value::I64(8 * 17)])
     );
 }
+
+/// `#3181`: `--link-unit` accepts an empty (or null-only) `@llvm.global_ctors` global, while
+/// still refusing a link unit with an actual non-null static constructor.
+#[test]
+fn empty_global_ctors_link_unit_accepted_3181() {
+    let empty_zero = r#"
+@llvm.global_ctors = appending global [0 x { i32, ptr, ptr }] zeroinitializer
+
+define i64 @add_one(i64 %x) {
+entry:
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+"#;
+    let m = link_unit(empty_zero);
+    temen_verify::verify_module(&m).expect("empty global_ctors link unit verifies");
+    assert!(m.resolve_export("add_one").is_some());
+
+    let null_slot = r#"
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr null, ptr null }]
+
+define i64 @add_two(i64 %x) {
+entry:
+  %r = add i64 %x, 2
+  ret i64 %r
+}
+"#;
+    let m2 = link_unit(null_slot);
+    temen_verify::verify_module(&m2).expect("null-only global_ctors link unit verifies");
+    assert!(m2.resolve_export("add_two").is_some());
+
+    let real_ctor = r#"
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @init, ptr null }]
+
+define void @init() {
+entry:
+  ret void
+}
+"#;
+    let err = temen_llvm::translate_ll_str_with_options(
+        real_ctor,
+        temen_llvm::TranslateOptions {
+            link_unit: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("non-empty global_ctors link unit must still be refused");
+    assert!(
+        format!("{err:?}").contains("static constructors"),
+        "unexpected error: {err:?}"
+    );
+}

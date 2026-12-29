@@ -696,10 +696,7 @@ fn translate_impl(
                            // import, `malloc`, or `__vm_blocking_handle` (which adds no import of its own).
                            // C++ static init: a program with `@llvm.global_ctors` needs a `_start` that runs the ctors before
                            // `main` (the on-ramp otherwise jumps straight to `main`), so it forces a powerbox entry too.
-    let has_global_ctors = m
-        .global_vars
-        .iter()
-        .any(|g| name_str(&g.name) == "llvm.global_ctors");
+    let has_global_ctors = has_nonempty_global_ctors(m);
     // `snprintf` writes the format scratch (`FMT_BUF`, via `utoa`/`dtoa`) — page 0 of the **writable**
     // low scratch. It must force the powerbox layout so the globals start one page up (`STACK_PAGE`,
     // below): otherwise a read-only global (the constant format string) shares page 0 with `FMT_BUF`
@@ -4874,6 +4871,31 @@ fn register_vm_region_imports(
 /// init runs exactly as it does natively (the on-ramp otherwise jumps straight to `main`). An empty /
 /// absent list is the common C case (no static init). A non-null `data` or an indirect ctor operand is
 /// a clean `Unsupported`.
+/// True when `@llvm.global_ctors` is present and contains at least one non-null constructor entry
+/// (or an unrecognized initializer shape so link units still fail closed; `#3181`).
+fn has_nonempty_global_ctors(m: &LModule) -> bool {
+    let Some(g) = m
+        .global_vars
+        .iter()
+        .find(|g| name_str(&g.name) == "llvm.global_ctors")
+    else {
+        return false;
+    };
+    let Some(init) = &g.initializer else {
+        return false;
+    };
+    match init.as_ref() {
+        Constant::AggregateZero(_) => false,
+        Constant::Array { elements, .. } => elements.iter().any(|e| match e.as_ref() {
+            Constant::Struct { values, .. } => {
+                !matches!(values.get(1).map(|v| v.as_ref()), Some(Constant::Null(_)))
+            }
+            _ => true,
+        }),
+        _ => true,
+    }
+}
+
 fn collect_global_ctors(m: &LModule, name2idx: &HashMap<String, u32>) -> Result<Vec<u32>, Error> {
     let Some(g) = m
         .global_vars

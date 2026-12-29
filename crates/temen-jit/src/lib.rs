@@ -125,7 +125,9 @@ pub enum TrapKind {
     FiberFault = temen_ir::trap_code::FIBER_FAULT as u32,
     ThreadFault = temen_ir::trap_code::THREAD_FAULT as u32,
     OutOfFuel = temen_ir::trap_code::OUT_OF_FUEL as u32,
-    SetjmpFault = temen_ir::trap_code::MALFORMED as u32,
+    /// Trap code 12 (`temen_ir::trap_code::MALFORMED`), matching `temen_kernel::Trap::Malformed`
+    /// and `temen_interp::Trap::Malformed` (#3087).
+    Malformed = temen_ir::trap_code::MALFORMED as u32,
     StackOverflow = temen_ir::trap_code::STACK_OVERFLOW as u32,
 }
 
@@ -144,7 +146,7 @@ impl TrapKind {
             t::FIBER_FAULT => TrapKind::FiberFault,
             t::THREAD_FAULT => TrapKind::ThreadFault,
             t::OUT_OF_FUEL => TrapKind::OutOfFuel,
-            t::MALFORMED => TrapKind::SetjmpFault,
+            t::MALFORMED => TrapKind::Malformed,
             t::STACK_OVERFLOW => TrapKind::StackOverflow,
             _ => return None,
         })
@@ -1182,7 +1184,7 @@ mod leaf {
     }
 
     fn map_trap(t: Trap) -> TrapKind {
-        TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::SetjmpFault)
+        TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::Malformed)
     }
 
     /// Reusable compiled single-module JIT artifact backed by [`CompiledKernelModule`].

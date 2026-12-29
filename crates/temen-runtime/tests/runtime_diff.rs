@@ -4277,3 +4277,88 @@ block 0 (vsp: i64, va: i64) {
         );
     }
 }
+
+/// `#3004`: `mem.copy` and `mem.fill` across a multi-page span with a mid-span read-only page or
+/// unmapped hole must trap `MemoryFault` with ZERO bytes written to the earlier writable page on
+/// both `Engine::Bytecode` and `Engine::Cranelift`.
+#[test]
+fn bulk_mem_copy_and_fill_mid_span_fault_writes_nothing_3004() {
+    let page = temen_mem::host_page_size() as u64;
+    let ro = 32768u64;
+    let base = 65536u64;
+    let span = page * 3;
+    let src_off = base + page * 4;
+    let mem_log2 = (src_off + span + page).next_power_of_two().trailing_zeros();
+
+    // Test all 4 combinations: (mem.fill vs mem.copy) x (mid-span RO vs mid-span unmapped hole).
+    for (op_name, is_copy) in [("mem.fill", false), ("mem.copy", true)] {
+        for (fault_name, make_hole) in [("mid_ro", false), ("mid_hole", true)] {
+            let mid_protect = if make_hole {
+                // AddressSpace op 1 = unmap(off, len)
+                "  vu = call.cap 3 1 (i64, i64) -> (i64) vas (vmid, vp)".to_string()
+            } else {
+                // AddressSpace op 2 = protect(off, len, prot=1 RO)
+                "  vpro = i32.const 1\n  vu = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vmid, vp, vpro)".to_string()
+            };
+            let bulk_op = if is_copy {
+                "  mem.copy vbase vsrc vspan"
+            } else {
+                "  vaa = i32.const 170\n  mem.fill vbase vaa vspan"
+            };
+            let src = format!(
+                r#"memory {mem_log2}
+data ro {ro} "memory"
+func () -> (i64) {{
+block 0 () {{
+  vmp = i64.const {ro}
+  vml = i64.const 6
+  vas = self.resolve vmp vml
+  vbase = i64.const {base}
+  vsrc = i64.const {src_off}
+  vspan = i64.const {span}
+  vp = i64.const {page}
+  vmid = i64.add vbase vp
+  vzero = i64.const 0
+  v55 = i32.const 85
+  mem.fill vbase v55 vspan
+  vbb = i32.const 187
+  mem.fill vsrc vbb vspan
+{mid_protect}
+{bulk_op}
+  return vzero
+}}
+}}
+"#,
+            );
+            let prog = parse(&src);
+            for (label, clif) in [("bytecode", false), ("cranelift", true)] {
+                let cfg = RunConfig {
+                    mode: RunMode::Parallel,
+                    initial_grants: vec![temen_runtime::InitialGrant {
+                        name: "memory".into(),
+                        kind: temen_runtime::GrantKind::AddressSpace {
+                            base: 0,
+                            size: u64::MAX,
+                        },
+                    }],
+                    ..RunConfig::default()
+                };
+                let out = run(compile_engine(&prog, clif), 0, &[], cfg);
+                assert_eq!(
+                    out.exit,
+                    ContextExit::Trapped(Trap::MemoryFault),
+                    "{label}/{op_name}/{fault_name}: must trap MemoryFault"
+                );
+                let mem = out.memory.as_ref().expect("guest memory captured on trap");
+                let mut page0 = vec![0u8; page as usize];
+                mem.read_bytes(base, &mut page0)
+                    .expect("page 0 must remain readable");
+                assert!(
+                    page0.iter().all(|&b| b == 0x55),
+                    "{label}/{op_name}/{fault_name}: page 0 must be completely untouched (got first byte 0x{:02x})",
+                    page0[0]
+                );
+            }
+        }
+    }
+}

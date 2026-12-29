@@ -1796,6 +1796,10 @@ impl KernelBridge for CraneliftBridge {
     fn demand_page_miss(&self, off: u64, len: u64, flags: u64) -> Result<(), BridgeErr> {
         self.demand_page_miss_impl(off, len, flags)
     }
+
+    fn check_bulk_span(&self, off: u64, len: u64, write: bool) -> Result<(), Trap> {
+        self.kernel_mem().check_bulk_span(off, len, write)
+    }
 }
 
 impl CraneliftBridge {
