@@ -79,18 +79,21 @@ const res = await page.evaluate(async () => {
   r.close();
   wg.teardownWebGPU();
 
-  // 2. The playground's card.
-  await wg.initWebGPU(canvas(640, 480));
+  // 2. The playground's card + live swapchain resize (#3515).
+  const gCanvas = canvas(640, 480);
+  await wg.initWebGPU(gCanvas);
   const g = openSession(eng.ex, eng.memory, await asset('gpu_shader.temen'));
   if (!g) return { error: `gpu_shader.temen did not open: status ${eng.ex.temen_status()}: ${trap()}`, out };
   const statuses = [];
   for (let i = 0; i < 12; i++) {
+    if (i === 6) wg.resizeWebGPU(320, 240);
     statuses.push(await g.frame(false));
     await new Promise((k) => setTimeout(k, 5));
   }
+  const resized = gCanvas.width === 320 && gCanvas.height === 240;
   g.close();
   wg.teardownWebGPU();
-  return { out, ticks, statuses };
+  return { out, ticks, statuses, resized };
 });
 await browser.close();
 server.close();
@@ -100,7 +103,7 @@ const out = res.out ?? '';
 // The canvas's format is the browser's preferred one, RGBA or BGRA: either is a pass (3 or 5).
 const want = [/surface: 64x64 format [35]: OK/, /refused: OK/, /frame: OK, 0 pixels differ/,
   /wgsl error reported: OK/, /render: OK/];
-const ok = !res.error && want.every((w) => w.test(out)) && res.statuses?.every((s) => s === 0) &&
+const ok = !res.error && res.resized && want.every((w) => w.test(out)) && res.statuses?.every((s) => s === 0) &&
   errors.length === 0;
 console.log(ok ? 'PASS' : 'FAIL');
 process.exit(ok ? 0 : 1);
