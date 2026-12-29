@@ -8097,6 +8097,7 @@ fn emit_regions(
         spill,
         parks,
         sync_only_ifaces,
+        non_bounceable_imports: temen_posix::NON_BOUNCEABLE_IMPORTS,
     };
     let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
     let emitted_res = if all_shimmable {
@@ -8177,8 +8178,13 @@ fn emit_module(
     m.memory?;
     let paged = true;
     let page_log2 = Some(temen_mem::host_page_size().trailing_zeros() as u8);
+    let host = temen_wasm_jit::BounceHost {
+        parks,
+        non_bounceable_imports: temen_posix::NON_BOUNCEABLE_IMPORTS,
+        ..temen_wasm_jit::BounceHost::default()
+    };
     let (wasm, emit) =
-        temen_wasm_jit::compile_module_tierup_live(m, shared, page_log2, parks).ok()?;
+        temen_wasm_jit::compile_module_tierup_live(m, shared, page_log2, host).ok()?;
     let eligible = tierup_eligible(m, &emit);
     eligible
         .contains(&true)

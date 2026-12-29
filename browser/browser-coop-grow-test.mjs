@@ -469,23 +469,29 @@ const coop = async (guest, mode) => {
 const own = (r) => r.mems.size === 1 && [...r.mems][0] >= 0;
 const same = (r, want) => r.returned === 0 && r.got.status === want.status && r.got.out === want.out;
 
-// 6a. The root leaf of section 4, its map moved past 256 MiB: its window grows there in its own memory.
+// 6a. The root leaf of section 4, its map moved past 256 MiB: #3509 backs the root with a sparse
+// FramePool in engine linear memory (mem === -1), committing only the single touched page so
+// engine memory grows by at most a slab rather than 300 MiB.
 const BIG = 300 << 20;
 const bigGuest = parse(leafSrc(BIG));
 const bigWant = oracle(bigGuest);
 const big = await coop(bigGuest, COOP_LEAF_ROOT);
+const engineMem = (r) => r.mems.size === 1 && [...r.mems][0] === -1;
 if (big.opened !== 0) {
   fail(`a root that grows past 256 MiB must open: ${big.opened}`);
 } else {
   if (!same(big, bigWant)) fail(`a root grown past 256 MiB: ${show(big.got)}, oracle ${show(bigWant)}`);
-  if (!own(big)) fail(`a root's events must name one memory of its own: ${show([...big.mems])}`);
+  if (!engineMem(big)) fail(`a FramePool root's events must use engine memory (-1): ${show([...big.mems])}`);
   if (big.grew > 16 << 20) {
-    fail(`the engine's memory grew ${big.grew} bytes under a root grown past 256 MiB: the window is not its own`);
+    fail(`the engine's memory grew ${big.grew} bytes under a sparse 300 MiB root map: FramePool must stay sparse`);
   }
 }
 
-// 6b. A root that maps 16 KiB at `at` and writes what the map returned.
-const mapSrc = (at) => String.raw`memory 16
+// 6b. A root that maps `len` bytes at `at` and writes what the map returned.
+// Under FramePool (#3509), physical budget accounting charges actual mapped pages (matching Linux
+// mmap), so mapping 10 MiB against an 8 MiB grant fails with -ENOMEM on both oracle and coop,
+// while mapping a sparse 16 KiB page at 100 MiB under an 8 MiB grant succeeds on coop.
+const mapSrc = (at, len = 16384) => String.raw`memory 16
 data ro 40960 "stdout\x00\x00memory"
 func () -> (i64) {
 block 0 () {
@@ -506,7 +512,7 @@ block 0 () {
   vnl = i64.const 6
   vas = self.resolve vnp vnl
   voff = i64.const ${at}
-  vlen = i64.const 16384
+  vlen = i64.const ${len}
   vprot = i32.const 3
   vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   return vr
@@ -514,15 +520,20 @@ block 0 () {
 }
 export 0 func "_start" 0
 `;
-const mapGuest = parse(mapSrc(100 << 20));
-ex.temen_set_mem_grant(BigInt(64 << 20));
+const mapGuest = parse(mapSrc(1 << 20, 10 << 20));
+const sparseHiGuest = parse(mapSrc(100 << 20, 16384));
+ex.temen_set_mem_grant(BigInt(8 << 20));
 const cappedWant = oracle(mapGuest);
 const capped = await coop(mapGuest, COOP_LEAF_ROOT);
+const sparseUnderGrant = await coop(sparseHiGuest, COOP_LEAF_ROOT);
 ex.temen_set_mem_grant(0n);
 const freed = await coop(mapGuest, COOP_LEAF_ROOT);
-if (cappedWant.out !== -12n) fail(`the oracle must refuse a map past a 64 MiB grant with -ENOMEM: ${cappedWant.out}`);
+if (cappedWant.out !== -12n) fail(`the oracle must refuse a 10 MiB map past an 8 MiB grant with -ENOMEM: ${cappedWant.out}`);
 if (capped.opened !== 0 || !same(capped, cappedWant)) {
-  fail(`a map past a 64 MiB grant: ${show(capped.got)}, oracle ${show(cappedWant)}`);
+  fail(`a 10 MiB map past an 8 MiB grant: ${show(capped.got)}, oracle ${show(cappedWant)}`);
+}
+if (sparseUnderGrant.opened !== 0 || sparseUnderGrant.got?.out !== 0n) {
+  fail(`a sparse 16 KiB map at 100 MiB under an 8 MiB grant must succeed on FramePool: ${show(sparseUnderGrant.got)}`);
 }
 if (freed.opened !== 0 || freed.got?.out !== 0n) {
   fail(`under the default grant the same map must succeed: ${show(freed.got)}`);
@@ -607,11 +618,74 @@ if (pagedOpened !== 0) {
     fail(`a page-checked child past 240 MiB: ${show(pagedGot)} (returned ${pagedReturned}), oracle ${show(pagedWant)}`);
   }
 }
+
+// 6f. #3509: a root mapping a SharedRegion at two guest VAs (dual-offset alias) runs on emitted
+// wasm-JIT over the shared FramePool (no longer blocked by Region::Foreign on the threads build).
+const SHARED_REGION_ROOT_SRC = String.raw`memory 18
+data ro 40960 "stdout\x00\x00memory"
+func () -> (i64) {
+block 0 () {
+  vseed = i64.const 12345
+  vr = call 1 (vseed)
+  vsl = i64.const 34816
+  i64.store vsl vr
+  vnp = i64.const 40960
+  vnl = i64.const 6
+  vout = self.resolve vnp vnl
+  vlen8 = i64.const 8
+  vw = call.cap 0 1 (i64, i64) -> (i64) vout (vsl, vlen8)
+  return vr
+  }
+}
+func (i64) -> (i64) {
+block 0 (vval: i64) {
+  vok = call 2 ()
+  va = i64.const 65536
+  vb = i64.const 131072
+  i64.store va vval
+  vld = i64.load vb
+  vsum = i64.add vval vld
+  vout = i64.add vsum vok
+  return vout
+  }
+}
+func () -> (i64) {
+block 0 () {
+  vnp = i64.const 40968
+  vnl = i64.const 6
+  vas = self.resolve vnp vnl
+  vrlen = i64.const 65536
+  vrh = call.cap 3 4 (i64) -> (i32) vas (vrlen)
+  vro = i64.const 0
+  vprot = i32.const 3
+  va = i64.const 65536
+  vb = i64.const 131072
+  vm0 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vrh (va, vro, vrlen, vprot)
+  vm1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vrh (vb, vro, vrlen, vprot)
+  vok = i64.add vm0 vm1
+  return vok
+  }
+}
+export 0 func "_start" 0
+`;
+const srGuest = parse(SHARED_REGION_ROOT_SRC);
+const srWant = oracle(srGuest);
+const sr = await coop(srGuest, COOP_LEAF_ROOT);
+if (srWant.status !== 0 || srWant.out !== 24690n) {
+  fail(`SharedRegion root oracle sanity: ${show(srWant)}`);
+}
+if (sr.opened !== 0) {
+  fail(`SharedRegion root must open: ${sr.opened}`);
+} else {
+  if (!same(sr, srWant)) fail(`SharedRegion root: ${show(sr.got)}, oracle ${show(srWant)}`);
+  if (sr.tierups < 1) fail(`SharedRegion root must execute on emitted wasm-JIT: tierups=${sr.tierups}`);
+  if (!engineMem(sr)) fail(`SharedRegion root must use FramePool engine memory (-1): ${show([...sr.mems])}`);
+}
 ex.temen_coop_reset_hotness();
 
 if (process.exitCode) process.exit(process.exitCode);
 console.log(`${growOk()}; a child image tiers up as program `
   + `${show([...new Set(childPrograms)])} over memories ${show([...new Set(childMems)])}; `
-  + `a root grown past 256 MiB in a memory of its own (the engine's grew ${big.grew} bytes), a map past a `
-  + `64 MiB grant refused (${capped.got?.out}), a 4 GiB window refused, and a page-checked child `
-  + `grown past 240 MiB (a ${pagedTable}-byte page-state table)`);
+  + `a root grown past 256 MiB via sparse FramePool (the engine's grew ${big.grew} bytes), a 10 MiB map past an `
+  + `8 MiB grant refused (${capped.got?.out}), a 4 GiB window refused, a page-checked child `
+  + `grown past 240 MiB (a ${pagedTable}-byte page-state table), and a SharedRegion root tiered up (${sr.tierups} tier-up(s))`);

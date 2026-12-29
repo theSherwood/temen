@@ -1262,8 +1262,13 @@ block 2 (vpid: i64) {
             root: ProgramEmit::default(),
             leaf: Some(Arc::new(|_| true)),
             modules: Some(Arc::new(|o| {
+                let host = temen_wasm_jit::BounceHost {
+                    parks: true,
+                    non_bounceable_imports: temen_posix::NON_BOUNCEABLE_IMPORTS,
+                    ..Default::default()
+                };
                 let (_, emit) =
-                    temen_wasm_jit::compile_module_tierup_live(o.image, true, None, true).ok()?;
+                    temen_wasm_jit::compile_module_tierup_live(o.image, true, None, host).ok()?;
                 emit.contains(&true).then(|| ProgramEmit {
                     eligible: emit.into(),
                     page_checked: false,

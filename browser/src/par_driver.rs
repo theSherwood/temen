@@ -1560,21 +1560,18 @@ fn child_window(size_log2: u8) -> Option<std::sync::Arc<temen_mem::Region>> {
     foreign_mem::mint(&header, size, maximum).map(std::sync::Arc::new)
 }
 
-/// A pump root's window (#1414 5d), `initial` bytes to start with: on the threads build a
-/// `WebAssembly.Memory` of its own ([`WindowHeader`], with a spill stack for a collecting guest's
-/// emitted frames, then the window, growable to the run's grant), so the run's growth never grows
-/// the engine's memory, and its memory goes back once the run ends. `None` when the agent cannot
-/// make one, or the window cannot fit one: the open fails cleanly. The plain build has no memories
-/// of its own, so its root's window grows in the engine's memory, as everywhere natively.
+/// A pump root's window (`#1414 5d`, `#3446`, `#3509`, `#1752`), `initial` bytes to start with: on
+/// `wasm32` (both plain and threads builds) backed by a domain-local `FramePool`
+/// (`Region::sparse_paged`) inside the engine's linear memory (`SharedArrayBuffer` on the threads
+/// build), so roots get sparse lazy physical frames, O(1) frame recycling on `vm_unmap`, fallible
+/// `-ENOMEM` on host OOM, and full SoftMMU `SharedRegion` aliasing without minting a separate
+/// `WebAssembly.Memory`. Rejects declared windows `>= 4 GiB` (`WASM32_MAX`) cleanly.
 pub(crate) fn root_window(initial: u64) -> Option<std::sync::Arc<temen_mem::Region>> {
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    #[cfg(target_arch = "wasm32")]
     {
-        let maximum = mem_grant().max(initial);
-        let header = WindowHeader::new(maximum, true);
-        foreign_mem::mint(&header, initial, maximum).map(std::sync::Arc::new)
-    }
-    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    {
+        if initial >= temen_mem::wasm_foreign::WASM32_MAX {
+            return None;
+        }
         let reserved = (1u64 << temen_ir::DEFAULT_RESERVED_LOG2).max(initial);
         temen_mem::Region::sparse_paged(reserved, temen_mem::host_page_size())
             .map(std::sync::Arc::new)
@@ -1834,29 +1831,19 @@ pub extern "C" fn temen_x2_open(
     // memory, whether or not the run's own program has regions (#1414 ED-2).
     if tierup != 0 || codegen {
         if cfg.external_region.is_none() {
-            if is_posix {
-                // #2376: POSIX roots (nimony, bash, shell) grow via `vm_map` past their declared
-                // memory size; mint a growable foreign `WebAssembly.Memory` (with `DETACHED_CONTEXTS`
-                // contexts) instead of a fixed-size buffer in engine memory.
-                let Some(win) = child_window(win_log2) else {
-                    if let Some((posix, token)) = nim_done.take() {
-                        let _ = nimony::finish(nimony::NimSession::new(posix, token));
-                    }
-                    return PbOutcome::refused(STATUS_UNSUPPORTED).report();
-                };
-                cfg.external_region = Some(win);
-            } else {
-                let page = temen_mem::host_page_size();
-                let reserved = (1u64
-                    << cfg
-                        .reserved_size_log2
-                        .unwrap_or(temen_ir::default_reserved_log2()))
-                .max(1u64 << win_log2);
-                let Some(pool) = temen_mem::Region::sparse_paged(reserved, page) else {
-                    return PbOutcome::refused(STATUS_UNSUPPORTED).report();
-                };
-                cfg.external_region = Some(std::sync::Arc::new(pool));
-            }
+            let page = temen_mem::host_page_size();
+            let reserved = (1u64
+                << cfg
+                    .reserved_size_log2
+                    .unwrap_or(temen_ir::default_reserved_log2()))
+            .max(1u64 << win_log2);
+            let Some(pool) = temen_mem::Region::sparse_paged(reserved, page) else {
+                if let Some((posix, token)) = nim_done.take() {
+                    let _ = nimony::finish(nimony::NimSession::new(posix, token));
+                }
+                return PbOutcome::refused(STATUS_UNSUPPORTED).report();
+            };
+            cfg.external_region = Some(std::sync::Arc::new(pool));
         }
         let table_log2 = if can_emit_root && shimmable {
             let t = tierup_table_log2(m.funcs.len());

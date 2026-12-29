@@ -2418,6 +2418,29 @@ impl Posix {
     }
 }
 
+/// Import names whose execution rewrites the caller's stack or process image (`fork`/`vfork`/
+/// `execve`/`execv`/`execvp`, in bare, `posix.`, and `__px_` spellings) and therefore cannot run
+/// inside a synchronous cross-tier bounce beneath an emitted wasm-JIT frame (`#2376`, `#3510`).
+/// Pass this into `temen_wasm_jit::BounceHost::non_bounceable_imports` whenever a run binds the
+/// POSIX personality.
+pub const NON_BOUNCEABLE_IMPORTS: &[&str] = &[
+    "fork",
+    "vfork",
+    "execve",
+    "execv",
+    "execvp",
+    "posix.fork",
+    "posix.vfork",
+    "posix.execve",
+    "posix.execv",
+    "posix.execvp",
+    "__px_fork",
+    "__px_vfork",
+    "__px_execve",
+    "__px_execv",
+    "__px_execvp",
+];
+
 /// A program's import of this personality **by its own name** — `__px_<op>`, exactly as
 /// [`cap_vtable`] publishes it — to the capability + op that serves it. This is the one spelling a
 /// program's POSIX imports take whatever compiled it (#1668): a chibicc command and a nimony program

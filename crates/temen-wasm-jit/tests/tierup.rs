@@ -877,9 +877,10 @@ fn the_live_emit_widens_but_keeps_its_own_dispatch() {
     let (_, local) = compile_module_tierup(&m, false).expect("local tier-up emit");
     let (_, b2) =
         compile_module_tierup_b2(&m, false, 10, BounceHost::default()).expect("B2 tier-up emit");
-    let (_, live) = compile_module_tierup_live(&m, false, None, false).expect("live tier-up emit");
-    let (_, paged) =
-        compile_module_tierup_live(&m, false, Some(12), false).expect("paged live emit");
+    let (_, live) =
+        compile_module_tierup_live(&m, false, None, BounceHost::default()).expect("live tier-up");
+    let (_, paged) = compile_module_tierup_live(&m, false, Some(12), BounceHost::default())
+        .expect("paged live emit");
     assert_eq!(
         local,
         vec![false, false, false, false],
@@ -898,7 +899,8 @@ fn the_live_emit_widens_but_keeps_its_own_dispatch() {
     assert_eq!(paged, live, "paged, the same set");
     // The #1370 gate holds too: a callee a bounce cannot complete is no cross-tier leaf.
     let (_, futex) =
-        compile_module_tierup_live(&build(FUTEX_CALLEE), false, None, false).expect("live emit");
+        compile_module_tierup_live(&build(FUTEX_CALLEE), false, None, BounceHost::default())
+            .expect("live emit");
     assert_eq!(
         futex,
         vec![false, false, false],
@@ -1206,16 +1208,17 @@ fn an_indirect_caller_is_gated_only_when_the_module_has_an_unserviceable_op() {
     );
 }
 
-/// #2376 — `fork`/`execve`/`setjmp`/`longjmp`/`self.exec_module`/`self.clone_caller` rewrite the
-/// call stack or process image beneath a cross-tier bounce, so `bounce_serviceable` must refuse
-/// them and cascade their callers off even when `host.parks = true`, while keeping pure siblings
-/// emitted.
+/// #2376 / #3510 — host-declared `non_bounceable_imports` (e.g. a personality's fork/exec)
+/// rewrite the call stack or process image beneath a cross-tier bounce, so `bounce_serviceable`
+/// refuses them and cascades their callers off even when `host.parks = true`, while keeping pure
+/// siblings emitted. With `non_bounceable_imports = &[]` (the default), core `temen-wasm-jit`
+/// stays personality-agnostic and does not inspect import names by POSIX convention.
 #[test]
 fn bounce_serviceable_refuses_stack_and_image_rewriters() {
     let src = r#"
 memory 16
-import 0 "__px_fork" (i64) -> (i64)
-import 1 "__px_execve" (i64, i64, i64) -> (i64)
+import 0 "__custom_clone" (i64) -> (i64)
+import 1 "__custom_replace" (i64, i64, i64) -> (i64)
 
 func (i64) -> (i64) {
 block 0 (v0: i64) {
@@ -1246,15 +1249,38 @@ block 0 (v0: i64) {
 "#;
     let mut m = build(src);
     temen_wasm_jit::outline_cap_calls(&mut m);
-    let (_, emitted) = temen_wasm_jit::compile_module_tierup_live(&m, false, None, true)
-        .expect("tierup_live emit");
+    let host = BounceHost {
+        parks: true,
+        non_bounceable_imports: &["__custom_clone", "__custom_replace"],
+        ..BounceHost::default()
+    };
+    let (_, emitted) =
+        temen_wasm_jit::compile_module_tierup_live(&m, false, None, host).expect("tierup_live");
     assert!(
         !emitted[0] && !emitted[1] && !emitted[2],
-        "fork/execve callers must cascade off even with parks=true: {emitted:?}"
+        "non_bounceable_imports callers must cascade off even with parks=true: {emitted:?}"
     );
     assert!(
         emitted[3],
         "pure sibling function must still emit: {emitted:?}"
+    );
+
+    // Without `non_bounceable_imports`, `temen-wasm-jit` must not hardcode POSIX import names.
+    let posix_named = src
+        .replace("__custom_clone", "__px_fork")
+        .replace("__custom_replace", "__px_execve");
+    let mut m_posix = build(&posix_named);
+    temen_wasm_jit::outline_cap_calls(&mut m_posix);
+    let default_parks = BounceHost {
+        parks: true,
+        ..BounceHost::default()
+    };
+    let (_, emitted_default) =
+        temen_wasm_jit::compile_module_tierup_live(&m_posix, false, None, default_parks)
+            .expect("default parks emit");
+    assert!(
+        emitted_default[0] && emitted_default[1] && emitted_default[2] && emitted_default[3],
+        "core temen-wasm-jit must not hardcode POSIX import names when non_bounceable_imports is empty: {emitted_default:?}"
     );
 }
 

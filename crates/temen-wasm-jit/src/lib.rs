@@ -1410,6 +1410,11 @@ pub struct BounceHost {
     /// synchronously inside a bounce without parking on a server domain. Defaults to `false`
     /// (fail-closed: assumes a `GUEST_IMPL_BASE..` call may reach a live server).
     pub sync_only_ifaces: bool,
+    /// `#3510` — host-supplied import names whose implementation rewrites the caller's stack or
+    /// process image and therefore cannot run inside a synchronous `call_interp` bounce beneath an
+    /// emitted wasm frame. Kept generic here so `temen-wasm-jit` stays personality-agnostic; POSIX
+    /// embedders pass `temen_posix::NON_BOUNCEABLE_IMPORTS`.
+    pub non_bounceable_imports: &'static [&'static str],
 }
 
 /// Per function: can a cross-tier bounce *into* it be completed by the nested drive that services
@@ -1481,7 +1486,8 @@ fn bounce_serviceable(m: &Module, host: BounceHost) -> Vec<bool> {
     // bounce into `gc.roots` scans them (`CoopRun::bounce`'s `spill`) and that seed drops.
     let _ = host.spill;
     let refused = |f: &Func| {
-        serves_or_calls_a_server(f, !host.sync_only_ifaces) || rewrites_stack_or_image(m, f)
+        serves_or_calls_a_server(f, !host.sync_only_ifaces)
+            || rewrites_stack_or_image(m, f, host.non_bounceable_imports)
     };
     let schedules =
         |f: &Func| f.uses_threads() || f.uses_futex() || starts_or_joins(f) || resumes_blocking(f);
@@ -1500,12 +1506,12 @@ fn bounce_serviceable(m: &Module, host: BounceHost) -> Vec<bool> {
     .collect()
 }
 
-/// #2376 — whether `f` rewrites the call stack or process image in a way an emitted wasm frame
-/// beneath `call_interp` cannot survive: `setjmp`/`longjmp` (cannot unwind through emitted wasm
-/// frames), `self.clone_caller` / `self.exec_module`, or POSIX `fork`/`vfork`/`execve` imports
-/// (cloning or replacing `world.image` inside a bounce would leave an emitted caller running over
-/// a truncated stack or a defunct image).
-fn rewrites_stack_or_image(m: &Module, f: &Func) -> bool {
+/// #2376 / #3510 — whether `f` rewrites the call stack or process image in a way an emitted wasm
+/// frame beneath `call_interp` cannot survive: `setjmp`/`longjmp` (cannot unwind through emitted
+/// wasm frames), core `self.clone_caller` / `self.exec_module`, or any host-declared
+/// `non_bounceable_imports` (cloning or replacing `world.image` inside a bounce would leave an
+/// emitted caller running over a truncated stack or a defunct image).
+fn rewrites_stack_or_image(m: &Module, f: &Func, non_bounceable_imports: &[&str]) -> bool {
     if f.uses_setjmp() {
         return true;
     }
@@ -1518,14 +1524,12 @@ fn rewrites_stack_or_image(m: &Module, f: &Func) -> bool {
                     temen_ir::self_op::CLONE_CALLER | temen_ir::self_op::EXEC_MODULE
                 )
         }
-        Inst::CallImport { import, .. } => m.imports.get(*import as usize).is_some_and(|imp| {
-            let bare = imp
-                .name
-                .strip_prefix("posix.")
-                .or_else(|| imp.name.strip_prefix("__px_"))
-                .unwrap_or(&imp.name);
-            matches!(bare, "fork" | "vfork" | "execve" | "execv" | "execvp")
-        }),
+        Inst::CallImport { import, .. } => {
+            !non_bounceable_imports.is_empty()
+                && m.imports
+                    .get(*import as usize)
+                    .is_some_and(|imp| non_bounceable_imports.contains(&imp.name.as_str()))
+        }
         _ => false,
     })
 }
@@ -2696,13 +2700,8 @@ pub fn compile_module_tierup_live(
     m: &Module,
     shared_memory: bool,
     page_log2: Option<u8>,
-    parks: bool,
+    host: BounceHost,
 ) -> Result<(Vec<u8>, Vec<bool>), Error> {
-    let host = BounceHost {
-        spill: false,
-        parks,
-        sync_only_ifaces: false,
-    };
     compile_module_tierup_inner(
         m,
         shared_memory,
