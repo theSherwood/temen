@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**319 exports** in 38 families — 288 referenced from JS, 31 referenced by nothing, 69 behind a `cfg`.
+**322 exports** in 38 families — 292 referenced from JS, 30 referenced by nothing, 69 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -12,7 +12,7 @@
 | `bash` | 7 | 7 | 0 |
 | `callprof` | 4 | 4 | 4 |
 | `compat` | 1 | 1 | 0 |
-| `coop` | 79 | 72 | 0 |
+| `coop` | 79 | 73 | 0 |
 | `dap` | 8 | 8 | 0 |
 | `dealloc` | 1 | 1 | 0 |
 | `durable` | 4 | 4 | 0 |
@@ -26,9 +26,9 @@
 | `module` | 3 | 0 | 0 |
 | `nim` | 6 | 6 | 0 |
 | `notes` | 2 | 2 | 0 |
-| `onramp` | 29 | 28 | 0 |
+| `onramp` | 31 | 30 | 0 |
 | `par` | 22 | 22 | 18 |
-| `parse` | 3 | 3 | 0 |
+| `parse` | 4 | 4 | 0 |
 | `pg` | 9 | 9 | 0 |
 | `plan` | 5 | 5 | 0 |
 | `prep` | 1 | 1 | 0 |
@@ -172,7 +172,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_tierup_win_len` — *unreferenced*
 - `temen_coop_tierup_win_ptr`
 - `temen_coop_tls`
-- `temen_coop_value` — *unreferenced*
+- `temen_coop_value`
 - `temen_coop_wasm_len`
 - `temen_coop_wasm_ptr`
 - `temen_coop_win_len`
@@ -282,7 +282,9 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_onramp_stage_budget`
 - `temen_onramp_stage_clear`
 - `temen_onramp_stage_js_cap`
+- `temen_onramp_stage_memory_log2`
 - `temen_onramp_stage_module`
+- `temen_onramp_stage_pic_lib`
 - `temen_onramp_thaw`
 - `temen_onramp_timeline_begin_tick`
 - `temen_onramp_timeline_close`
@@ -330,6 +332,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_parse`
 - `temen_parse_len`
 - `temen_parse_ptr`
+- `temen_parse_unit`
 
 ### `pg`
 

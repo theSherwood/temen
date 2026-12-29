@@ -1305,15 +1305,34 @@ struct OnrampRuntime {
     vm_fs: Option<temen_fs::MemFsHandle>,
 }
 
+/// Root executable shape for [`grant_onramp_caps_runtime_target`] (Invariant 15: one powerbox
+/// grant path shared by standalone verified modules and Stage 4 PIC [`temen_runtime::LinkedProgram`]
+/// roots, `#3515`).
+enum RootTarget<'a> {
+    Standalone(&'a temen_ir::Module, &'a temen_runtime::Engine),
+    Linked(&'a temen_runtime::LinkedProgram),
+}
+
 /// Build a `temen-runtime` [`RunConfig`] for the on-ramp powerbox: the §3e prefix
 /// (`stdout`, `stdin`, `exit`, `memory`/`addrspace`, conditional `stderr`), conditional §22 `jit`,
 /// conditional `vm_fs`, graphical/fs [`OnrampCaps`], conditional `instantiator`/`budget`/`child`,
 /// optional host-completed declared caps (`DeclaredCapHub`), staged JS caps, and staged child
-/// modules. Pre-validates manifest imports via [`temen_runtime::validate_imports`] and publishes
-/// `last_notes` on refusal.
+/// modules (standalone or Stage 4 PIC [`temen_runtime::LinkedProgram`]). Pre-validates manifest
+/// imports via [`temen_runtime::validate_imports`] / [`temen_runtime::validate_linked_imports`]
+/// and publishes `last_notes` on refusal.
 fn grant_onramp_caps_runtime(
     m: &temen_ir::Module,
     eng: &temen_runtime::Engine,
+    stdin: &[u8],
+    fs: Option<(String, Vec<u8>)>,
+    declared: Option<(&[String], &std::sync::Arc<temen_runtime::DeclaredCapHub>)>,
+    staged: &Staged,
+) -> Result<OnrampRuntime, i32> {
+    grant_onramp_caps_runtime_target(RootTarget::Standalone(m, eng), stdin, fs, declared, staged)
+}
+
+fn grant_onramp_caps_runtime_target(
+    target: RootTarget<'_>,
     stdin: &[u8],
     fs: Option<(String, Vec<u8>)>,
     declared: Option<(&[String], &std::sync::Arc<temen_runtime::DeclaredCapHub>)>,
@@ -1325,7 +1344,29 @@ fn grant_onramp_caps_runtime(
     router
         .with_fallback(std::sync::Arc::clone(&pb) as std::sync::Arc<dyn temen_runtime::CapHandler>);
 
-    let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+    let (mem_log2, imports, spawns_detached, embedded_child) = match target {
+        RootTarget::Standalone(m, _) => (
+            m.memory.map(|mc| mc.size_log2),
+            m.imports.as_slice(),
+            temen_ir::spawns_detached(m),
+            temen_ir::child_image(m),
+        ),
+        RootTarget::Linked(prog) => (
+            prog.memory_size_log2(),
+            prog.merged_imports(),
+            prog.merged_imports()
+                .iter()
+                .any(|im| im.name == "instantiator")
+                || !staged.children.is_empty()
+                || !staged.linked_children.is_empty(),
+            None,
+        ),
+    };
+    let eff_log2 = match (mem_log2, staged.memory_size_log2) {
+        (Some(d), Some(o)) => Some(d.max(o)),
+        (d, o) => d.or(o),
+    };
+    let win = eff_log2.map_or(0, |l| 1u64 << l);
     let mut grants: Vec<temen_runtime::InitialGrant> = vec![
         temen_runtime::InitialGrant {
             name: "stdout".to_string(),
@@ -1365,7 +1406,7 @@ fn grant_onramp_caps_runtime(
     ];
     let grant_aliases: Vec<(String, String)> = Vec::new();
 
-    if m.imports.iter().any(|im| im.name == "stderr") {
+    if imports.iter().any(|im| im.name == "stderr") {
         grants.push(temen_runtime::InitialGrant {
             name: "stderr".to_string(),
             kind: temen_runtime::GrantKind::Host {
@@ -1374,7 +1415,7 @@ fn grant_onramp_caps_runtime(
             },
         });
     }
-    if m.imports.iter().any(|im| im.name.starts_with("vm_jit_")) {
+    if imports.iter().any(|im| im.name.starts_with("vm_jit_")) {
         grants.push(temen_runtime::InitialGrant {
             name: "jit".to_string(),
             kind: temen_runtime::GrantKind::Jit(
@@ -1383,7 +1424,7 @@ fn grant_onramp_caps_runtime(
             ),
         });
     }
-    let vm_fs = if m.imports.iter().any(|im| im.name == "vm_fs") {
+    let vm_fs = if imports.iter().any(|im| im.name == "vm_fs") {
         let memfs = temen_fs::MemFsHandle::new(false);
         router.route_handle(
             temen_ir::cap_id::GUEST_IMPL_BASE,
@@ -1423,7 +1464,7 @@ fn grant_onramp_caps_runtime(
                 }),
             });
         }
-        if temen_ir::spawns_detached(m) {
+        if spawns_detached {
             if !has_budget {
                 grants.push(temen_runtime::InitialGrant {
                     name: "budget".to_string(),
@@ -1437,7 +1478,7 @@ fn grant_onramp_caps_runtime(
                 name: "freeze_authority".to_string(),
                 kind: temen_runtime::GrantKind::FreezeAuthority,
             });
-            if let Some(Ok(child_mod)) = temen_ir::child_image(m) {
+            if let Some(Ok(child_mod)) = embedded_child {
                 if let Ok(child_eng) = temen_runtime::compile_bytecode(&child_mod) {
                     grants.push(temen_runtime::InitialGrant {
                         name: "child".to_string(),
@@ -1479,20 +1520,43 @@ fn grant_onramp_caps_runtime(
             });
         }
     }
+    for (name, prog) in &staged.linked_children {
+        grants.push(temen_runtime::InitialGrant {
+            name: name.clone(),
+            kind: temen_runtime::GrantKind::LinkedProgram(std::sync::Arc::clone(prog)),
+        });
+    }
+    // Mirror `temen-run`'s unconditional `stderr` grant for orchestrator roots that stage child
+    // modules (e.g. a system runner forwarding `stderr` to a child vat whose libc imports it),
+    // placed after the standard grants so single-module handle indices and import probes stay
+    // unchanged.
+    if (!staged.children.is_empty() || !staged.linked_children.is_empty())
+        && !grants.iter().any(|g| g.name == "stderr")
+    {
+        grants.push(temen_runtime::InitialGrant {
+            name: "stderr".to_string(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::STREAM,
+                inner_handle: temen_runtime::STD_HANDLE_STDERR,
+            },
+        });
+    }
 
     let mut cfg = temen_runtime::RunConfig {
         caps: std::sync::Arc::new(router),
         initial_grants: grants,
         grant_aliases,
-        reserved_size_log2: m
-            .memory
-            .map(|mc| temen_ir::window_reserved_log2(mc.size_log2)),
+        reserved_size_log2: mem_log2.map(temen_ir::window_reserved_log2),
         declared_caps,
         ..run_config(DEFAULT_FUEL)
     };
     pb.attach_domain_control(&mut cfg);
 
-    if let Err(missing) = temen_runtime::validate_imports(eng, &cfg) {
+    let import_check = match target {
+        RootTarget::Standalone(_, eng) => temen_runtime::validate_imports(eng, &cfg),
+        RootTarget::Linked(prog) => temen_runtime::validate_linked_imports(prog, &cfg),
+    };
+    if let Err(missing) = import_check {
         set_last_notes(vec![format!(
             "refused the run: no grant satisfies its import `{missing}`"
         )]);
@@ -4941,6 +5005,12 @@ struct Staged {
     /// `//// child: NAME.c` programs ([`temen_link_child_libs`]), or an embedder's child images
     /// ([`temen_onramp_stage_module`]).
     children: Vec<(String, temen_ir::Module)>,
+    /// #3515 — compile-once Stage 4 PIC shared libraries (`.temeno` units staged via
+    /// [`temen_onramp_stage_pic_lib`]), dynamically linked into PIC root and child modules.
+    pic_libs: Vec<temen_runtime::CompiledLibrary>,
+    /// #3515 — Stage 4 PIC child programs dynamically linked against [`Self::pic_libs`],
+    /// granted via [`temen_runtime::GrantKind::LinkedProgram`].
+    linked_children: Vec<(String, std::sync::Arc<temen_runtime::LinkedProgram>)>,
     /// #2579 — the `"budget"` a spawn pays from, as `[fuel, mem, spawn]` ceilings
     /// ([`temen_onramp_stage_budget`]). Without one, a guest that spawns detached gets one window
     /// of `mem` ([`Host::grant_detached_spawn_caps`]).
@@ -4948,10 +5018,86 @@ struct Staged {
     /// #2579 — JS capabilities, answered inside the call ([`temen_onramp_stage_js_cap`]); slot `i`
     /// is the `i`-th.
     js: Vec<String>,
+    /// #3515 — optional virtual window size override (`RunConfig::memory_size_log2`), staged via
+    /// [`temen_onramp_stage_memory_log2`] for root guests that map shared regions above their
+    /// declared `memory` size (zero eager allocation on `Region::Sparse`).
+    memory_size_log2: Option<u8>,
 }
 
 thread_local! {
     static STAGED: std::cell::RefCell<Staged> = std::cell::RefCell::new(Staged::default());
+    /// #3515 — compile-once cache of Stage 4 PIC `.temeno` libraries keyed by BLAKE3 wire digest,
+    /// so shared libraries decode and compile to bytecode once across child vats and repeat opens.
+    static PIC_LIB_CACHE: std::cell::RefCell<
+        std::collections::HashMap<[u8; 32], temen_runtime::CompiledLibrary>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Compile a Stage 4 PIC wire unit (`.temeno` or PIC `.temen`) to bytecode once, caching by
+/// wire digest (`#3515`).
+fn compile_pic_lib_cached(bytes: &[u8]) -> Result<temen_runtime::CompiledLibrary, i32> {
+    let digest = temen_encode::digest256(bytes);
+    if let Some(cached) = PIC_LIB_CACHE.with(|c| c.borrow().get(&digest).cloned()) {
+        return Ok(cached);
+    }
+    let compiled = temen_runtime::compile_library_from_wire_bytecode(std::sync::Arc::from(bytes))
+        .map_err(|e| match e {
+        temen_runtime::BuildError::Decode(_) => STATUS_DECODE_ERR,
+        _ => STATUS_VERIFY_ERR,
+    })?;
+    PIC_LIB_CACHE.with(|c| {
+        c.borrow_mut().insert(digest, compiled.clone());
+    });
+    Ok(compiled)
+}
+
+/// Dynamically link a Stage 4 PIC program unit against the transitive subset of `available`
+/// compile-once libraries that satisfy its symbol dependencies (`#3515`).
+/// When `entry_by_name` is true (root open), resolves `_start` if exported and otherwise enters
+/// `(lib 0, func 0)`; when false (staged §14 child), enters `(lib 0, func 0)` directly.
+fn select_and_link_pic(
+    prog_bytes: &[u8],
+    available: &[temen_runtime::CompiledLibrary],
+    entry_by_name: bool,
+) -> Result<temen_runtime::LinkedProgram, i32> {
+    let prog_lib = compile_pic_lib_cached(prog_bytes)?;
+    let (mut provided, mut pending) = prog_lib.symbol_summary();
+    pending.retain(|s| !provided.contains(s));
+
+    let summaries: Vec<_> = available.iter().map(|l| l.symbol_summary()).collect();
+    let mut picked = vec![false; available.len()];
+    let mut selected = vec![prog_lib];
+    loop {
+        let mut progress = false;
+        for (i, (exports, needed)) in summaries.iter().enumerate() {
+            if picked[i] {
+                continue;
+            }
+            if pending.iter().any(|sym| exports.contains(sym)) {
+                picked[i] = true;
+                selected.push(available[i].clone());
+                for sym in exports {
+                    provided.insert(sym.clone());
+                }
+                for sym in needed {
+                    if !provided.contains(sym) {
+                        pending.insert(sym.clone());
+                    }
+                }
+                pending.retain(|s| !provided.contains(s));
+                progress = true;
+            }
+        }
+        if !progress || pending.is_empty() {
+            break;
+        }
+    }
+    let entry_sym = if entry_by_name {
+        selected[0].export_func("_start").map(|_| "_start")
+    } else {
+        None
+    };
+    temen_runtime::link_libraries(&selected, entry_sym).map_err(|_| STATUS_VERIFY_ERR)
 }
 
 /// Take what is staged for this open, leaving nothing for the next.
@@ -4966,10 +5112,38 @@ pub fn stage_child_program(name: &str, module: temen_ir::Module) {
     STAGED.with(|s| s.borrow_mut().children.push((name.to_string(), module)));
 }
 
-/// #2579 — stage the encoded module at `[mod_ptr, mod_len)` for the next on-ramp open on this
-/// thread, which grants it as a `Module` named `[name_ptr, name_len)`: a child image the guest spawns
-/// by name, as a native host's `grant_module` + `register_cap_name` give it. Returns `0`, or a
-/// negative `STATUS_*` for a name that is not UTF-8 or a module that does not decode or verify.
+/// #3515 — stage a compile-once Stage 4 PIC shared library (`.temeno` wire bytes at
+/// `[wire_ptr, wire_len)`) for the next on-ramp open on this thread. Libraries are cached by wire
+/// digest so shared `.temeno` units compile once across all PIC root and child modules in a run.
+/// Stage libraries before calling [`temen_onramp_stage_module`] or [`temen_coop_open`].
+/// Returns `0`, or a negative `STATUS_*` on decode/verify error.
+#[no_mangle]
+pub extern "C" fn temen_onramp_stage_pic_lib(wire_ptr: *const u8, wire_len: usize) -> i32 {
+    let bytes = link_slice(wire_ptr, wire_len);
+    match compile_pic_lib_cached(bytes) {
+        Ok(lib) => {
+            STAGED.with(|s| s.borrow_mut().pic_libs.push(lib));
+            0
+        }
+        Err(status) => -status,
+    }
+}
+
+fn module_needs_pic_lib(m: &temen_ir::Module, pic_libs: &[temen_runtime::CompiledLibrary]) -> bool {
+    !pic_libs.is_empty()
+        && m.imports.iter().any(|im| {
+            matches!(im.shape, temen_ir::ImportShape::Func(_))
+                && pic_libs.iter().any(|l| l.export_func(&im.name).is_some())
+        })
+}
+
+/// #2579, #3515 — stage the encoded module at `[mod_ptr, mod_len)` for the next on-ramp open on
+/// this thread, which grants it as a `Module` (or Stage 4 PIC `LinkedProgram` when it is an object
+/// unit or links against libraries staged via [`temen_onramp_stage_pic_lib`]) named
+/// `[name_ptr, name_len)`: a child image the guest spawns by name, as a native host's
+/// `grant_module` / `grant_linked_program` + `register_cap_name` give it. Returns `0`, or a
+/// negative `STATUS_*` for a name that is not UTF-8 or a module that does not decode, verify, or
+/// link.
 #[no_mangle]
 pub extern "C" fn temen_onramp_stage_module(
     name_ptr: *const u8,
@@ -4980,15 +5154,29 @@ pub extern "C" fn temen_onramp_stage_module(
     let Ok(name) = core::str::from_utf8(link_slice(name_ptr, name_len)) else {
         return -STATUS_DECODE_ERR;
     };
-    let Ok(m) = temen_encode::decode_module(link_slice(mod_ptr, mod_len)) else {
-        return -STATUS_DECODE_ERR;
-    };
-    // A host grants only modules the verifier passed (`Host::grant_module`).
-    if temen_verify::verify_module(&m).is_err() {
-        return -STATUS_VERIFY_ERR;
+    let bytes = link_slice(mod_ptr, mod_len);
+    let pic_libs = STAGED.with(|s| s.borrow().pic_libs.clone());
+    if !temen_encode::is_object_wire(bytes) {
+        if let Ok(m) = temen_encode::decode_module(bytes) {
+            if !module_needs_pic_lib(&m, &pic_libs) && temen_verify::verify_module(&m).is_ok() {
+                stage_child_program(name, m);
+                return 0;
+            }
+        } else if pic_libs.is_empty() {
+            return -STATUS_DECODE_ERR;
+        }
     }
-    stage_child_program(name, m);
-    0
+    match select_and_link_pic(bytes, &pic_libs, false) {
+        Ok(linked) => {
+            STAGED.with(|s| {
+                s.borrow_mut()
+                    .linked_children
+                    .push((name.to_string(), std::sync::Arc::new(linked)));
+            });
+            0
+        }
+        Err(status) => -status,
+    }
 }
 
 /// #2579 — stage the `"budget"` the next on-ramp open on this thread grants: a node with these
@@ -4997,6 +5185,23 @@ pub extern "C" fn temen_onramp_stage_module(
 #[no_mangle]
 pub extern "C" fn temen_onramp_stage_budget(fuel: i64, mem: i64, spawn: i64) {
     STAGED.with(|s| s.borrow_mut().budget = Some([fuel, mem, spawn]));
+}
+
+/// #3515 — stage an optional virtual window size override (`RunConfig::memory_size_log2`) for the
+/// next cooperative on-ramp open on this thread. `log2 <= 0` clears the override; `1..=48` raises
+/// the root window ceiling to at least `1 << log2` (zero eager allocation under `COOP_NO_REGIONS`
+/// / `Region::Sparse`). Returns `0` on success or `-1` if out of range.
+#[no_mangle]
+pub extern "C" fn temen_onramp_stage_memory_log2(log2: i32) -> i32 {
+    if log2 <= 0 {
+        STAGED.with(|s| s.borrow_mut().memory_size_log2 = None);
+        return 0;
+    }
+    if log2 > 48 {
+        return -1;
+    }
+    STAGED.with(|s| s.borrow_mut().memory_size_log2 = Some(log2 as u8));
+    0
 }
 
 /// #2579 — stage the JS capability `[name_ptr, name_len)` (UTF-8) for the next on-ramp open on this
@@ -6408,8 +6613,7 @@ pub extern "C" fn temen_snapshot_len() -> usize {
 /// (which stage failed and why). Read the stash via [`temen_parse_ptr`] + [`temen_parse_len`] before
 /// the next call — this is the playground's front end, so rejects must come back as *messages*,
 /// not statuses.
-#[no_mangle]
-pub extern "C" fn temen_parse(src_ptr: *const u8, src_len: usize) -> i32 {
+fn parse_and_encode(src_ptr: *const u8, src_len: usize, as_unit: bool) -> i32 {
     let bytes: &[u8] = if src_ptr.is_null() || src_len == 0 {
         &[]
     } else {
@@ -6430,10 +6634,29 @@ pub extern "C" fn temen_parse(src_ptr: *const u8, src_len: usize) -> i32 {
         // `ParseError`'s Display already carries the "parse error: " prefix.
         Err(e) => return put(0, format!("{e}").into_bytes()),
     };
-    if let Err(e) = temen_verify::verify_module(&m) {
-        return put(0, format!("verify error: {e:?}").into_bytes());
+    if as_unit {
+        if let Err(e) = temen_verify::verify_link_unit_module(&m) {
+            return put(0, format!("verify error: {e:?}").into_bytes());
+        }
+        put(1, temen_encode::encode_unit(&m))
+    } else {
+        if let Err(e) = temen_verify::verify_module(&m) {
+            return put(0, format!("verify error: {e:?}").into_bytes());
+        }
+        put(1, temen_encode::encode_module(&m))
     }
-    put(1, temen_encode::encode_module(&m))
+}
+
+#[no_mangle]
+pub extern "C" fn temen_parse(src_ptr: *const u8, src_len: usize) -> i32 {
+    parse_and_encode(src_ptr, src_len, false)
+}
+
+/// Like [`temen_parse`], but verifies and encodes a Stage 4 PIC object-dialect link unit
+/// (`.temeno`) that may contain unlinked `data.self` / `call.sym` instructions (`#3515`).
+#[no_mangle]
+pub extern "C" fn temen_parse_unit(src_ptr: *const u8, src_len: usize) -> i32 {
+    parse_and_encode(src_ptr, src_len, true)
 }
 
 /// Pointer / length of the most recent [`temen_parse`] output (module bytes on `1`, error text on `0`).
@@ -8242,9 +8465,90 @@ pub extern "C" fn temen_coop_open(
     temen_coop_close();
     // SAFETY: the host guarantees `[mod_ptr, mod_len)` is a live `temen_alloc`ation it just filled.
     let bytes = unsafe { core::slice::from_raw_parts(mod_ptr, mod_len) };
-    let (Ok(prog), Some(caps)) = (cached_program(bytes), host_cap_names(caps_ptr, caps_len)) else {
+    let Some(caps) = host_cap_names(caps_ptr, caps_len) else {
         set(STATUS_DECODE_ERR);
         return -STATUS_DECODE_ERR;
+    };
+    let stdin = if stdin_ptr.is_null() || stdin_len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the host guarantees the stdin range is a live `temen_alloc`ation it just filled.
+        unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }.to_vec()
+    };
+    let hub = temen_runtime::DeclaredCapHub::new();
+    // The on-ramp powerbox and environment the plain run gives `m` — the release session's. What
+    // the page staged is taken once: a declined leaf's powerbox is granted again for the run after.
+    let init = onramp_env_init(&run_env());
+    let staged = take_staged();
+
+    // #3515: Stage 4 PIC root executable (`.temeno` / object-dialect `.temen` linked dynamically
+    // against compile-once libraries staged via `temen_onramp_stage_pic_lib`). Runs over
+    // `CoopPump::new_linked` with lazy `Region::Sparse` backing (Slice 1; wasm-JIT tier-up is
+    // Slice 2).
+    let prog = match (!temen_encode::is_object_wire(bytes))
+        .then(|| cached_program(bytes))
+        .transpose()
+    {
+        Ok(Some(p)) if !module_needs_pic_lib(&p.module, &staged.pic_libs) => p,
+        Ok(_) | Err(_) if temen_encode::is_object_wire(bytes) || !staged.pic_libs.is_empty() => {
+            let linked = match select_and_link_pic(bytes, &staged.pic_libs, true) {
+                Ok(l) => l,
+                Err(status) => {
+                    set(status);
+                    return -status;
+                }
+            };
+            let mut rt = match grant_onramp_caps_runtime_target(
+                RootTarget::Linked(&linked),
+                &stdin,
+                None,
+                Some((&caps, &hub)),
+                &staged,
+            ) {
+                Ok(rt) => rt,
+                Err(status) => {
+                    set(status);
+                    return -status;
+                }
+            };
+            rt.cfg.module_digest = Some(linked.digest());
+            rt.cfg.limits.fuel = u64::MAX;
+            rt.cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+            if let Some(l) = staged.memory_size_log2 {
+                let declared = linked.memory_size_log2().unwrap_or(0);
+                rt.cfg.memory_size_log2 = Some(l.max(declared));
+            }
+            if !init.is_empty() {
+                rt.cfg.init_mem = Some(init);
+            }
+            let (nparams, entry_ret_ty) = linked.entry_arity().unwrap_or((0, None));
+            let entry_args = vec![0i64; nparams];
+            return match temen_runtime::CoopPump::new_linked(&linked, &entry_args, rt.cfg) {
+                Ok(run) => {
+                    install_coop_session(CoopTierupRun {
+                        owner: Owner::Own(None),
+                        pb: Some(rt.pb),
+                        vm_fs: rt.vm_fs,
+                        caps,
+                        hub: Some(hub),
+                        shared: shared != 0,
+                        entry_ret_ty,
+                        frame: rt.caps.frame,
+                        ..CoopTierupRun::over(run)
+                    });
+                    set(STATUS_OK);
+                    0
+                }
+                Err(_) => {
+                    set(STATUS_TRAP);
+                    -STATUS_TRAP
+                }
+            };
+        }
+        _ => {
+            set(STATUS_DECODE_ERR);
+            return -STATUS_DECODE_ERR;
+        }
     };
     let m0 = &prog.module;
     // Emitted code needs a window; an interpreted run does not.
@@ -8270,17 +8574,6 @@ pub extern "C" fn temen_coop_open(
         flat_back = Some(std::sync::Arc::clone(&b));
         Some(b)
     };
-    let stdin = if stdin_ptr.is_null() || stdin_len == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: the host guarantees the stdin range is a live `temen_alloc`ation it just filled.
-        unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }.to_vec()
-    };
-    let hub = temen_runtime::DeclaredCapHub::new();
-    // The on-ramp powerbox and environment the plain run gives `m` — the release session's. What
-    // the page staged is taken once: a declined leaf's powerbox is granted again for the run after.
-    let init = onramp_env_init(&run_env());
-    let staged = take_staged();
     // `None` once compile or the powerbox refused `m` (#2579), its status set.
     let rt_for = |m: &temen_ir::Module,
                   eng: Option<temen_runtime::Engine>|
@@ -8307,6 +8600,9 @@ pub extern "C" fn temen_coop_open(
         cfg.module_digest = Some(digest);
         cfg.limits.fuel = u64::MAX;
         cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+        if let Some(l) = staged.memory_size_log2 {
+            cfg.memory_size_log2 = Some(l.max(declared));
+        }
         if emits {
             cfg.external_region = back;
         }
@@ -10114,5 +10410,233 @@ func () -> (i64) {
             c1,
             "repeat temen_run_onramp must not re-compile"
         );
+    }
+
+    #[test]
+    fn coop_pic_root_and_children_share_compile_once_lib_with_isolated_data() {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Shared compile-once Stage 4 PIC library with mutable private data (`data.self 65536`,
+        // initialized to 5) exporting `bump_counter(delta: i64) -> i64`.
+        let lib_src = r#"
+memory 18
+data 65536 "\x05\x00\x00\x00\x00\x00\x00\x00"
+export 0 func "bump_counter" 0
+func (i64) -> (i64) {
+block 0 (vdelta: i64) {
+  vp = data.self 65536
+  vold = i64.load vp
+  vnew = i64.add vold vdelta
+  i64.store vp vnew
+  return vnew
+}
+}
+"#;
+        // Unused decoy PIC library with a distinct symbol to verify transitive selection skips it.
+        let decoy_src = r#"
+memory 18
+export 0 func "unused_decoy" 0
+func () -> (i64) {
+block 0 () {
+  v = i64.const 999
+  return v
+}
+}
+"#;
+        let prog_src = |delta: i64| {
+            format!(
+                r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "bump_counter" 0
+export 0 func "_start" 0
+func () -> (i64) {{
+block 0 () {{
+  vd = i32.const 0
+  v1 = i64.const {delta}
+  vr1 = call.sym 0 vd (v1)
+  v2 = i64.const 1
+  vr2 = call.sym 0 vd (v2)
+  return vr2
+}}
+}}
+"#
+            )
+        };
+        let lib_wire = temen_encode::encode_unit(&temen_text::parse_module(lib_src).expect("lib"));
+        let decoy_wire =
+            temen_encode::encode_unit(&temen_text::parse_module(decoy_src).expect("decoy"));
+        let root_wire =
+            temen_encode::encode_unit(&temen_text::parse_module(&prog_src(10)).expect("root"));
+
+        // 1. PIC root via `temen_coop_open` matches `temen_runtime::run_linked` (5 + 10 + 1 = 16).
+        let want_linked = temen_runtime::link_libraries(
+            &[
+                temen_runtime::compile_library_from_wire_bytecode(std::sync::Arc::from(
+                    root_wire.as_slice(),
+                ))
+                .expect("compile root"),
+                temen_runtime::compile_library_from_wire_bytecode(std::sync::Arc::from(
+                    lib_wire.as_slice(),
+                ))
+                .expect("compile lib"),
+            ],
+            Some("_start"),
+        )
+        .expect("link");
+        let want_out =
+            temen_runtime::run_linked(&want_linked, &[], temen_runtime::RunConfig::default());
+        assert_eq!(want_out.exit, temen_kernel::ContextExit::Returned(vec![16]));
+
+        assert_eq!(
+            temen_onramp_stage_pic_lib(decoy_wire.as_ptr(), decoy_wire.len()),
+            0
+        );
+        assert_eq!(
+            temen_onramp_stage_pic_lib(lib_wire.as_ptr(), lib_wire.len()),
+            0
+        );
+        let opened = temen_coop_open(
+            root_wire.as_ptr(),
+            root_wire.len(),
+            core::ptr::null(),
+            0,
+            0,
+            core::ptr::null(),
+            0,
+            COOP_NO_REGIONS,
+        );
+        assert_eq!(opened, 0, "PIC root open must succeed");
+        assert!(
+            temen_coop_win_ptr().is_null(),
+            "PIC bytecode coop run must use lazy Region::Sparse (no eager flat window)"
+        );
+        assert_eq!(temen_coop_run(), COOP_RUN_DONE);
+        assert_eq!(temen_coop_value(), 16);
+        temen_coop_close();
+
+        // 2. Monolithic parent spawns TWO detached PIC child vats (`child_a` delta=10 -> 16,
+        //    `child_b` delta=100 -> 106) sharing the same compile-once library with isolated data.
+        let child_a_wire =
+            temen_encode::encode_unit(&temen_text::parse_module(&prog_src(10)).expect("child_a"));
+        let child_b_wire =
+            temen_encode::encode_unit(&temen_text::parse_module(&prog_src(100)).expect("child_b"));
+        let parent_src = r#"
+memory 18
+data 65536 "child_a"
+data 65568 "child_b"
+data 65600 "budget"
+data 65632 "instantiator"
+data 65664 "stderr"
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vinst_p = i64.const 65632
+  vinst_n = i64.const 12
+  vinst = self.resolve vinst_p vinst_n
+  vb_p = i64.const 65600
+  vb_n = i64.const 6
+  vbud = self.resolve vb_p vb_n
+  va_p = i64.const 65536
+  va_n = i64.const 7
+  vmoda = self.resolve va_p va_n
+  vc_p = i64.const 65568
+  vc_n = i64.const 7
+  vmodb = self.resolve vc_p vc_n
+  ; Verify orchestrator root with staged children also receives `stderr` to forward to children.
+  ve_p = i64.const 65664
+  ve_n = i64.const 6
+  vstderr = self.resolve ve_p ve_n
+  ; Build 64-byte SpawnRec at 65792: size_log2=0, pager=-1, modh, budget, grants=0, args=0, region=-1, pad=0, child_off=0
+  vrec = i64.const 65792
+  vz32 = i32.const 0
+  vneg1 = i32.const -1
+  vz64 = i64.const 0
+  i32.store vrec vz32 offset=0
+  i32.store vrec vneg1 offset=4
+  i32.store vrec vmoda offset=8
+  i32.store vrec vbud offset=12
+  i64.store vrec vz64 offset=16
+  i64.store vrec vz64 offset=24
+  i64.store vrec vz64 offset=32
+  i64.store vrec vz64 offset=40
+  i32.store vrec vneg1 offset=48
+  i32.store vrec vz32 offset=52
+  i64.store vrec vz64 offset=56
+  ; Spawn child_a detached (cap_kind 6 = Instantiator, op 0 = spawn)
+  vha = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  ; Update modh in SpawnRec to child_b and spawn child_b BEFORE joining child_a
+  i32.store vrec vmodb offset=8
+  vhb = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  ; Join child_a and child_b (cap_kind 6 = Instantiator, op 1 = join -> (status, value))
+  vsa, vra = call.cap 6 1 (i32) -> (i64, i64) vinst (vha)
+  vsb, vrb = call.cap 6 1 (i32) -> (i64, i64) vinst (vhb)
+  ; Encode both results plus stderr presence: (stderr >= 0) * 100000 + ra * 1000 + rb = 116106
+  vhas_err32 = i32.ge_s vstderr vz32
+  vhas_err = i64.extend_i32_u vhas_err32
+  ve_scale = i64.const 100000
+  ve_part = i64.mul vhas_err ve_scale
+  vk = i64.const 1000
+  vt = i64.mul vra vk
+  vsum0 = i64.add ve_part vt
+  vsum = i64.add vsum0 vrb
+  return vsum
+}
+}
+"#;
+        let parent_mod = temen_text::parse_module(parent_src).expect("parent");
+        temen_verify::verify_module(&parent_mod).expect("verify parent");
+        let parent_bytes = temen_encode::encode_module(&parent_mod);
+
+        let cache_before = PIC_LIB_CACHE.with(|c| c.borrow().len());
+        assert_eq!(
+            temen_onramp_stage_pic_lib(lib_wire.as_ptr(), lib_wire.len()),
+            0
+        );
+        assert_eq!(
+            PIC_LIB_CACHE.with(|c| c.borrow().len()),
+            cache_before,
+            "shared .temeno library must hit compile-once cache on repeat stage"
+        );
+        let prev_grant = par_driver::mem_grant();
+        par_driver::temen_set_mem_grant(1024 * 1024 * 1024);
+        temen_onramp_stage_budget(-1, -1, -1);
+        assert_eq!(temen_onramp_stage_memory_log2(29), 0);
+        assert_eq!(
+            temen_onramp_stage_module(
+                b"child_a".as_ptr(),
+                7,
+                child_a_wire.as_ptr(),
+                child_a_wire.len(),
+            ),
+            0
+        );
+        assert_eq!(
+            temen_onramp_stage_module(
+                b"child_b".as_ptr(),
+                7,
+                child_b_wire.as_ptr(),
+                child_b_wire.len(),
+            ),
+            0
+        );
+        let opened = temen_coop_open(
+            parent_bytes.as_ptr(),
+            parent_bytes.len(),
+            core::ptr::null(),
+            0,
+            0,
+            core::ptr::null(),
+            0,
+            COOP_NO_REGIONS,
+        );
+        par_driver::temen_set_mem_grant(prev_grant);
+        assert_eq!(opened, 0, "parent with PIC children must open");
+        assert_eq!(temen_coop_run(), COOP_RUN_DONE);
+        assert_eq!(
+            temen_coop_value(),
+            116_106,
+            "child_a (16), child_b (106), and deferred stderr grant (100000) must all succeed"
+        );
+        temen_coop_close();
     }
 }

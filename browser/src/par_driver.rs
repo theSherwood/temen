@@ -1552,7 +1552,7 @@ pub(crate) fn observe_domains_enabled() -> bool {
 }
 
 /// The `mem` grant of a run opened now ([`temen_set_mem_grant`]).
-fn mem_grant() -> u64 {
+pub(crate) fn mem_grant() -> u64 {
     MEM_GRANT.load(std::sync::atomic::Ordering::Relaxed)
 }
 

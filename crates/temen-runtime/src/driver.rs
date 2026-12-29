@@ -1064,14 +1064,31 @@ fn grants_have_live_offer(grants: &[crate::InitialGrant]) -> bool {
 
 /// Pre-validate that `engine`'s manifest imports are satisfied by `cfg`'s `initial_grants`,
 /// `grant_aliases`, and `import_slot_rules`, returning `Err(import_name)` for the first
-/// unsatisfied required import. Reuses the single `Powerbox::bind_imports_with_rules` binder
+/// unsatisfied required import. Reuses the single `Powerbox::bind_imports_with_rules_from` binder
 /// (Invariant 15).
 pub fn validate_imports(engine: &Engine, cfg: &RunConfig) -> Result<(), String> {
-    if engine.imports().is_empty() {
+    validate_imports_from(engine.imports(), engine.types(), cfg)
+}
+
+/// Like [`validate_imports`], over a Stage 4 PIC [`crate::LinkedProgram`]'s merged imports
+/// (`#3515`, Invariant 15).
+pub fn validate_linked_imports(
+    prog: &crate::pic_link::LinkedProgram,
+    cfg: &RunConfig,
+) -> Result<(), String> {
+    validate_imports_from(prog.merged_imports(), prog.merged_types(), cfg)
+}
+
+fn validate_imports_from(
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+    cfg: &RunConfig,
+) -> Result<(), String> {
+    if imports.is_empty() {
         return Ok(());
     }
     let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
-    let mut pb = Powerbox::new(engine.imports().len());
+    let mut pb = Powerbox::new(imports.len());
     let mut pipes = HashMap::new();
     for g in &cfg.initial_grants {
         let entry = materialize_grant(&runtime, BudgetId::ROOT, g, cfg, &mut pipes)
@@ -1080,7 +1097,7 @@ pub fn validate_imports(engine: &Engine, cfg: &RunConfig) -> Result<(), String> 
         let _ = pb.insert(entry, name);
     }
     pb.apply_aliases(&cfg.grant_aliases);
-    pb.bind_imports_with_rules(engine, &cfg.import_slot_rules)
+    pb.bind_imports_with_rules_from(imports, types, &cfg.import_slot_rules)
 }
 
 /// Probe which manifest imports of raw IR module `m` are satisfied by `cfg`, returning one `bool`
@@ -14564,7 +14581,28 @@ impl CoopPump {
         cfg.mode = RunMode::Cooperative;
         cfg.external_wake = true;
         let world = DomainWorld::new(engine, cfg)?;
-        Self::build_over_world(world, entry_func, args, tierup, false)
+        Self::build_over_world(world, None, entry_func, args, tierup, false)
+    }
+
+    /// Construct a fresh embedder-pumped cooperative session over a Stage 4 compile-once PIC
+    /// [`crate::LinkedProgram`] (`#3515`), sharing [`Self::build_over_world`] (Invariant 15).
+    pub fn new_linked(
+        prog: &crate::pic_link::LinkedProgram,
+        args: &[i64],
+        mut cfg: RunConfig,
+    ) -> Result<CoopPump, Trap> {
+        cfg.mode = RunMode::Cooperative;
+        cfg.external_wake = true;
+        let (entry_lib, entry_func) = prog.entry();
+        let world = DomainWorld::new_linked(prog, entry_lib, entry_func, cfg)?;
+        Self::build_over_world(
+            world,
+            Some(entry_lib as u32),
+            entry_func,
+            args,
+            crate::tierup::TierUpConfig::default(),
+            false,
+        )
     }
 
     /// Restore an embedder-pumped cooperative session from a decoded canonical v61
@@ -14668,11 +14706,12 @@ impl CoopPump {
         args: &[i64],
         tierup: crate::tierup::TierUpConfig,
     ) -> Result<CoopPump, Trap> {
-        Self::build_over_world(world, entry_func, args, tierup, true)
+        Self::build_over_world(world, None, entry_func, args, tierup, true)
     }
 
     fn build_over_world(
         world: Arc<DomainWorld>,
+        linked_entry_lib: Option<u32>,
         entry_func: u32,
         args: &[i64],
         tierup: crate::tierup::TierUpConfig,
@@ -14689,7 +14728,10 @@ impl CoopPump {
         }
         let img = world.image();
         let root_exec = match &img.engine {
-            Engine::Bytecode(code) => ExecState::new_entry(code, entry_func, args)?,
+            Engine::Bytecode(code) => match linked_entry_lib {
+                Some(uid) => ExecState::new_unit_entry(Arc::clone(code), uid, entry_func, args)?,
+                None => ExecState::new_entry(code, entry_func, args)?,
+            },
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(_) => return Err(Trap::ThreadFault),
         };

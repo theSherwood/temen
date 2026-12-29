@@ -47,8 +47,9 @@ pub use debug::{
     SchedTraceEvent, ScheduledWrite, StoppableTurn,
 };
 pub use driver::{
-    probe_module_imports, validate_imports, CoopPump, DomainSession, DomainWorld, PowerboxSlotKind,
-    PowerboxSummary, PumpStep, RunOutput, SessionCheckpoint, TrapFrameLoc,
+    probe_module_imports, validate_imports, validate_linked_imports, CoopPump, DomainSession,
+    DomainWorld, PowerboxSlotKind, PowerboxSummary, PumpStep, RunOutput, SessionCheckpoint,
+    TrapFrameLoc,
 };
 pub use durable::{module_digest, thaw, thaw_artifact, thaw_with_args, BackedMapping};
 pub use jit::{

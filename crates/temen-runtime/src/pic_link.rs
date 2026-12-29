@@ -687,6 +687,21 @@ impl LinkedProgram {
         (self.entry_lib, self.entry_func)
     }
 
+    /// Entry function `(num_params, first_result_ty)` for bytecode linked programs (`#3515`).
+    pub fn entry_arity(&self) -> Option<(usize, Option<temen_ir::ValType>)> {
+        match &self.backend {
+            LinkedBackend::Bytecode { libs, .. } => {
+                let f = libs
+                    .get(self.entry_lib)?
+                    .funcs
+                    .get(self.entry_func as usize)?;
+                Some((f.num_params as usize, f.result_types.first().copied()))
+            }
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            LinkedBackend::Cranelift { .. } => None,
+        }
+    }
+
     /// True if the linked program's default entry satisfies [`temen_ir::child_entry_ok`]
     /// for §14 child-domain spawn (`#3331`).
     pub fn child_entry_ok(&self) -> bool {

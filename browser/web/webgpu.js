@@ -41,6 +41,23 @@ export async function initWebGPU(canvas, { format } = {}) {
   globalThis.__temen_webgpu = { submit, read, error, surface, drop };
 }
 
+// Updates the canvas backing pixel size (HTMLCanvasElement or Worker OffscreenCanvas) and
+// reconfigures the WebGPU swapchain context cleanly (#3515).
+export function resizeWebGPU(width, height) {
+  if (!G) return;
+  const w = Math.max(1, width | 0);
+  const h = Math.max(1, height | 0);
+  if (G.canvas.width === w && G.canvas.height === h) return;
+  G.canvas.width = w;
+  G.canvas.height = h;
+  G.ctx.configure({
+    device: G.device,
+    format: G.format,
+    alphaMode: 'opaque',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+  });
+}
+
 export function teardownWebGPU() {
   globalThis.__temen_webgpu = null;
   try {
