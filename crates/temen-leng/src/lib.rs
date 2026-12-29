@@ -2670,6 +2670,130 @@ fn posix_runtime(
     Ok(out)
 }
 
+/// Links one or more `.temeno` units into a Stage 4 PIC §14 child unit exporting `_start`
+/// (`(i64) -> (i64)`, calling `entry_sym` via `CallSym` + `DataTop`) (`#3522`).
+///
+/// Symbols exported by `pic_extern_bytes` (scanned in O(header) via `scan_unit`) stay as dynamic
+/// `CallSym` imports; if `pic_extern_bytes` is non-empty, any remaining non-platform function
+/// import not exported by `pic_extern_bytes` fails the link fail-closed.
+pub fn link_pic_child_units(
+    entry_sym: &str,
+    unit_bytes: &[&[u8]],
+    pic_extern_bytes: &[&[u8]],
+    seed_heap_base: bool,
+    min_memory_log2: Option<u8>,
+    build: Build,
+) -> Result<temen_ir::LinkUnit, LengError> {
+    if unit_bytes.is_empty() {
+        return Err(LengError::Malformed(
+            "link_pic_child_units requires at least one input unit".into(),
+        ));
+    }
+    let mut extern_exports = std::collections::BTreeSet::new();
+    for &bytes in pic_extern_bytes {
+        let scanned = temen_encode::scan_unit(bytes)
+            .map_err(|e| LengError::Malformed(format!("pic-extern scan failed: {e:?}")))?;
+        if let Some((exports, _)) = scanned.unit_symbol_summary() {
+            extern_exports.extend(exports);
+        } else {
+            let m = temen_encode::decode_unit(bytes)
+                .map_err(|e| LengError::Malformed(format!("pic-extern decode failed: {e:?}")))?;
+            for e in &m.exports {
+                extern_exports.insert(e.name.clone());
+            }
+            for de in &m.data_exports {
+                extern_exports.insert(de.name.clone());
+            }
+        }
+    }
+
+    let mut units = Vec::with_capacity(unit_bytes.len());
+    for &bytes in unit_bytes {
+        let module = temen_encode::decode_unit(bytes)
+            .map_err(|e| LengError::Malformed(format!("unit decode failed: {e:?}")))?;
+        let exports = module
+            .exports
+            .iter()
+            .map(|e| (e.name.clone(), e.func))
+            .collect();
+        let data_exports = module.data_exports.clone();
+        units.push(temen_ir::LinkUnit {
+            module,
+            exports,
+            data_exports,
+        });
+    }
+
+    let entry_ft = units
+        .iter()
+        .find_map(|u| {
+            u.exports
+                .iter()
+                .find(|(n, _)| n == entry_sym)
+                .and_then(|&(_, fidx)| u.module.funcs.get(fidx as usize))
+                .map(|f| temen_ir::FuncType {
+                    params: f.params.clone(),
+                    results: f.results.clone(),
+                })
+        })
+        .ok_or_else(|| {
+            LengError::Malformed(format!(
+                "entry symbol `{entry_sym}` not exported by any input unit"
+            ))
+        })?;
+
+    let start_unit =
+        temen_ir::synth_pic_child_start_unit(entry_sym, &entry_ft, seed_heap_base, min_memory_log2)
+            .map_err(LengError::Malformed)?;
+
+    let mut refs = Vec::with_capacity(units.len() + 1);
+    refs.push(temen_ir::LinkUnitRef::from(&start_unit));
+    for u in &units {
+        refs.push(temen_ir::LinkUnitRef::from(u));
+    }
+    let mut linked = temen_ir::link_pic_unit_ref(&refs)
+        .map_err(|e| LengError::Malformed(format!("pic child link failed: {e:?}")))?;
+
+    if !pic_extern_bytes.is_empty() {
+        let unresolved: Vec<&str> = linked
+            .module
+            .imports
+            .iter()
+            .map(|imp| imp.name.as_str())
+            .filter(|n| {
+                !n.starts_with("vm_")
+                    && !matches!(*n, "write" | "stdout" | "stdin" | "stderr" | "exit")
+                    && !extern_exports.contains(*n)
+            })
+            .collect();
+        if !unresolved.is_empty() {
+            return Err(LengError::Malformed(format!(
+                "unresolved imports: {}",
+                unresolved.join(", ")
+            )));
+        }
+    }
+
+    if !build.debug {
+        linked.module.debug_info = None;
+    }
+    if build.opt == LinkOpt::Speed {
+        let optimized = temen_opt::optimize_linked(&linked.module, build.opt);
+        let exports = optimized
+            .exports
+            .iter()
+            .map(|e| (e.name.clone(), e.func))
+            .collect();
+        let data_exports = optimized.data_exports.clone();
+        return Ok(temen_ir::LinkUnit {
+            module: optimized,
+            exports,
+            data_exports,
+        });
+    }
+    Ok(linked)
+}
+
 /// **`temen-link -o:<out.temen> [-g] [--opt:speed] [--edge:posix|caps] [--libc:<path>] <main.c.nif> <dep.c.nif>... [<lib.temeno>...]`**,
 /// the command nimony's Temen backend plans after dead-code elimination (#1609): link a program's
 /// `.c.nif` modules with [`link_nim`], against the prebuilt guest libc (`/lib/temen/libc.temeno`
@@ -2681,6 +2805,11 @@ fn posix_runtime(
 /// release build unless `-g` asks for a debug build, as `cc -g` does, at the default level unless
 /// `--opt:speed` asks for a speed link ([`Build`]). nimony's own build does not ask for one, so its
 /// tools link at the default level, for their compile time.
+///
+/// With **`--pic-child:<entry_sym>`** (`#3522`), links `.temeno` input units directly into a
+/// Stage 4 PIC §14 child unit exporting `_start` via [`link_pic_child_units`] (accepting
+/// `--pic-extern:<lib.temeno>` / `--pic-import:<lib.temeno>`, `--seed-heap-base`, and
+/// `--memory:<log2>`).
 ///
 /// It reaches files only through `read` and `write`. The in-guest `temen-link` passes the
 /// personality's file ops; an embedder that serves the command natively passes its filesystem. Either
@@ -2699,6 +2828,9 @@ pub fn link_command(
     let mut build = Build::default();
     let mut edge = Edge::Posix(personality);
     let mut emit_link_unit = false;
+    let mut pic_child_entry: Option<&str> = None;
+    let mut seed_heap_base = false;
+    let mut min_memory_log2: Option<u8> = None;
     let mut pic_import_paths = Vec::new();
     let mut inputs = Vec::new();
     for &a in args {
@@ -2710,8 +2842,21 @@ pub fn link_command(
             build.debug = true;
         } else if a == "--link-unit" {
             emit_link_unit = true;
+        } else if let Some(entry) = a.strip_prefix("--pic-child:") {
+            if entry.is_empty() {
+                return 1;
+            }
+            pic_child_entry = Some(entry);
+        } else if a == "--seed-heap-base" {
+            seed_heap_base = true;
+        } else if let Some(m) = a.strip_prefix("--memory:") {
+            let Ok(log2) = m.parse::<u8>() else {
+                return 1;
+            };
+            min_memory_log2 = Some(log2);
         } else if let Some(p) = a
             .strip_prefix("--pic-import:")
+            .or_else(|| a.strip_prefix("--pic-extern:"))
             .or_else(|| a.strip_prefix("--dynamic:"))
         {
             pic_import_paths.push(p);
@@ -2730,7 +2875,13 @@ pub fn link_command(
             inputs.push(a);
         }
     }
-    if !pic_import_paths.is_empty() && !emit_link_unit {
+    if !pic_import_paths.is_empty() && !emit_link_unit && pic_child_entry.is_none() {
+        return 1;
+    }
+    if (seed_heap_base || min_memory_log2.is_some()) && pic_child_entry.is_none() {
+        return 1;
+    }
+    if emit_link_unit && pic_child_entry.is_some() {
         return 1;
     }
     let Some(out) = out.filter(|_| !inputs.is_empty()) else {
@@ -2754,12 +2905,31 @@ pub fn link_command(
         let Some(bytes) = read(p) else { return 2 };
         pic_imports.push(bytes);
     }
+    let libs: Vec<&[u8]> = libs.iter().map(Vec::as_slice).collect();
+    let pic_refs: Vec<&[u8]> = pic_imports.iter().map(Vec::as_slice).collect();
+    if let Some(entry_sym) = pic_child_entry {
+        if !srcs.is_empty() || libs.is_empty() {
+            return 1;
+        }
+        let Ok(unit) = link_pic_child_units(
+            entry_sym,
+            &libs,
+            &pic_refs,
+            seed_heap_base,
+            min_memory_log2,
+            build,
+        ) else {
+            return 3;
+        };
+        if !write(out, &temen_encode::encode_unit(&unit.module)) {
+            return 4;
+        }
+        return 0;
+    }
     let units: Vec<WholeModule> = srcs
         .iter()
         .map(|(stem, src)| WholeModule { stem, src })
         .collect();
-    let libs: Vec<&[u8]> = libs.iter().map(Vec::as_slice).collect();
-    let pic_refs: Vec<&[u8]> = pic_imports.iter().map(Vec::as_slice).collect();
     let libc = read(libc_path);
     if emit_link_unit {
         let Ok(unit) = link_nim_pic_unit(&units, edge, libc.as_deref(), &libs, &pic_refs, build)

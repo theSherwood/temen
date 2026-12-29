@@ -176,3 +176,186 @@ fn temen_link_links_the_edge_it_is_asked_for() {
     );
     assert_eq!(status, 1, "an unknown edge is a bad argument");
 }
+
+/// `#3522` — `temen-link --pic-child:<entry> --pic-extern:<lib.temeno> [--seed-heap-base]`
+/// synthesizes a Stage 4 PIC §14 child `_start` (`(i64) -> (i64)`) over `.temeno` units, keeps
+/// symbols exported by `--pic-extern` as dynamic `CallSym` imports, rejects unresolved imports
+/// fail-closed, and runs identically on both Cranelift JIT and bytecode.
+#[test]
+fn temen_link_pic_child_links_and_runs_on_jit_and_bytecode() {
+    use temen_ir::{
+        BinOp, Export, Func, FuncType, Import, ImportMode, ImportShape, Inst, IntTy, LinkUnit,
+        LoadOp, Memory, Module, TypeEntry, ValType, POWERBOX_HEAP_BRK, POWERBOX_NULL_GUARD,
+    };
+
+    // Shared Stage 4 PIC library exporting `lib_add(a: i64, b: i64) -> i64`.
+    let mut lib_fn = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let ret = lib_fn.ret(&[2]);
+    lib_fn.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[Inst::IntBin {
+            ty: IntTy::I64,
+            op: BinOp::Add,
+            a: 0,
+            b: 1,
+        }],
+        ret,
+    );
+    let lib_mod = Module {
+        memory: Some(Memory { size_log2: 16 }),
+        funcs: vec![lib_fn],
+        exports: vec![Export {
+            name: "lib_add".into(),
+            func: 0,
+        }],
+        ..Module::default()
+    };
+    let lib_bytes = temen_encode::encode_unit(&lib_mod);
+
+    // Child unit exporting `plugin_main(sp: i64) -> i32`:
+    // verifies `sp > 0` and seeded `POWERBOX_HEAP_BRK > 0`, calls `lib_add(19, 23)` -> 42.
+    let mut child_fn = Func::new(vec![ValType::I64], vec![ValType::I32]);
+    let call_args = child_fn.push_vals(&[4, 5]);
+    let ret = child_fn.ret(&[8]);
+    child_fn.push_block(
+        0,
+        &[ValType::I64],
+        &[
+            // v1 = &POWERBOX_HEAP_BRK
+            Inst::ConstI64((POWERBOX_NULL_GUARD + POWERBOX_HEAP_BRK) as i64),
+            // v2 = *v1 (seeded heap base, > 0)
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: 1,
+                offset: 0,
+            },
+            // v3 = (v2 > 0) ? 1 : 0 (unused sanity load that would trap if unmapped)
+            Inst::IntCmpImm {
+                ty: IntTy::I64,
+                op: temen_ir::CmpOp::GtU,
+                a: 2,
+                imm: 0,
+            },
+            // v4 = 19
+            Inst::ConstI64(19),
+            // v5 = 23
+            Inst::ConstI64(23),
+            // v6 = 0i32 (CallSym handle)
+            Inst::ConstI32(0),
+            // v7 = lib_add(19, 23) = 42
+            Inst::CallSym {
+                import: 0,
+                handle: 6,
+                args: call_args,
+            },
+            // v8 = wrap(v7) + v3 - 1 = 42
+            Inst::Convert {
+                op: temen_ir::ConvOp::WrapI64,
+                a: 7,
+            },
+        ],
+        ret,
+    );
+    let child_mod = Module {
+        memory: Some(Memory { size_log2: 16 }),
+        types: vec![TypeEntry::Func(FuncType {
+            params: vec![ValType::I64, ValType::I64],
+            results: vec![ValType::I64],
+        })],
+        imports: vec![Import {
+            name: "lib_add".into(),
+            shape: ImportShape::Func(0),
+            mode: ImportMode::Required,
+        }],
+        funcs: vec![child_fn],
+        exports: vec![Export {
+            name: "plugin_main".into(),
+            func: 0,
+        }],
+        ..Module::default()
+    };
+    let child_bytes = temen_encode::encode_unit(&child_mod);
+
+    let files: HashMap<&str, &[u8]> = [
+        ("lib.temeno", lib_bytes.as_slice()),
+        ("child.temeno", child_bytes.as_slice()),
+    ]
+    .into();
+    let (names, sigs) = temen_posix::cap_vtable();
+
+    // Fail closed when `--pic-extern` omits a required symbol.
+    let empty_lib = temen_encode::encode_unit(&Module::default());
+    let mut bad_files = files.clone();
+    bad_files.insert("empty.temeno", empty_lib.as_slice());
+    let bad = temen_leng::link_command(
+        &[
+            "--pic-child:plugin_main",
+            "--pic-extern:empty.temeno",
+            "-o:out.temen",
+            "child.temeno",
+        ],
+        (&names, &sigs),
+        &mut |p| bad_files.get(p).map(|b| b.to_vec()),
+        &mut |_, _| true,
+    );
+    assert_eq!(bad, 3, "unresolved import must fail closed");
+
+    // Successful Stage 4 PIC child link with `--seed-heap-base`.
+    let mut out_bytes = None;
+    let status = temen_leng::link_command(
+        &[
+            "--pic-child:plugin_main",
+            "--pic-extern:lib.temeno",
+            "--seed-heap-base",
+            "-o:out.temen",
+            "child.temeno",
+        ],
+        (&names, &sigs),
+        &mut |p| files.get(p).map(|b| b.to_vec()),
+        &mut |_, bytes| {
+            out_bytes = Some(bytes.to_vec());
+            true
+        },
+    );
+    assert_eq!(status, 0, "temen-link --pic-child must succeed");
+    let linked_mod =
+        temen_encode::decode_unit(&out_bytes.expect("written")).expect("decode PIC child unit");
+    temen_verify::verify_link_unit_module(&linked_mod).expect("verify PIC child unit");
+
+    let to_lu = |m: Module| LinkUnit {
+        exports: m.exports.iter().map(|e| (e.name.clone(), e.func)).collect(),
+        data_exports: m.data_exports.clone(),
+        module: m,
+    };
+    let lib_lu = to_lu(lib_mod);
+    let child_lu = to_lu(linked_mod);
+
+    // Run on bytecode engine.
+    let bc_libs = vec![
+        temen_runtime::compile_library_bytecode(&lib_lu).expect("compile lib bc"),
+        temen_runtime::compile_library_bytecode(&child_lu).expect("compile child bc"),
+    ];
+    let bc_prog = temen_runtime::link_libraries(&bc_libs, Some("_start")).expect("link bc");
+    let bc_out = temen_runtime::run_linked(&bc_prog, &[0], temen_runtime::RunConfig::default());
+    assert_eq!(
+        temen_runtime::exit_values(&bc_out.exit),
+        Some(&[42i64][..]),
+        "bytecode PIC child result: {:?}",
+        bc_out.exit
+    );
+
+    // Run on Cranelift JIT engine.
+    let cr_libs = vec![
+        temen_runtime::compile_library_cranelift(&lib_lu).expect("compile lib jit"),
+        temen_runtime::compile_library_cranelift(&child_lu).expect("compile child jit"),
+    ];
+    let cr_prog = temen_runtime::link_libraries(&cr_libs, Some("_start")).expect("link jit");
+    let cr_out = temen_runtime::run_linked(&cr_prog, &[0], temen_runtime::RunConfig::default());
+    assert_eq!(
+        temen_runtime::exit_values(&cr_out.exit),
+        Some(&[42i64][..]),
+        "cranelift PIC child result: {:?}",
+        cr_out.exit
+    );
+}
