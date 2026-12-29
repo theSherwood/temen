@@ -1904,9 +1904,6 @@ mod sparse {
     struct FramePool {
         slabs: Vec<*mut u8>,
         free_list: Vec<*mut u8>,
-        /// Hard cap on total slab bytes (`u64::MAX` = uncapped). When reached, `alloc_frame`
-        /// returns `None` instead of growing further so callers surface `-ENOMEM` (`#3509`).
-        slab_cap: u64,
     }
 
     // SAFETY: `FramePool` owns every slab pointer in `slabs` exclusively and is accessed only under
@@ -1916,10 +1913,12 @@ mod sparse {
     pub struct Sparse {
         pub(super) size: u64,
         seg_log2: u32,
+        /// Hard cap on allocated 64 KiB slabs (`u32::MAX` = uncapped; packed beside `seg_log2` so
+        /// `sizeof(Sparse)` and `sizeof(Region)` stay unchanged on hot paths, `#3509`).
+        max_slabs: u32,
         l1: Box<[AtomicPtr<Table>]>,
         pool: Mutex<FramePool>,
         live_frames: AtomicUsize,
-        capped: bool,
     }
 
     impl Sparse {
@@ -1940,7 +1939,7 @@ mod sparse {
 
         #[inline]
         pub(super) fn is_capped(&self) -> bool {
-            self.capped
+            self.max_slabs != u32::MAX
         }
 
         fn slab_layout() -> Layout {
@@ -1948,7 +1947,7 @@ mod sparse {
         }
 
         pub(super) fn new(size: u64) -> Option<Sparse> {
-            Self::new_with_frame_log2(size, SEG_LOG2, u64::MAX)
+            Self::new_with_frame_log2(size, SEG_LOG2, u32::MAX)
         }
 
         pub(super) fn new_with_frame_size(size: u64, page: u64) -> Option<Sparse> {
@@ -1965,10 +1964,15 @@ mod sparse {
             } else {
                 SEG_LOG2
             };
-            Self::new_with_frame_log2(size, log2, slab_cap)
+            let max_slabs = if slab_cap == u64::MAX {
+                u32::MAX
+            } else {
+                u32::try_from(slab_cap / (SLAB_BYTES as u64)).unwrap_or(u32::MAX - 1)
+            };
+            Self::new_with_frame_log2(size, log2, max_slabs)
         }
 
-        fn new_with_frame_log2(size: u64, seg_log2: u32, slab_cap: u64) -> Option<Sparse> {
+        fn new_with_frame_log2(size: u64, seg_log2: u32, max_slabs: u32) -> Option<Sparse> {
             let max_size = 1u64 << (L1_MAX_LOG2 + L2_LOG2 + seg_log2);
             if size > max_size {
                 return None;
@@ -1981,19 +1985,18 @@ mod sparse {
             Some(Sparse {
                 size,
                 seg_log2,
+                max_slabs,
                 l1,
                 pool: Mutex::new(FramePool {
                     slabs: Vec::new(),
                     free_list: Vec::new(),
-                    slab_cap,
                 }),
                 live_frames: AtomicUsize::new(0),
-                capped: slab_cap != u64::MAX,
             })
         }
 
         /// Allocate one zeroed `page`-aligned frame from this domain's `FramePool`, returning
-        /// `None` on host OOM or when `slab_cap` is reached — never calling `handle_alloc_error`
+        /// `None` on host OOM or when `max_slabs` is reached — never calling `handle_alloc_error`
         /// (`INVARIANTS.md` #3, `#3509`).
         fn alloc_frame(&self) -> Option<*mut u8> {
             let frame_bytes = self.seg_bytes() as usize;
@@ -2002,9 +2005,7 @@ mod sparse {
                 self.live_frames.fetch_add(1, Relaxed);
                 return Some(p);
             }
-            let next_slab_bytes =
-                ((pool.slabs.len() as u64).saturating_add(1)).saturating_mul(SLAB_BYTES as u64);
-            if next_slab_bytes > pool.slab_cap {
+            if pool.slabs.len() >= self.max_slabs as usize {
                 return None;
             }
             let layout = Self::slab_layout();
