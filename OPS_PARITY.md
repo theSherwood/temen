@@ -11,7 +11,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 - 🚧 **Not yet (parity not achieved)** — a real lowering gap tracked by a cited issue.
 - 🔶 **Conditional** — Full where a target/build cfg holds, Declines elsewhere (the note names the condition).
 
-**507 ops.** Across the two JIT columns: 955 ✅ Full · 48 ⛔ Declines · 1 🚧 Not-yet · 10 🔶 Conditional.
+**507 ops.** Across the two JIT columns: 966 ✅ Full · 37 ⛔ Declines · 1 🚧 Not-yet · 10 🔶 Conditional.
 
 ## scalar integer
 
@@ -73,7 +73,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `i32.popcnt` | ✅ | ✅ | ✅ | ✅ |  |
 | `i32.extend8_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i32.extend16_s` | ✅ | ✅ | ✅ | ✅ |  |
-| `i32.extend32_s` | ✅ | ✅ | ✅ | ⛔ | i32.extend32_s is the identity; no wasm opcode |
+| `i32.extend32_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.const` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.add` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.sub` | ✅ | ✅ | ✅ | ✅ |  |
@@ -303,7 +303,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `f64x2.replace_lane` | ✅ | ✅ | ✅ | ✅ |  |
 | `i8x16.add` | ✅ | ✅ | ✅ | ✅ |  |
 | `i8x16.sub` | ✅ | ✅ | ✅ | ✅ |  |
-| `i8x16.mul` | ✅ | ✅ | ✅ | ⛔ | no i8x16.mul opcode in wasm |
+| `i8x16.mul` | ✅ | ✅ | ✅ | ✅ |  |
 | `i8x16.min_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i8x16.min_u` | ✅ | ✅ | ✅ | ✅ |  |
 | `i8x16.max_s` | ✅ | ✅ | ✅ | ✅ |  |
@@ -376,20 +376,20 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `i64x2.add` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.sub` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.mul` | ✅ | ✅ | ✅ | ✅ |  |
-| `i64x2.min_s` | ✅ | ✅ | ✅ | ⛔ | no i64x2 min/max op in wasm |
-| `i64x2.min_u` | ✅ | ✅ | ✅ | ⛔ | no i64x2 min/max op in wasm |
-| `i64x2.max_s` | ✅ | ✅ | ✅ | ⛔ | no i64x2 min/max op in wasm |
-| `i64x2.max_u` | ✅ | ✅ | ✅ | ⛔ | no i64x2 min/max op in wasm |
+| `i64x2.min_s` | ✅ | ✅ | ✅ | ✅ |  |
+| `i64x2.min_u` | ✅ | ✅ | ✅ | ✅ |  |
+| `i64x2.max_s` | ✅ | ✅ | ✅ | ✅ |  |
+| `i64x2.max_u` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.eq` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.ne` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.lt_s` | ✅ | ✅ | ✅ | ✅ |  |
-| `i64x2.lt_u` | ✅ | ✅ | ✅ | ⛔ | no unsigned i64x2 compare in wasm |
+| `i64x2.lt_u` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.gt_s` | ✅ | ✅ | ✅ | ✅ |  |
-| `i64x2.gt_u` | ✅ | ✅ | ✅ | ⛔ | no unsigned i64x2 compare in wasm |
+| `i64x2.gt_u` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.le_s` | ✅ | ✅ | ✅ | ✅ |  |
-| `i64x2.le_u` | ✅ | ✅ | ✅ | ⛔ | no unsigned i64x2 compare in wasm |
+| `i64x2.le_u` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.ge_s` | ✅ | ✅ | ✅ | ✅ |  |
-| `i64x2.ge_u` | ✅ | ✅ | ✅ | ⛔ | no unsigned i64x2 compare in wasm |
+| `i64x2.ge_u` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.shl` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.shr_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64x2.shr_u` | ✅ | ✅ | ✅ | ✅ |  |
@@ -504,7 +504,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `i8x16.popcnt` | ✅ | ✅ | ✅ | ✅ |  |
 | `v128.bitselect` | ✅ | ✅ | ✅ | ✅ |  |
 | `i32x4.dot_i16x8_s` | ✅ | ✅ | ✅ | ✅ |  |
-| `i16x8.dot_i8x16_s` | ✅ | ✅ | ✅ | ⛔ | no core-wasm opcode (relaxed-SIMD / scalar-fma only) |
+| `i16x8.dot_i8x16_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i16x8.q15mulr_sat_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i8x16.shuffle` | ✅ | ✅ | ✅ | ✅ |  |
 | `i8x16.swizzle` | ✅ | ✅ | ✅ | ✅ |  |

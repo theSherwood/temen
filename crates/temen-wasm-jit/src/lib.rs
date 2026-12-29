@@ -33,23 +33,18 @@
 //!
 //! ## Confinement (the load-bearing part)
 //!
-//! Every guest access replicates the trap-confinement `temen_mask::Window::checked` **exactly**
-//! (§4, D38): with `mask = (1 << DEFAULT_RESERVED_LOG2) - 1`, `k = offset + width` baked at compile
-//! time, and `mapped` the live window size the host keeps in the `"mapped"` global (#717),
+//! Every guest access lowers through the unified 1-level SoftMMU PTE table ([`softmmu`], `#3446`,
+//! `INVARIANTS.md` #2): each virtual page `vpn = ea >> page_log2` maps to one host-maintained `u32`
+//! PTE (`0 = PROT_NONE`, `phys_base | 1 = PROT_RO`, `phys_base | 3 = PROT_RW`) stored in host-only
+//! linear memory at `global.get $pagestate + (vpn << 2)`. Every admitted access checks
+//! `ea < va_limit`, `pte & perm != 0`, and page-boundary straddling, then accesses
+//! `(pte & addr_mask) | (ea & page_mask)` directly with **no masking or clamping**.
 //!
-//! ```text
-//! if mapped < k || addr > mapped - k { trap(MemoryFault) }   // overflow-free: addr + k <= mapped
-//! eff = addr + offset                                        // exact past the check
-//! access linear memory at win + (eff & mask)                 // clamp: no-op past the check
-//! ```
-//!
-//! An out-of-window address **faults at the offending access** — it is never wrapped back into the
-//! window (the `& mask` after the check mirrors the native JIT's check+clamp lowering and cannot
-//! change a passing address). No value of `mapped` can make the check admit more than `[0, mapped)`:
-//! the module's memory is the embedder's whole linear memory, so this check, not the mask, is what
-//! keeps an access inside the window's backing. TEMEN-specific traps (memory fault, fuel) route through the
-//! imported `env.trap(code)` (the host records the code; the following `unreachable` aborts);
-//! div/rem-by-zero, signed-overflow, and `unreachable` map to wasm's own identical traps.
+//! An out-of-window, unmapped, NULL-guard, or read-only-write access **faults at the offending
+//! access** (`MemoryFault` with `ENV_FAULT_OFF = ea`) — it is never aliased back into the window.
+//! TEMEN-specific traps (memory fault, fuel) route through the imported `env.trap(code)` (the host
+//! records the code; the following `unreachable` aborts); div/rem-by-zero, signed-overflow, and
+//! `unreachable` map to wasm's own identical traps.
 //!
 //! ## Control flow
 //!
@@ -265,16 +260,15 @@ fn intcmp_opcode(ty: IntTy, op: CmpOp) -> u8 {
     }
 }
 
-fn intun_opcode(ty: IntTy, op: IntUnOp) -> Result<u8, Error> {
-    Ok(match (ty, op) {
+/// Scalar unary integer opcode (`None` for `i32.extend32_s`, which is the identity).
+fn intun_opcode(ty: IntTy, op: IntUnOp) -> Option<u8> {
+    Some(match (ty, op) {
         (IntTy::I32, IntUnOp::Clz) => 0x67,
         (IntTy::I32, IntUnOp::Ctz) => 0x68,
         (IntTy::I32, IntUnOp::Popcnt) => 0x69,
         (IntTy::I32, IntUnOp::Extend8S) => 0xc0,
         (IntTy::I32, IntUnOp::Extend16S) => 0xc1,
-        (IntTy::I32, IntUnOp::Extend32S) => {
-            return Err(Error::Unsupported("i32.extend32_s"));
-        }
+        (IntTy::I32, IntUnOp::Extend32S) => return None,
         (IntTy::I64, IntUnOp::Clz) => 0x79,
         (IntTy::I64, IntUnOp::Ctz) => 0x7a,
         (IntTy::I64, IntUnOp::Popcnt) => 0x7b,
@@ -925,9 +919,6 @@ fn append_block_value_types(
             | Inst::VTernary {
                 op: VTernaryOp::Fma { .. },
                 ..
-            }
-            | Inst::VBin {
-                op: VBinOp::DotI8, ..
             } => {
                 return Err(Error::Unsupported("instruction outside the v1 subset"));
             }
@@ -5568,7 +5559,9 @@ fn emit_block_body(
             }
             Inst::IntUn { ty, op, a } => {
                 get(code, cx, *a);
-                code.push(intun_opcode(*ty, *op)?);
+                if let Some(op_byte) = intun_opcode(*ty, *op) {
+                    code.push(op_byte);
+                }
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::Convert { op, a } => {
@@ -6192,55 +6185,157 @@ fn emit_block_body(
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::VBin { op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                let mut nan_ty: Option<temen_ir::FloatTy> = None;
-                let sub =
-                    match *op {
-                        VBinOp::Int(shape, op) => vintbin_sub(shape, op)
-                            .ok_or(Error::Unsupported("v128 int bin shape/op"))?,
-                        VBinOp::IntCmp(shape, op) => vintcmp_sub(shape, op)
-                            .ok_or(Error::Unsupported("v128 int cmp shape/op"))?,
-                        VBinOp::Float(shape, op) => {
-                            let s = vfloatbin_sub(shape, op)
-                                .ok_or(Error::Unsupported("v128 float bin shape"))?;
-                            if matches!(op, VFloatBinOp::Min | VFloatBinOp::Max) {
-                                nan_ty = Some(match shape {
-                                    VShape::F32x4 => temen_ir::FloatTy::F32,
-                                    _ => temen_ir::FloatTy::F64,
-                                });
-                            }
-                            s
-                        }
-                        VBinOp::FloatCmp(shape, op) => vfloatcmp_sub(shape, op)
-                            .ok_or(Error::Unsupported("v128 float cmp shape"))?,
-                        VBinOp::Bit(op) => vbitbin_sub(op),
-                        VBinOp::Swizzle => 14, // i8x16.swizzle
-                        VBinOp::Sat(shape, op) => {
-                            vsatbin_sub(shape, op).ok_or(Error::Unsupported("v128 sat shape/op"))?
-                        }
-                        VBinOp::Narrow(shape, op) => {
-                            vnarrow_sub(shape, op).ok_or(Error::Unsupported("v128 narrow shape"))?
-                        }
-                        VBinOp::PMinMax(shape, op) => vpminmax_sub(shape, op)
-                            .ok_or(Error::Unsupported("v128 pminmax shape"))?,
-                        VBinOp::Avgr(shape) => {
-                            vavgr_sub(shape).ok_or(Error::Unsupported("v128 avgr shape"))?
-                        }
-                        VBinOp::Dot => 186, // i32x4.dot_i16x8_s
-                        VBinOp::DotI8 => {
-                            return Err(Error::Unsupported("instruction outside the v1 subset"))
-                        }
-                        VBinOp::ExtMul(shape, op) => {
-                            vextmul_sub(shape, op).ok_or(Error::Unsupported("v128 extmul shape"))?
-                        }
-                        VBinOp::Q15MulrSat => 130, // i16x8.q15mulr_sat_s
+                // Synthesized core-wasm SIMD lowerings (#3507) for ops without a single wasm opcode.
+                const I64X2_SIGN_BIT: [u8; 16] =
+                    [0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x80];
+                let emit_i64x2_cmp_u =
+                    |cx: &FnCtx, code: &mut Vec<u8>, a: u32, b: u32, signed_op: VICmpOp| {
+                        get(code, cx, a);
+                        emit_simd(code, 12); // v128.const
+                        code.extend_from_slice(&I64X2_SIGN_BIT);
+                        emit_simd(code, vbitbin_sub(temen_ir::VBitBinOp::Xor));
+                        get(code, cx, b);
+                        emit_simd(code, 12); // v128.const
+                        code.extend_from_slice(&I64X2_SIGN_BIT);
+                        emit_simd(code, vbitbin_sub(temen_ir::VBitBinOp::Xor));
+                        emit_simd(
+                            code,
+                            vintcmp_sub(VShape::I64x2, signed_op)
+                                .expect("i64x2 signed compare opcode"),
+                        );
                     };
-                emit_simd(code, sub);
-                if let Some(ty) = nan_ty {
-                    emit_canonical_nan(code, cx.local_of[next_val], ty, true);
+                match *op {
+                    VBinOp::Int(VShape::I8x16, VIntBinOp::Mul) => {
+                        // Low 8 bits of u16(a[i]) * u16(b[i]) == wrapping i8 product.
+                        let low = vextmul_sub(VShape::I16x8, VWidenOp::LowU).unwrap();
+                        let high = vextmul_sub(VShape::I16x8, VWidenOp::HighU).unwrap();
+                        get(code, cx, *a);
+                        get(code, cx, *b);
+                        emit_simd(code, low);
+                        get(code, cx, *a);
+                        get(code, cx, *b);
+                        emit_simd(code, high);
+                        emit_simd(code, 13); // i8x16.shuffle (low bytes of each i16 lane)
+                        code.extend_from_slice(&[
+                            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+                        ]);
+                        set_result(cx, code, k, &mut next_val);
+                    }
+                    VBinOp::Int(
+                        VShape::I64x2,
+                        bin_op @ (VIntBinOp::MinS
+                        | VIntBinOp::MinU
+                        | VIntBinOp::MaxS
+                        | VIntBinOp::MaxU),
+                    ) => {
+                        get(code, cx, *a);
+                        get(code, cx, *b);
+                        match bin_op {
+                            VIntBinOp::MinS => {
+                                get(code, cx, *a);
+                                get(code, cx, *b);
+                                emit_simd(code, vintcmp_sub(VShape::I64x2, VICmpOp::LtS).unwrap());
+                            }
+                            VIntBinOp::MaxS => {
+                                get(code, cx, *a);
+                                get(code, cx, *b);
+                                emit_simd(code, vintcmp_sub(VShape::I64x2, VICmpOp::GtS).unwrap());
+                            }
+                            VIntBinOp::MinU => emit_i64x2_cmp_u(cx, code, *a, *b, VICmpOp::LtS),
+                            VIntBinOp::MaxU => emit_i64x2_cmp_u(cx, code, *a, *b, VICmpOp::GtS),
+                            _ => unreachable!(),
+                        }
+                        emit_simd(code, 82); // v128.bitselect(a, b, mask)
+                        set_result(cx, code, k, &mut next_val);
+                    }
+                    VBinOp::IntCmp(
+                        VShape::I64x2,
+                        cmp_op @ (VICmpOp::LtU | VICmpOp::GtU | VICmpOp::LeU | VICmpOp::GeU),
+                    ) => {
+                        let signed_op = match cmp_op {
+                            VICmpOp::LtU => VICmpOp::LtS,
+                            VICmpOp::GtU => VICmpOp::GtS,
+                            VICmpOp::LeU => VICmpOp::LeS,
+                            VICmpOp::GeU => VICmpOp::GeS,
+                            _ => unreachable!(),
+                        };
+                        emit_i64x2_cmp_u(cx, code, *a, *b, signed_op);
+                        set_result(cx, code, k, &mut next_val);
+                    }
+                    VBinOp::DotI8 => {
+                        // Exact wrapping i16 pairwise dot of signed i8 lanes (mirrors Cranelift
+                        // and OpOracle `simd_dot_i8`): extmul_{low,high}_s → even/odd shuffle → i16x8.add.
+                        let low = vextmul_sub(VShape::I16x8, VWidenOp::LowS).unwrap();
+                        let high = vextmul_sub(VShape::I16x8, VWidenOp::HighS).unwrap();
+                        get(code, cx, *a);
+                        get(code, cx, *b);
+                        emit_simd(code, low);
+                        get(code, cx, *a);
+                        get(code, cx, *b);
+                        emit_simd(code, high);
+                        emit_simd(code, 13); // even i16 lanes [p0, p2, ..., p14]
+                        code.extend_from_slice(&[
+                            0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29,
+                        ]);
+                        get(code, cx, *a);
+                        get(code, cx, *b);
+                        emit_simd(code, low);
+                        get(code, cx, *a);
+                        get(code, cx, *b);
+                        emit_simd(code, high);
+                        emit_simd(code, 13); // odd i16 lanes [p1, p3, ..., p15]
+                        code.extend_from_slice(&[
+                            2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31,
+                        ]);
+                        emit_simd(code, vintbin_sub(VShape::I16x8, VIntBinOp::Add).unwrap());
+                        set_result(cx, code, k, &mut next_val);
+                    }
+                    other => {
+                        get(code, cx, *a);
+                        get(code, cx, *b);
+                        let mut nan_ty: Option<temen_ir::FloatTy> = None;
+                        let sub = match other {
+                            VBinOp::Int(shape, op) => vintbin_sub(shape, op)
+                                .ok_or(Error::Unsupported("v128 int bin shape/op"))?,
+                            VBinOp::IntCmp(shape, op) => vintcmp_sub(shape, op)
+                                .ok_or(Error::Unsupported("v128 int cmp shape/op"))?,
+                            VBinOp::Float(shape, op) => {
+                                let s = vfloatbin_sub(shape, op)
+                                    .ok_or(Error::Unsupported("v128 float bin shape"))?;
+                                if matches!(op, VFloatBinOp::Min | VFloatBinOp::Max) {
+                                    nan_ty = Some(match shape {
+                                        VShape::F32x4 => temen_ir::FloatTy::F32,
+                                        _ => temen_ir::FloatTy::F64,
+                                    });
+                                }
+                                s
+                            }
+                            VBinOp::FloatCmp(shape, op) => vfloatcmp_sub(shape, op)
+                                .ok_or(Error::Unsupported("v128 float cmp shape"))?,
+                            VBinOp::Bit(op) => vbitbin_sub(op),
+                            VBinOp::Swizzle => 14, // i8x16.swizzle
+                            VBinOp::Sat(shape, op) => vsatbin_sub(shape, op)
+                                .ok_or(Error::Unsupported("v128 sat shape/op"))?,
+                            VBinOp::Narrow(shape, op) => vnarrow_sub(shape, op)
+                                .ok_or(Error::Unsupported("v128 narrow shape"))?,
+                            VBinOp::PMinMax(shape, op) => vpminmax_sub(shape, op)
+                                .ok_or(Error::Unsupported("v128 pminmax shape"))?,
+                            VBinOp::Avgr(shape) => {
+                                vavgr_sub(shape).ok_or(Error::Unsupported("v128 avgr shape"))?
+                            }
+                            VBinOp::Dot => 186, // i32x4.dot_i16x8_s
+                            VBinOp::DotI8 => unreachable!("handled above"),
+                            VBinOp::ExtMul(shape, op) => vextmul_sub(shape, op)
+                                .ok_or(Error::Unsupported("v128 extmul shape"))?,
+                            VBinOp::Q15MulrSat => 130, // i16x8.q15mulr_sat_s
+                        };
+                        emit_simd(code, sub);
+                        if let Some(ty) = nan_ty {
+                            emit_canonical_nan(code, cx.local_of[next_val], ty, true);
+                        }
+                        set_result(cx, code, k, &mut next_val);
+                    }
                 }
-                set_result(cx, code, k, &mut next_val);
             }
             Inst::VTernary { op, a, b, c } => match *op {
                 VTernaryOp::Bitselect => {

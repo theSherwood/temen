@@ -232,20 +232,7 @@ pub fn parity(inst: &Inst) -> [Cell; 4] {
         | Inst::Cast { .. }
         | Inst::RefFunc { .. } => row(F, F),
 
-        // Unary integer ops. wasm has `extend8_s`/`extend16_s` (both widths) and `i64.extend32_s`,
-        // but **not** `i32.extend32_s` (it is the identity, so wasm defines no opcode) — the one
-        // sub-op split in this family.
-        Inst::IntUn {
-            ty: IntTy::I32,
-            op: IntUnOp::Extend32S,
-            ..
-        } => row(
-            F,
-            cell(
-                Status::Declines,
-                "i32.extend32_s is the identity; no wasm opcode",
-            ),
-        ),
+        // Unary integer ops: all lower on both JITs (`i32.extend32_s` is an identity no-op on wasm-JIT, #3507).
         Inst::IntUn { .. } => row(F, F),
 
         // Scalar fused multiply-add: Cranelift has `fma`; core wasm has no scalar FMA opcode.
@@ -333,40 +320,8 @@ pub fn parity(inst: &Inst) -> [Cell; 4] {
         | Inst::VReduce { .. }
         | Inst::Shuffle { .. } => row(F, F),
 
-        // `i64x2` min/max: Cranelift synthesizes it (per-lane compare + `bitselect`, since x86/aarch64
-        // have no native `i64` vector min/max); wasm has no `i64x2` min/max opcode, so the wasm-JIT
-        // folds it to the interp — the same treatment as `i8x16.mul`.
-        Inst::VBin {
-            op:
-                VBinOp::Int(
-                    VShape::I64x2,
-                    VIntBinOp::MinS | VIntBinOp::MinU | VIntBinOp::MaxS | VIntBinOp::MaxU,
-                ),
-            ..
-        } => row(F, cell(Status::Declines, "no i64x2 min/max op in wasm")),
-        // `i8x16.mul` has no wasm opcode (wasm omits byte-lane multiply); Cranelift synthesizes it
-        // (widen → `i16x8` multiply → low-byte pack).
-        Inst::VBin {
-            op: VBinOp::Int(VShape::I8x16, VIntBinOp::Mul),
-            ..
-        } => row(F, cell(Status::Declines, "no i8x16.mul opcode in wasm")),
-        // Lane integer compares. wasm omits the **unsigned `i64x2`** compares (`lt_u`/`gt_u`/`le_u`/
-        // `ge_u`); Cranelift legalizes every shape.
-        Inst::VBin {
-            op:
-                VBinOp::IntCmp(
-                    VShape::I64x2,
-                    VICmpOp::LtU | VICmpOp::GtU | VICmpOp::LeU | VICmpOp::GeU,
-                ),
-            ..
-        } => row(
-            F,
-            cell(Status::Declines, "no unsigned i64x2 compare in wasm"),
-        ),
-        // Relaxed-SIMD i8 dot: Cranelift lowers it; core wasm has no opcode.
-        Inst::VBin {
-            op: VBinOp::DotI8, ..
-        } => row(F, cell(Status::Declines, NO_WASM_OP)),
+        // All v128 binary ops lower on both JITs (#3507: wasm-JIT synthesizes `i8x16.mul`,
+        // `i64x2` unsigned compares & min/max, and `i16x8.dot_i8x16_s` in core wasm SIMD).
         Inst::VBin { .. } => row(F, F),
 
         // Relaxed-SIMD fused multiply-add: Cranelift picks the fused behavior; core wasm has no opcode.

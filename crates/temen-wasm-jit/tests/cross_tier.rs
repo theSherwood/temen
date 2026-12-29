@@ -44,7 +44,7 @@ block 0 (v0: i64) {
   vaddr = i64.const 16484
   i64.store vaddr vread
   vs = i64x2.splat v0
-  vd = i16x8.dot_i8x16_s vs vs
+  vd = f64x2.fma vs vs vs
   ve = i64x2.extract_lane 0 vd
   return ve
   }
@@ -259,7 +259,7 @@ block 0 (v0: i64) {
   vaddr = i64.const 16484
   i64.store vaddr vread
   vs = i64x2.splat v0
-  vd = i16x8.dot_i8x16_s vs vs
+  vd = f64x2.fma vs vs vs
   ve = i64x2.extract_lane 0 vd
   return ve
   }
@@ -305,7 +305,7 @@ block 0 (v0: i64) {
   va8 = i64.const 16392
   vread = i64.load va8
   vs = i64x2.splat v0
-  vd = i16x8.dot_i8x16_s vs vs
+  vd = f64x2.fma vs vs vs
   ve = i64x2.extract_lane 0 vd
   vz = i64.const 0
   vfold = i64.mul ve vz
@@ -366,7 +366,7 @@ block 0 (v0: i64) {
   vaddr = i64.const 16484
   i64.store vaddr vread
   vs = i64x2.splat v0
-  vd = i16x8.dot_i8x16_s vs vs
+  vd = f64x2.fma vs vs vs
   ve = i64x2.extract_lane 0 vd
   return ve
   }
@@ -493,7 +493,7 @@ block 0 (v0: v128, v1: i64) {
   vread = i64.load va8
   vaddr = i64.const 16484
   i64.store vaddr vread
-  vd = i16x8.dot_i8x16_s v0 v0
+  vd = f64x2.fma v0 v0 v0
   vz = i64x2.splat v1
   vsum = i64x2.add vd vz
   return vsum

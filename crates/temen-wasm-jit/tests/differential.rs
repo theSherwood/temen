@@ -1639,10 +1639,10 @@ fn call_indirect_badsig_trap() {
 fn fail_closed() {
     for (name, src) in [
         (
-            // The core v128 lane ops are now in-subset; the *deferred* SIMD family
-            // (widening/reduction — here `i16x8.dot_i8x16_s`) is what still fails closed.
-            "simd_dot",
-            "func (i64) -> (i64) {\nblock 0 (v0: i64) {\n  v1 = i64x2.splat v0\n  v2 = i16x8.dot_i8x16_s v1 v1\n  v3 = i64x2.extract_lane 0 v2\n  return v3\n  }\n}\n",
+            // Core v128 ops (including synthesized `i16x8.dot_i8x16_s`, #3507) are in-subset;
+            // relaxed-SIMD FMA (`f64x2.fma`) still fails closed.
+            "simd_fma",
+            "func (i64) -> (i64) {\nblock 0 (v0: i64) {\n  v1 = i64x2.splat v0\n  v2 = f64x2.fma v1 v1 v1\n  v3 = i64x2.extract_lane 0 v2\n  return v3\n  }\n}\n",
         ),
         (
             // scalar `fma` has no core-wasm opcode (relaxed-SIMD only), so it stays interpreter-tier.

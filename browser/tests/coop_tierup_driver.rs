@@ -7929,3 +7929,88 @@ fn browser_compat_suite_matches_manifest_3357() {
         Err(msg) => panic!("{msg}"),
     }
 }
+
+/// `#3508`: real `wasmi` emitted-wasm verification over SoftMMU PTEs for a guest that grows its
+/// window (`AddressSpace.map`), protects a page read-only (`AddressSpace.protect`), reads the RO
+/// page and writes the grown page from an emitted leaf (non-vacuous `tierups >= 1`), and traps
+/// `MemoryFault` if the emitted leaf writes the RO page.
+#[test]
+fn softmmu_grow_and_ro_guard_emitted_3508() {
+    let _g = ffi_guard();
+    let (_out_h, mem_h) = onramp_out_mem_handles();
+    let make_src = |write_ro: bool| {
+        let store_target = if write_ro { "32768" } else { "65552" };
+        format!(
+            r#"memory 16
+data 32768 "ABCD"
+func () -> (i64) {{
+block 0 () {{
+  vas = i32.const {mem_h}
+  voff = i64.const 65536
+  vlen = i64.const 65536
+  vprot = i32.const 3
+  vr0 = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vro_off = i64.const 32768
+  vro_len = i64.const 16384
+  vro = i32.const 1
+  vr1 = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vro_off, vro_len, vro)
+  vaddr = i64.const {store_target}
+  vgot = call 1 (vaddr, vro_off)
+  vs = i64.add vr0 vr1
+  vout = i64.add vs vgot
+  return vout
+  }}
+}}
+func (i64, i64) -> (i64) {{
+block 0 (vdst: i64, vro: i64) {{
+  vmark = i64.const 424242
+  i64.store vdst vmark
+  vl = i64.load vdst
+  vr = i32.load8_u vro
+  vr64 = i64.extend_i32_u vr
+  vsum = i64.add vl vr64
+  return vsum
+  }}
+}}
+export 0 func "_start" 0
+"#
+        )
+    };
+    for &write_ro in &[false, true] {
+        let src = make_src(write_ro);
+        let m = temen_text::parse_module(&src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let bytes = temen_encode::encode_module(&m);
+        let want = onramp_exec_root(&m, b"");
+        let opened = temen_coop_open(
+            bytes.as_ptr(),
+            bytes.len(),
+            core::ptr::null(),
+            0,
+            0,
+            core::ptr::null(),
+            0,
+            0,
+        );
+        assert_eq!(opened, 0, "coop open failed (write_ro={write_ro})");
+        let (_d, tierups) = drive_coop_b2_session_allow_trap(&m);
+        assert!(
+            tierups >= 1,
+            "write_ro={write_ro}: leaf must actually execute emitted on wasmi SoftMMU"
+        );
+        assert_eq!(
+            temen_status(),
+            want.status,
+            "write_ro={write_ro}: status parity with oracle"
+        );
+        if !write_ro {
+            assert_eq!(
+                temen_coop_value(),
+                424242 + i64::from(b'A'),
+                "grown write + RO read must return exact sum"
+            );
+            assert_eq!(temen_coop_value(), want.value);
+        }
+        temen_coop_close();
+    }
+}

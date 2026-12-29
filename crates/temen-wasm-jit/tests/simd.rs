@@ -549,21 +549,180 @@ fn extmul_dot() {
     diff("extmul_dot", EXTMUL_DOT, ARGS);
 }
 
+/// Synthesized core-wasm lowerings (#3507): `i32.extend32_s`, `i8x16.mul`, `i64x2.{lt,gt,le,ge}_u`,
+/// `i64x2.{min,max}_{s,u}`, and `i16x8.dot_i8x16_s` — all pinned bit-exact against `OpOracle`.
+#[test]
+fn synthesized_i32_extend32_s() {
+    let src = r#"
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i32.wrap_i64 v0
+  v2 = i32.extend32_s v1
+  v3 = i64.extend_i32_u v2
+  return v3
+  }
+}
+"#;
+    diff("i32_extend32_s", src, ARGS);
+}
+
+#[test]
+fn synthesized_i8x16_mul() {
+    let c = 0x807f_ff03_fe05_0201u64 as i64;
+    let src = format!(
+        r#"
+func (i64) -> (i64) {{
+block 0 (v0: i64) {{
+  va = i64x2.splat v0
+  vc = i64.const {c}
+  vb = i64x2.splat vc
+  vp = i8x16.mul va vb
+  vlo = i64x2.extract_lane 0 vp
+  vhi = i64x2.extract_lane 1 vp
+  vr = i64.xor vlo vhi
+  return vr
+  }}
+}}
+"#
+    );
+    let sweep = &[
+        0,
+        1,
+        -1,
+        i64::MIN,
+        i64::MAX,
+        0x8080_7f7f_ffff_0001u64 as i64,
+        0x0102_0304_0506_0708,
+        0xfedc_ba98_7654_3210u64 as i64,
+    ];
+    diff("i8x16_mul", &src, sweep);
+}
+
+#[test]
+fn synthesized_i64x2_unsigned_cmp() {
+    let sweep = &[
+        0,
+        1,
+        2,
+        -1,
+        -2,
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MAX,
+        i64::MAX - 1,
+        0x7fff_ffff_ffff_ffff,
+        0x8000_0000_0000_0000u64 as i64,
+    ];
+    let min_i64 = i64::MIN;
+    for op in ["lt_u", "gt_u", "le_u", "ge_u"] {
+        let src = format!(
+            r#"
+func (i64) -> (i64) {{
+block 0 (v0: i64) {{
+  va = i64x2.splat v0
+  v1 = i64.const {min_i64}
+  vb0 = i64x2.splat v1
+  v2 = i64.const 1
+  vb = i64x2.replace_lane 1 vb0 v2
+  vc = i64x2.{op} va vb
+  r0 = i64x2.extract_lane 0 vc
+  r1 = i64x2.extract_lane 1 vc
+  v3 = i64.const 1
+  r1s = i64.shl r1 v3
+  out = i64.xor r0 r1s
+  return out
+  }}
+}}
+"#
+        );
+        diff(&format!("i64x2_{op}"), &src, sweep);
+    }
+}
+
+#[test]
+fn synthesized_i64x2_minmax() {
+    let sweep = &[
+        0,
+        1,
+        2,
+        -1,
+        -2,
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MAX,
+        i64::MAX - 1,
+    ];
+    for op in ["min_s", "min_u", "max_s", "max_u"] {
+        let src = format!(
+            r#"
+func (i64) -> (i64) {{
+block 0 (v0: i64) {{
+  va = i64x2.splat v0
+  v1 = i64.const -1
+  vb0 = i64x2.splat v1
+  v2 = i64.const 0
+  vb = i64x2.replace_lane 1 vb0 v2
+  vr = i64x2.{op} va vb
+  r0 = i64x2.extract_lane 0 vr
+  r1 = i64x2.extract_lane 1 vr
+  out = i64.add r0 r1
+  return out
+  }}
+}}
+"#
+        );
+        diff(&format!("i64x2_{op}"), &src, sweep);
+    }
+}
+
+#[test]
+fn synthesized_i16x8_dot_i8x16_s() {
+    let c = 0x8080_7f80_ff01_0203u64 as i64;
+    let src = format!(
+        r#"
+func (i64) -> (i64) {{
+block 0 (v0: i64) {{
+  va = i64x2.splat v0
+  vc = i64.const {c}
+  vb = i64x2.splat vc
+  vd = i16x8.dot_i8x16_s va vb
+  r0 = i64x2.extract_lane 0 vd
+  r1 = i64x2.extract_lane 1 vd
+  out = i64.xor r0 r1
+  return out
+  }}
+}}
+"#
+    );
+    // Includes 0x8080... * 0x8080... -> (-128)*(-128) + (-128)*(-128) = 32768 -> wraps to -32768.
+    let sweep = &[
+        0,
+        1,
+        -1,
+        i64::MIN,
+        i64::MAX,
+        0x8080_8080_8080_8080u64 as i64,
+        0x7f7f_7f7f_7f7f_7f7f,
+        0x807f_01ff_fe02_0380u64 as i64,
+        0x0102_0304_0506_0708,
+    ];
+    diff("i16x8_dot_i8x16_s", &src, sweep);
+}
+
 /// The SIMD ops that stay deferred (fail-closed → the module stays on the interpreter): **relaxed**
-/// SIMD only — `VFma` (`fma`/`fnma`) and `VDotI8` (`i16x8.dot_i8x16_s`), neither of which has a
-/// core-wasm opcode. A module containing either is Unsupported as a whole.
+/// SIMD FMA only (`f32x4`/`f64x2` `fma`/`fnma`), which have no core-wasm single-rounding opcode.
 #[test]
 fn fail_closed_simd() {
     for (name, body) in [
-        ("fma", "vf = f64.reinterpret_i64 v0\n  v1 = f64x2.splat vf\n  v2 = f64x2.fma v1 v1 v1\n  v3 = f64x2.extract_lane 0 v2\n  v4 = i64.reinterpret_f64 v3\n  return v4"),
-        ("dot_i8", "v1 = i64x2.splat v0\n  v2 = i16x8.dot_i8x16_s v1 v1\n  v3 = i64x2.extract_lane 0 v2\n  return v3"),
+        ("f64x2_fma", "vf = f64.reinterpret_i64 v0\n  v1 = f64x2.splat vf\n  v2 = f64x2.fma v1 v1 v1\n  v3 = f64x2.extract_lane 0 v2\n  v4 = i64.reinterpret_f64 v3\n  return v4"),
+        ("f32x4_fma", "v32 = i32.wrap_i64 v0\n  vf = f32.reinterpret_i32 v32\n  v1 = f32x4.splat vf\n  v2 = f32x4.fma v1 v1 v1\n  v3 = i64x2.extract_lane 0 v2\n  return v3"),
     ] {
         let src = format!("func (i64) -> (i64) {{\nblock 0 (v0: i64) {{\n  {body}\n  }}\n}}\n");
         let m = temen_text::parse_module(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
         temen_verify::verify_module(&m).unwrap_or_else(|e| panic!("{name}: verify: {e:?}"));
         assert!(
             compile_module(&m).is_err(),
-            "{name}: relaxed SIMD op must be Unsupported on the wasm tier"
+            "{name}: relaxed SIMD FMA op must be Unsupported on the wasm tier"
         );
     }
 }
