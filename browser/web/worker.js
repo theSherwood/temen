@@ -75,11 +75,16 @@ const x2_spawn = (threadStart, memId, handOff) => {
   return 0;
 };
 
-const x2Fuel = () => {
-  if (Atomics.load(new BigInt64Array(memory.buffer), x2Over / 8) !== 0n) return undefined;
+const x2DrawFuel = (cap = X2_SLICE) => ex.temen_x2_fuel_draw(cap);
+const x2RefundFuel = (rem) => ex.temen_x2_fuel_refund(rem);
+const x2RefillFuel = (extra = 0n, cap = X2_SLICE) => {
+  // Rust's `temen_x2_fuel_refill` checks poll flags (`SIGSTOP` pause-wait, `SIGKILL`/end abort)
+  // and refills from the task's `BudgetTree` (`#1997`, `#2280`).
+  const res = ex.temen_x2_fuel_refill(cap, extra);
+  if (res < 0n) return undefined;
   if (x2Child && ex.temen_x2_paged()) x2Child.pagestateAt();
   x2Slices++;
-  return X2_SLICE;
+  return res;
 };
 const x2Bytes = (len) => {
   if (len === 0) return null;
@@ -105,7 +110,9 @@ const x2Opts = {
   deliverFaultAddr: (addr) => ex.temen_x2_deliver_fault_addr(addr),
   spillBytes: () => ex.temen_x2_spill_bytes(),
   spillPtr: () => ex.temen_x2_spill_ptr(),
-  fuelOut: x2Fuel,
+  drawFuel: x2DrawFuel,
+  refundFuel: x2RefundFuel,
+  refillFuel: x2RefillFuel,
   tls: () => ex.temen_x2_tls(),
   setTls: (v) => ex.temen_x2_set_tls(v),
 };
@@ -155,7 +162,8 @@ const x2Enter = (module, win, mapped, over) => {
     const ps = Number(ex.temen_x2_pagestate_ptr());
     for (const g of tier.pagestateGlobals) g.value = ps;
   }
-  for (const g of tier.fuelGlobals) g.value = X2_SLICE;
+  tier.resetFuelSpent();
+  tier.armFuel();
   tier.armEnv();
   if (taskTierupCell) Atomics.add(new Int32Array(memory.buffer), taskTierupCell >> 2, 1); // the run's count
   return [tier, x2Win, program];
@@ -183,7 +191,9 @@ const x2ChildEnter = (mem, module, mapped, over) => {
         ex.temen_x2_pagestate_version(),
       ],
       deliverFaultAddr: (addr) => ex.temen_x2_deliver_fault_addr(addr),
-      fuelOut: x2Fuel,
+      drawFuel: x2DrawFuel,
+      refundFuel: x2RefundFuel,
+      refillFuel: x2RefillFuel,
       tls: () => ex.temen_x2_tls(),
       setTls: (v) => ex.temen_x2_set_tls(v),
     });
@@ -207,7 +217,8 @@ const x2ChildEnter = (mem, module, mapped, over) => {
     const at = x2Child.pagestateAt();
     for (const g of x2Child.pagestateGlobals) g.value = at;
   }
-  for (const g of x2Child.fuelGlobals) g.value = X2_SLICE;
+  x2Child.resetFuelSpent();
+  x2Child.armFuel();
   x2Child.armEnv();
   if (taskTierupCell) Atomics.add(new Int32Array(memory.buffer), taskTierupCell >> 2, 1); // the run's count
   return [x2Child, x2Child.win, x2Child.program()];
@@ -225,12 +236,14 @@ const x2Call = (enter, out, res) => {
   }
   try {
     const ret = f(win, tier.envCell, ...args);
+    tier.commitFuel();
     tier.saveTls();
     const rets = ret === undefined ? [] : Array.isArray(ret) ? ret : [ret];
     const view = new BigInt64Array(memory.buffer); // the emitted code may have grown the memory
     for (let i = 0; i < rets.length; i++) view[(out >>> 3) + i] = res(rets[i], i);
     return rets.length;
   } catch (e) {
+    tier.commitFuel();
     tier.saveTls();
     return -1 - tier.trapOf(e);
   }
@@ -240,19 +253,18 @@ const x2Call = (enter, out, res) => {
 // over a child's own memory, the child's granted module. The fuel the call spent goes to `work`,
 // for the run's tier-up profile.
 const x2_tierup = (module, func, argv, argc, win, mapped, over, out, mem, work) => {
-  let fuel, slices;
+  let activeTier;
   const n = x2Call(() => {
     const [tier, base, program] =
       mem < 0 ? x2Enter(module, win, mapped, over) : x2ChildEnter(mem, module, mapped, over);
+    activeTier = tier;
     const at = argv >>> 3, view = new BigInt64Array(memory.buffer);
     const args = [];
     for (let i = 0; i < argc; i++) args.push(view[at + i]);
-    fuel = program.fuel;
-    slices = x2Slices;
     return [tier, base, program['f' + func], args];
   }, out, (r) => BigInt(r));
-  if (fuel) {
-    const spent = BigInt(x2Slices - slices) * X2_SLICE + X2_SLICE - fuel.value;
+  if (activeTier) {
+    const spent = activeTier.takeFuelSpent();
     new BigUint64Array(memory.buffer)[work >>> 3] = spent > 0n ? spent : 0n;
   }
   return n;

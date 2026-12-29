@@ -9342,6 +9342,75 @@ pub extern "C" fn temen_coop_set_tls(val: i64) {
     }
 }
 
+/// `#1997` — draw up to `max_slice` fuel units from the pending cooperative task's `FuelCell` /
+/// `BudgetTree` for an emitted wasm-JIT slice. Returns `>= 0` on admission, or `-1` if the domain
+/// was killed/ended (staging the exact trap for [`temen_coop_deliver_trap`]).
+#[no_mangle]
+pub extern "C" fn temen_coop_fuel_draw(max_slice: u64) -> i64 {
+    let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }) else {
+        return max_slice.min(i64::MAX as u64) as i64;
+    };
+    match s.run.draw_emitted_fuel(max_slice) {
+        Ok(n) => n as i64,
+        Err(t) => {
+            s.pending_bounce_trap = Some(t);
+            -1
+        }
+    }
+}
+
+/// `#1997` — refund `remaining` unburned fuel units from an emitted wasm-JIT slice back to the
+/// pending cooperative task's `FuelCell` (before a bounce, on return, or on trap).
+#[no_mangle]
+pub extern "C" fn temen_coop_fuel_refund(remaining: i64) {
+    if remaining <= 0 {
+        return;
+    }
+    if let Some(s) = unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() } {
+        s.run.refund_emitted_fuel(remaining as u64);
+    }
+}
+
+/// `#1997` — refill the emitted `$fuel` global at an `env.trap(OUT_OF_FUEL)` checkpoint from the
+/// pending task's `BudgetTree`. Returns `M - 1 >= 0` to continue (1 unit pays for the triggering
+/// safepoint), or `-1` when the budget chain is exhausted or the domain was killed/ended.
+#[no_mangle]
+pub extern "C" fn temen_coop_fuel_refill(max_slice: u64, extra_burned: u64) -> i64 {
+    let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }) else {
+        return -1;
+    };
+    match s.run.refill_emitted_fuel(max_slice, extra_burned) {
+        Ok(Some(n)) => n as i64,
+        Ok(None) => -1,
+        Err(t) => {
+            s.pending_bounce_trap = Some(t);
+            -1
+        }
+    }
+}
+
+/// `#2280` — JSPI leaf preemption checkpoint at a fuel slice boundary.
+/// Returns `1` if the leaf was parked/yielded to `CoopPump` (JS suspends until `COOP_RUN_RESUME`),
+/// `0` if no sibling tasks or control flags require yielding (stay inline), or `-1` if the domain
+/// was killed/ended (staging the exact trap).
+#[no_mangle]
+pub extern "C" fn temen_coop_leaf_yield() -> i32 {
+    let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }) else {
+        return 0;
+    };
+    match s.run.yield_emitted_leaf() {
+        Ok(true) => {
+            s.pending = None;
+            1
+        }
+        Ok(false) => 0,
+        Err(t) => {
+            s.pending_bounce_trap = Some(t);
+            -1
+        }
+    }
+}
+
 /// Deliver a trap from the emitted unit for the pending JIT_INVOKE (a bounce callback's staged trap in
 /// preference, so a callback's `exit` ends the run as `STATUS_EXIT` exactly as interpreted; otherwise
 /// `code` names it — see [`emitted_kernel_trap`]).

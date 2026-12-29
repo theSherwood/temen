@@ -681,6 +681,109 @@ if (sr.opened !== 0) {
   if (sr.tierups < 1) fail(`SharedRegion root must execute on emitted wasm-JIT: tierups=${sr.tierups}`);
   if (!engineMem(sr)) fail(`SharedRegion root must use FramePool engine memory (-1): ${show([...sr.mems])}`);
 }
+
+// 6g. #1997: a detached child spawned under a tight Budget fuel ceiling traps OutOfFuel on
+// emitted wasm-JIT identically to the bytecode oracle (instead of escaping on 2^61 fuel), and
+// succeeds once given sufficient fuel.
+const FUEL_CHILD_SRC = String.raw`memory 16
+data ro 40960 "instantiator"
+data ro 40976 "budget"
+data ro 40984 "child"
+data ro 40992 "stdout"
+func () -> (i64) {
+block 0 () {
+  vip = i64.const 40960
+  vil = i64.const 12
+  vinst = self.resolve vip vil
+  vbp = i64.const 40976
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vcp = i64.const 40984
+  vcl = i64.const 5
+  vc = self.resolve vcp vcl
+  vrec = i64.const 34816
+  vw0 = i64.const -4294967296
+  i64.store vrec vw0
+  i32.store vrec vc offset=8
+  i32.store vrec vb offset=12
+  vw6 = i64.const 4294967295
+  i64.store vrec vw6 offset=48
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
+  vsl = i64.const 35840
+  i64.store vsl vj_st
+  vop = i64.const 40992
+  vol = i64.const 6
+  vout = self.resolve vop vol
+  vlen8 = i64.const 8
+  vw = call.cap 0 1 (i64, i64) -> (i64) vout (vsl, vlen8)
+  return vj_st
+  }
+}
+func (i64) -> (i64) {
+block 0 (vinst: i64) {
+  vn = i64.const 2000
+  vr = call 2 (vn)
+  return vr
+  }
+}
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  br 1 (vz, vz)
+  }
+block 1 (vi: i64, vacc: i64) {
+  vdone = i64.ge_u vi vn
+  br_if vdone 3 (vacc) 2 ()
+  }
+block 2 () {
+  v1 = i64.const 1
+  vn2 = i64.add vi v1
+  va2 = i64.add vacc vn2
+  br 1 (vn2, va2)
+  }
+block 3 (vout: i64) {
+  return vout
+  }
+}
+export 0 func "_start" 0
+export 1 func "_child" 1
+`;
+const fuelGuest = parse(FUEL_CHILD_SRC);
+const runFuelCase = async (fuelCap) => {
+  ex.temen_onramp_stage_budget(fuelCap, BigInt(16 << 20), -1n);
+  const want = oracle(fuelGuest);
+  const seenPrograms = [];
+  ex.temen_onramp_stage_budget(fuelCap, BigInt(16 << 20), -1n);
+  const opened = withGuest(fuelGuest, (p, n) => ex.temen_coop_open(p, n, 0, 0, 1, 0, 0, 0));
+  let ret = -1;
+  if (opened === 0) {
+    ret = await driveCoopTierupRun({ ...ex,
+      temen_coop_module: () => {
+        const m = ex.temen_coop_module();
+        seenPrograms.push(m);
+        return m;
+      } }, memory, {});
+  }
+  return { opened, ret, want, got: { status: ex.temen_status(), out: outWord() }, seenPrograms };
+};
+const fuelTight = await runFuelCase(500n);
+if (fuelTight.want.status !== 0 || fuelTight.want.out === 0n) {
+  fail(`fuel-capped child oracle must report non-zero trap status: ${show(fuelTight.want)}`);
+}
+if (fuelTight.opened !== 0 || fuelTight.ret !== 0 || fuelTight.got.out !== fuelTight.want.out) {
+  fail(`emitted child under 500 fuel: ${show(fuelTight.got)}, oracle ${show(fuelTight.want)}`);
+}
+if (!fuelTight.seenPrograms.includes(1)) {
+  fail(`fuel-capped child must tier up program 1: saw ${show(fuelTight.seenPrograms)}`);
+}
+const fuelEnough = await runFuelCase(10000n);
+if (fuelEnough.want.status !== 0 || fuelEnough.want.out !== 0n) {
+  fail(`10000-fuel child oracle must succeed: ${show(fuelEnough.want)}`);
+}
+if (fuelEnough.opened !== 0 || fuelEnough.ret !== 0 || fuelEnough.got.out !== 0n) {
+  fail(`emitted child under 10000 fuel must succeed: ${show(fuelEnough.got)}`);
+}
 ex.temen_coop_reset_hotness();
 
 if (process.exitCode) process.exit(process.exitCode);
@@ -688,4 +791,5 @@ console.log(`${growOk()}; a child image tiers up as program `
   + `${show([...new Set(childPrograms)])} over memories ${show([...new Set(childMems)])}; `
   + `a root grown past 256 MiB via sparse FramePool (the engine's grew ${big.grew} bytes), a 10 MiB map past an `
   + `8 MiB grant refused (${capped.got?.out}), a 4 GiB window refused, a page-checked child `
-  + `grown past 240 MiB (a ${pagedTable}-byte page-state table), and a SharedRegion root tiered up (${sr.tierups} tier-up(s))`);
+  + `grown past 240 MiB (a ${pagedTable}-byte page-state table), a SharedRegion root tiered up (${sr.tierups} tier-up(s)), `
+  + `and a fuel-capped child trapped (${fuelTight.got.out}) matching oracle`);
