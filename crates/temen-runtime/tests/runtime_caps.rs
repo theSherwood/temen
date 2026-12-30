@@ -4176,3 +4176,447 @@ block 0 () {
         "using a withheld host GrantKind::Module after thaw must trap CapFault"
     );
 }
+
+#[test]
+fn manifest_op_arity_rejects_c_abi_vm_map_1524() {
+    // 4-param C-ABI `vm_map(addr, len, prot, flags)` does NOT match canonical 3-param
+    // `AddressSpace::map(addr, len, prot)` and must NOT auto-bind (#1524).
+    let bad = parse(
+        r#"
+memory 18
+import 0 "vm_map" (i64, i64, i32, i32) -> (i64)
+func () -> (i64) {
+block 0 () {
+  va = i64.const 262144
+  vl = i64.const 65536
+  vp = i32.const 3
+  vf = i32.const 0
+  vr = call.import 0 (va, vl, vp, vf)
+  return vr
+}
+}
+"#,
+    );
+    let make_cfg = |mode: RunMode, _clif: bool| RunConfig {
+        mode,
+        reserved_size_log2: Some(20),
+        initial_grants: vec![InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    run_all_engines(&bad, &[], make_cfg, |label, out| {
+        assert_eq!(
+            out.exit,
+            ContextExit::Trapped(Trap::CapFault),
+            "{label}: 4-param C-ABI vm_map must refuse auto-bind and trap CapFault"
+        );
+    });
+
+    // Canonical 3-param `vm_map(addr, len, prot)` MUST bind and succeed.
+    let good = parse(
+        r#"
+memory 18
+import 0 "vm_map" (i64, i64, i32) -> (i64)
+func () -> (i64) {
+block 0 () {
+  va = i64.const 262144
+  vl = i64.const 65536
+  vp = i32.const 3
+  vr = call.import 0 (va, vl, vp)
+  return vr
+}
+}
+"#,
+    );
+    run_all_engines(&good, &[], make_cfg, |label, out| {
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![0]),
+            "{label}: canonical 3-param vm_map must auto-bind and succeed"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn file_backed_shared_region_truncation_traps_without_sigbus_3005() {
+    use std::io::Write;
+    use temen_kernel::MemSpaceId;
+    use temen_mem::SharedMem;
+    use temen_runtime::RuntimeSharedRegion;
+
+    struct TruncateCap {
+        file: Mutex<std::fs::File>,
+    }
+    impl CapHandler for TruncateCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            let f = self.file.lock().unwrap();
+            f.set_len(0).expect("truncate backing file to 0");
+            CapOutcome::Ready(vec![0])
+        }
+    }
+
+    let mut m = parse(
+        r#"
+memory 18
+func () -> (i64) {
+block 0 () {
+  vpr = i64.const 28672
+  vlr = i64.const 3
+  vreg = self.resolve vpr vlr
+
+  vpt = i64.const 28688
+  vlt = i64.const 5
+  vtrunc = self.resolve vpt vlt
+
+  voff = i64.const 262144
+  vz = i64.const 0
+  vlen = i64.const 65536
+  vrw = i32.const 3
+  _mr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (voff, vz, vlen, vrw)
+
+  ; Initial load reads the written byte (0x42) before truncation.
+  vbefore = i64.load voff
+  vsave = i64.const 16384
+  i64.store vsave vbefore
+
+  ; Host truncates backing file to 0 bytes; subsequent load must trap MemoryFault (no SIGBUS).
+  _tr = call.cap 200 0 () -> (i64) vtrunc ()
+  vafter = i64.load voff
+  return vafter
+}
+}
+"#,
+    );
+    push_str(&mut m, 28672, b"reg");
+    push_str(&mut m, 28688, b"trunc");
+
+    let run_one = |label: &str, mode: RunMode, cranelift: bool| {
+        let mut path = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        path.push(format!(
+            "temen_3005_{}_{}_{}.bin",
+            std::process::id(),
+            label.replace(['(', ')', ' '], "_"),
+            nanos
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create temp backing file");
+        let mut page = vec![0u8; 65536];
+        page[0] = 0x42;
+        file.write_all(&page).expect("seed backing page");
+        file.sync_all().expect("sync backing file");
+
+        let shm = SharedMem::try_from_file(&file, 65536).expect("SharedMem::try_from_file");
+        let region = RuntimeSharedRegion::from_shared_mem(shm, 0x3005, MemSpaceId(0x3005), true);
+
+        let mut router = CapRouter::new();
+        router.route_type(
+            200,
+            Arc::new(TruncateCap {
+                file: Mutex::new(file),
+            }),
+        );
+
+        let cfg = RunConfig {
+            mode,
+            reserved_size_log2: Some(20),
+            caps: Arc::new(router),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "reg".into(),
+                    kind: GrantKind::SharedRegion(region),
+                },
+                InitialGrant {
+                    name: "trunc".into(),
+                    kind: GrantKind::Host {
+                        type_id: 200,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let eng = compile_for(&m, cranelift);
+        let out = run(eng, 0, &[], cfg);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            read_i64(&out, 16384),
+            0x42,
+            "{label}: guest must read initial byte before truncation"
+        );
+        assert_eq!(
+            out.exit,
+            ContextExit::Trapped(Trap::MemoryFault),
+            "{label}: guest load after file truncation must trap MemoryFault without host SIGBUS"
+        );
+        // Host-side GuestMem::read_bytes on the truncated mapped page must also fail cleanly.
+        let mem = out.memory.as_ref().expect("guest memory");
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            mem.read_bytes(262144, &mut buf),
+            Err(Trap::MemoryFault),
+            "{label}: host read_bytes on truncated file-backed region must return MemoryFault"
+        );
+    };
+
+    run_one("BytecodeCoop", RunMode::Cooperative, false);
+    run_one("BytecodePar", RunMode::Parallel, false);
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    run_one("Cranelift", RunMode::Parallel, true);
+}
+
+#[test]
+fn address_space_map_any_2048_scaling_3525() {
+    // 2,048 sequential AddressSpace::map_any calls (alternating 1-page RO and RW so runs don't
+    // coalesce) must stay O(log R) and keep `page_run_count() == page_runs().len()`.
+    let mut m = parse(
+        r#"
+memory 18
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 28672
+  vl = i64.const 6
+  vmh = self.resolve vp vl
+  vpg = call.cap 3 3 () -> (i64) vmh ()
+  vi0 = i64.const 0
+  vsum0 = i64.const 0
+  br 1 (vi0, vsum0)
+}
+block 1 (vi: i64, vsum: i64) {
+  vn = i64.const 2048
+  vdone = i64.ge_u vi vn
+  br_if vdone 3 (vsum) 2 (vi, vsum)
+}
+block 2 (vi2: i64, vsum2: i64) {
+  vone = i64.const 1
+  vbit = i64.and vi2 vone
+  ; Alternate RO (1) and RW (3) to stress run splitting & ProtTable tracking.
+  vprot64 = i64.add vone vbit
+  vprot64b = i64.add vprot64 vbit
+  vprot = i32.wrap_i64 vprot64b
+  vflags = i32.const 0
+  vaddr = call.cap 3 5 (i64, i64, i32, i32) -> (i64) vmh (vpg, vpg, vprot, vflags)
+  vok = i64.ge_s vaddr vone
+  vok64 = i64.extend_i32_u vok
+  vnext_sum = i64.add vsum2 vok64
+  vnext_i = i64.add vi2 vone
+  br 1 (vnext_i, vnext_sum)
+}
+block 3 (vres: i64) {
+  return vres
+}
+}
+"#,
+    );
+    push_str(&mut m, 28672, b"memory");
+
+    let t0 = std::time::Instant::now();
+    run_all_engines(
+        &m,
+        &[],
+        |mode, _clif| RunConfig {
+            mode,
+            reserved_size_log2: Some(26), // 64 MiB reservation (fits 2,048 * 16 KiB on Apple Silicon)
+            limits: Limits {
+                mem: 128 * 1024 * 1024,
+                fuel: 50_000_000,
+                ..Limits::default()
+            },
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![2048]),
+                "{label}: all 2048 map_any calls must succeed"
+            );
+            let mem = out.memory.as_ref().expect("guest memory");
+            let runs = mem.page_runs();
+            assert_eq!(
+                mem.page_run_count(),
+                runs.len() as u64,
+                "{label}: O(1) page_run_count must match page_runs().len()"
+            );
+            assert!(
+                runs.len() >= 2048,
+                "{label}: expected >= 2048 alternating RO/RW runs, got {}",
+                runs.len()
+            );
+        },
+    );
+    let _ = t0.elapsed();
+}
+
+#[test]
+fn budget_tree_reclaims_across_sequential_children_2391() {
+    use temen_runtime::DomainSession;
+
+    let child = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v = i64.const 7
+  return v
+}
+}
+"#,
+    );
+
+    let mut parent = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vpm = i64.const 28672
+  vlm = i64.const 5
+  vmod = self.resolve vpm vlm
+
+  vpi = i64.const 28688
+  vli = i64.const 4
+  vinst = self.resolve vpi vli
+
+  vpb = i64.const 28704
+  vlb = i64.const 6
+  vbud = self.resolve vpb vlb
+
+  vrec_mod = i64.const 40968
+  i32.store vrec_mod vmod
+
+  vi0 = i64.const 0
+  vsum0 = i64.const 0
+  br 1 (vi0, vsum0)
+}
+block 1 (vi: i64, vsum: i64) {
+  vn = i64.const 200
+  vdone = i64.ge_u vi vn
+  br_if vdone 3 (vsum) 2 (vi, vsum)
+}
+block 2 (vi2: i64, vsum2: i64) {
+  ; Budget.split(fuel=1_000_000, mem=1_048_576, tasks=4) -> child_budget
+  vfuel = i64.const 1000000
+  vmem = i64.const 1048576
+  vtasks = i64.const 4
+  vcb = call.cap 10 0 (i64, i64, i64) -> (i32) vbud (vfuel, vmem, vtasks)
+
+  vrec = i64.const 40960
+  vrec_bud = i64.const 40972
+  i32.store vrec_bud vcb
+
+  vc = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  _st, vv = call.cap 6 1 (i32) -> (i64, i64) vinst (vc)
+  ; Close child budget handle; slot must be reclaimed immediately.
+  _cl = call.cap 10 3 () -> (i64) vcb ()
+
+  vone = i64.const 1
+  vnext_i = i64.add vi2 vone
+  vnext_sum = i64.add vsum2 vv
+  br 1 (vnext_i, vnext_sum)
+}
+block 3 (vres: i64) {
+  return vres
+}
+}
+"#,
+    );
+    push_str(&mut parent, 28672, b"child");
+    push_str(&mut parent, 28688, b"inst");
+    push_str(&mut parent, 28704, b"budget");
+    parent.data.push(Data {
+        offset: 40960,
+        readonly: false,
+        bytes: SpawnRec {
+            size_log2: 16,
+            pager: u32::MAX,
+            modh: 0,
+            budget: 0,
+            grants_ptr: 0,
+            grants_n: 0,
+            args: (0, 0),
+            region: -1,
+            child_off: 0,
+        }
+        .encode(),
+    });
+
+    let run_one = |label: &str, mode: RunMode, cranelift: bool| {
+        let cfg = RunConfig {
+            mode,
+            limits: Limits {
+                mem: 64 * 1024 * 1024,
+                fuel: 100_000_000,
+                tasks: 32,
+                ..Limits::default()
+            },
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(compile_for(&child, cranelift)),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let mut session =
+            DomainSession::new(compile_for(&parent, cranelift), cfg).expect("session");
+        let out = session.call_func(0, &[]);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![200 * 7]),
+            "{label}: 200 sequential split/spawn/join/close cycles must return 1400"
+        );
+        assert_eq!(
+            session.budgets().live_node_count(),
+            1,
+            "{label}: only root BudgetTree node should remain live after 200 cycles"
+        );
+        assert!(
+            session.budgets().slot_capacity() <= 8,
+            "{label}: BudgetTree slot_capacity must stay O(1) across 200 sequential cycles, got {}",
+            session.budgets().slot_capacity()
+        );
+    };
+
+    run_one("BytecodeCoop", RunMode::Cooperative, false);
+    run_one("BytecodePar", RunMode::Parallel, false);
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    run_one("Cranelift", RunMode::Parallel, true);
+}

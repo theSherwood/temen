@@ -275,10 +275,10 @@ impl<'a> MemView<'a> {
     }
 
     #[inline]
-    fn read_bytes_raw(&self, region: &Region, eff: u64, out: &mut [u8]) {
+    fn read_bytes_raw(&self, region: &Region, eff: u64, out: &mut [u8]) -> Result<(), MemErr> {
         let Some(backed) = self.backed_pages else {
             region.read_into(eff, out);
-            return;
+            return Ok(());
         };
         let page = self.page();
         let mut cur = eff;
@@ -288,21 +288,26 @@ impl<'a> MemView<'a> {
             let pg_off = cur % page;
             let chunk = ((page - pg_off) as usize).min(out.len() - done);
             if let Some(bp) = backed.get(&pg) {
-                bp.backing
-                    .read_into(bp.region_off + pg_off, &mut out[done..done + chunk]);
+                if !bp
+                    .backing
+                    .try_read_into(bp.region_off + pg_off, &mut out[done..done + chunk])
+                {
+                    return Err(MemErr::Trap(Trap::MemoryFault));
+                }
             } else {
                 region.read_into(cur, &mut out[done..done + chunk]);
             }
             cur += chunk as u64;
             done += chunk;
         }
+        Ok(())
     }
 
     #[inline]
-    fn write_bytes_raw(&self, region: &Region, eff: u64, src: &[u8]) {
+    fn write_bytes_raw(&self, region: &Region, eff: u64, src: &[u8]) -> Result<(), MemErr> {
         let Some(backed) = self.backed_pages else {
             region.write_from(eff, src);
-            return;
+            return Ok(());
         };
         let page = self.page();
         let mut cur = eff;
@@ -312,54 +317,65 @@ impl<'a> MemView<'a> {
             let pg_off = cur % page;
             let chunk = ((page - pg_off) as usize).min(src.len() - done);
             if let Some(bp) = backed.get(&pg) {
-                bp.backing
-                    .write_from(bp.region_off + pg_off, &src[done..done + chunk]);
+                if !bp
+                    .backing
+                    .try_write_from(bp.region_off + pg_off, &src[done..done + chunk])
+                {
+                    return Err(MemErr::Trap(Trap::MemoryFault));
+                }
             } else {
                 region.write_from(cur, &src[done..done + chunk]);
             }
             cur += chunk as u64;
             done += chunk;
         }
+        Ok(())
     }
 
     #[inline]
-    fn read_word_raw(&self, region: &Region, eff: u64, width: u32) -> u64 {
+    fn read_word_raw(&self, region: &Region, eff: u64, width: u32) -> Result<u64, MemErr> {
         if self.backed_pages.is_none() {
-            return region.read_word(eff, width);
+            return Ok(region.read_word(eff, width));
         }
         let mut buf = [0u8; 8];
-        self.read_bytes_raw(region, eff, &mut buf[..width as usize]);
-        u64::from_le_bytes(buf)
+        self.read_bytes_raw(region, eff, &mut buf[..width as usize])?;
+        Ok(u64::from_le_bytes(buf))
     }
 
     #[inline]
-    fn write_word_raw(&self, region: &Region, eff: u64, width: u32, val: u64) {
+    fn write_word_raw(
+        &self,
+        region: &Region,
+        eff: u64,
+        width: u32,
+        val: u64,
+    ) -> Result<(), MemErr> {
         if self.backed_pages.is_none() {
             region.write_word(eff, width, val);
-            return;
+            return Ok(());
         }
         let bytes = val.to_le_bytes();
-        self.write_bytes_raw(region, eff, &bytes[..width as usize]);
+        self.write_bytes_raw(region, eff, &bytes[..width as usize])
     }
 
     #[inline]
-    fn copy_within_raw(&self, region: &Region, d: u64, s: u64, n: u64) {
+    fn copy_within_raw(&self, region: &Region, d: u64, s: u64, n: u64) -> Result<(), MemErr> {
         if self.backed_pages.is_none() {
             region.copy_within(d, s, n);
-            return;
+            return Ok(());
         }
         // Snapshot source first so overlapping aliases across two mappings of the same
         // `SharedRegion` preserve exact `memmove` semantics.
         let mut tmp = vec![0u8; n as usize];
-        self.read_bytes_raw(region, s, &mut tmp);
-        self.write_bytes_raw(region, d, &tmp);
+        self.read_bytes_raw(region, s, &mut tmp)?;
+        self.write_bytes_raw(region, d, &tmp)
     }
 
     #[inline]
-    fn fill_raw(&self, region: &Region, d: u64, n: u64, b: u8) {
+    fn fill_raw(&self, region: &Region, d: u64, n: u64, b: u8) -> Result<(), MemErr> {
         if self.backed_pages.is_none() {
             region.fill(d, n, b);
-            return;
+            return Ok(());
         }
         let page = self.page();
         let buf = [b; 4096];
@@ -374,7 +390,9 @@ impl<'a> MemView<'a> {
                 let mut roff = bp.region_off + pg_off;
                 while left > 0 {
                     let k = (left as usize).min(buf.len());
-                    bp.backing.write_from(roff, &buf[..k]);
+                    if !bp.backing.try_write_from(roff, &buf[..k]) {
+                        return Err(MemErr::Trap(Trap::MemoryFault));
+                    }
                     roff += k as u64;
                     left -= k as u64;
                 }
@@ -384,26 +402,39 @@ impl<'a> MemView<'a> {
             cur += chunk;
             rem -= chunk;
         }
+        Ok(())
     }
 
     #[inline]
-    fn atomic_load_raw(&self, region: &Region, eff: u64, width: u32) -> u64 {
+    fn atomic_load_raw(&self, region: &Region, eff: u64, width: u32) -> Result<u64, MemErr> {
         if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
             return bp
                 .backing
-                .atomic_load(bp.region_off + eff % self.page(), width);
+                .try_atomic_load(bp.region_off + eff % self.page(), width)
+                .ok_or(MemErr::Trap(Trap::MemoryFault));
         }
-        region.atomic_load(eff, width)
+        Ok(region.atomic_load(eff, width))
     }
 
     #[inline]
-    fn atomic_store_raw(&self, region: &Region, eff: u64, width: u32, val: u64) {
+    fn atomic_store_raw(
+        &self,
+        region: &Region,
+        eff: u64,
+        width: u32,
+        val: u64,
+    ) -> Result<(), MemErr> {
         if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
-            bp.backing
-                .atomic_store(bp.region_off + eff % self.page(), width, val);
-            return;
+            if !bp
+                .backing
+                .try_atomic_store(bp.region_off + eff % self.page(), width, val)
+            {
+                return Err(MemErr::Trap(Trap::MemoryFault));
+            }
+            return Ok(());
         }
         region.atomic_store(eff, width, val);
+        Ok(())
     }
 
     #[inline]
@@ -414,7 +445,7 @@ impl<'a> MemView<'a> {
         width: u32,
         op: temen_ir::AtomicRmwOp,
         val: u64,
-    ) -> u64 {
+    ) -> Result<u64, MemErr> {
         if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
             let code = match op {
                 temen_ir::AtomicRmwOp::Add => 0,
@@ -426,9 +457,10 @@ impl<'a> MemView<'a> {
             };
             return bp
                 .backing
-                .atomic_rmw(bp.region_off + eff % self.page(), width, code, val);
+                .try_atomic_rmw(bp.region_off + eff % self.page(), width, code, val)
+                .ok_or(MemErr::Trap(Trap::MemoryFault));
         }
-        region.atomic_rmw(eff, width, rmw_op(op), val)
+        Ok(region.atomic_rmw(eff, width, rmw_op(op), val))
     }
 
     #[inline]
@@ -439,16 +471,19 @@ impl<'a> MemView<'a> {
         width: u32,
         expected: u64,
         replacement: u64,
-    ) -> u64 {
+    ) -> Result<u64, MemErr> {
         if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
-            return bp.backing.atomic_cmpxchg(
-                bp.region_off + eff % self.page(),
-                width,
-                expected,
-                replacement,
-            );
+            return bp
+                .backing
+                .try_atomic_cmpxchg(
+                    bp.region_off + eff % self.page(),
+                    width,
+                    expected,
+                    replacement,
+                )
+                .ok_or(MemErr::Trap(Trap::MemoryFault));
         }
-        region.atomic_cmpxchg(eff, width, expected, replacement)
+        Ok(region.atomic_cmpxchg(eff, width, expected, replacement))
     }
 }
 
@@ -2548,32 +2583,38 @@ fn pack_tierup_args(
 }
 
 #[inline]
-fn load_val(mem: &MemView<'_>, region: &Region, eff: u64, op: LoadOp) -> Reg {
-    match op {
-        LoadOp::I32 => Reg::from_i32(mem.read_word_raw(region, eff, 4) as u32 as i32),
-        LoadOp::I64 => Reg::from_i64(mem.read_word_raw(region, eff, 8) as i64),
-        LoadOp::F32 => Reg::from_f32_bits(mem.read_word_raw(region, eff, 4) as u32),
-        LoadOp::F64 => Reg::from_f64_bits(mem.read_word_raw(region, eff, 8)),
-        LoadOp::I32_8S => Reg::from_i32(mem.read_word_raw(region, eff, 1) as u8 as i8 as i32),
-        LoadOp::I32_8U => Reg::from_i32(mem.read_word_raw(region, eff, 1) as u8 as i32),
-        LoadOp::I32_16S => Reg::from_i32(mem.read_word_raw(region, eff, 2) as u16 as i16 as i32),
-        LoadOp::I32_16U => Reg::from_i32(mem.read_word_raw(region, eff, 2) as u16 as i32),
-        LoadOp::I64_8S => Reg::from_i64(mem.read_word_raw(region, eff, 1) as u8 as i8 as i64),
-        LoadOp::I64_8U => Reg::from_i64(mem.read_word_raw(region, eff, 1) as u8 as i64),
-        LoadOp::I64_16S => Reg::from_i64(mem.read_word_raw(region, eff, 2) as u16 as i16 as i64),
-        LoadOp::I64_16U => Reg::from_i64(mem.read_word_raw(region, eff, 2) as u16 as i64),
-        LoadOp::I64_32S => Reg::from_i64(mem.read_word_raw(region, eff, 4) as u32 as i32 as i64),
-        LoadOp::I64_32U => Reg::from_i64(mem.read_word_raw(region, eff, 4) as u32 as i64),
+fn load_val(mem: &MemView<'_>, region: &Region, eff: u64, op: LoadOp) -> Result<Reg, MemErr> {
+    Ok(match op {
+        LoadOp::I32 => Reg::from_i32(mem.read_word_raw(region, eff, 4)? as u32 as i32),
+        LoadOp::I64 => Reg::from_i64(mem.read_word_raw(region, eff, 8)? as i64),
+        LoadOp::F32 => Reg::from_f32_bits(mem.read_word_raw(region, eff, 4)? as u32),
+        LoadOp::F64 => Reg::from_f64_bits(mem.read_word_raw(region, eff, 8)?),
+        LoadOp::I32_8S => Reg::from_i32(mem.read_word_raw(region, eff, 1)? as u8 as i8 as i32),
+        LoadOp::I32_8U => Reg::from_i32(mem.read_word_raw(region, eff, 1)? as u8 as i32),
+        LoadOp::I32_16S => Reg::from_i32(mem.read_word_raw(region, eff, 2)? as u16 as i16 as i32),
+        LoadOp::I32_16U => Reg::from_i32(mem.read_word_raw(region, eff, 2)? as u16 as i32),
+        LoadOp::I64_8S => Reg::from_i64(mem.read_word_raw(region, eff, 1)? as u8 as i8 as i64),
+        LoadOp::I64_8U => Reg::from_i64(mem.read_word_raw(region, eff, 1)? as u8 as i64),
+        LoadOp::I64_16S => Reg::from_i64(mem.read_word_raw(region, eff, 2)? as u16 as i16 as i64),
+        LoadOp::I64_16U => Reg::from_i64(mem.read_word_raw(region, eff, 2)? as u16 as i64),
+        LoadOp::I64_32S => Reg::from_i64(mem.read_word_raw(region, eff, 4)? as u32 as i32 as i64),
+        LoadOp::I64_32U => Reg::from_i64(mem.read_word_raw(region, eff, 4)? as u32 as i64),
         LoadOp::V128 => {
             let mut b = [0u8; 16];
-            mem.read_bytes_raw(region, eff, &mut b);
+            mem.read_bytes_raw(region, eff, &mut b)?;
             Reg::from_v128(b)
         }
-    }
+    })
 }
 
 #[inline]
-fn store_val(mem: &MemView<'_>, region: &Region, eff: u64, op: StoreOp, val: Reg) {
+fn store_val(
+    mem: &MemView<'_>,
+    region: &Region,
+    eff: u64,
+    op: StoreOp,
+    val: Reg,
+) -> Result<(), MemErr> {
     match op {
         StoreOp::I32 | StoreOp::F32 => mem.write_word_raw(region, eff, 4, val.0 as u64),
         StoreOp::I64 | StoreOp::F64 => mem.write_word_raw(region, eff, 8, val.0 as u64),
@@ -2713,7 +2754,7 @@ struct FastMem<'a> {
 fn slow_load32(mem: &MemView<'_>, addr: u64, offset: u64) -> Result<Reg, MemErr> {
     let (region, eff) = mem.check_read(addr, offset, 4)?;
     Ok(Reg::from_i32(
-        mem.read_word_raw(region, eff, 4) as u32 as i32
+        mem.read_word_raw(region, eff, 4)? as u32 as i32
     ))
 }
 
@@ -2721,23 +2762,21 @@ fn slow_load32(mem: &MemView<'_>, addr: u64, offset: u64) -> Result<Reg, MemErr>
 #[inline(never)]
 fn slow_load64(mem: &MemView<'_>, addr: u64, offset: u64) -> Result<Reg, MemErr> {
     let (region, eff) = mem.check_read(addr, offset, 8)?;
-    Ok(Reg::from_i64(mem.read_word_raw(region, eff, 8) as i64))
+    Ok(Reg::from_i64(mem.read_word_raw(region, eff, 8)? as i64))
 }
 
 #[cold]
 #[inline(never)]
 fn slow_store32(mem: &MemView<'_>, addr: u64, offset: u64, val: u64) -> Result<(), MemErr> {
     let (region, eff) = mem.check_write(addr, offset, 4)?;
-    mem.write_word_raw(region, eff, 4, val);
-    Ok(())
+    mem.write_word_raw(region, eff, 4, val)
 }
 
 #[cold]
 #[inline(never)]
 fn slow_store64(mem: &MemView<'_>, addr: u64, offset: u64, val: u64) -> Result<(), MemErr> {
     let (region, eff) = mem.check_write(addr, offset, 8)?;
-    mem.write_word_raw(region, eff, 8, val);
-    Ok(())
+    mem.write_word_raw(region, eff, 8, val)
 }
 
 #[cold]
@@ -2745,7 +2784,7 @@ fn slow_store64(mem: &MemView<'_>, addr: u64, offset: u64, val: u64) -> Result<(
 fn slow_load_any(mem: &MemView<'_>, op: LoadOp, addr: u64, offset: u64) -> Result<Reg, MemErr> {
     let width = op.info().2;
     let (region, eff) = mem.check_read(addr, offset, width)?;
-    Ok(load_val(mem, region, eff, op))
+    load_val(mem, region, eff, op)
 }
 
 #[cold]
@@ -2759,8 +2798,7 @@ fn slow_store_any(
 ) -> Result<(), MemErr> {
     let width = op.info().2;
     let (region, eff) = mem.check_write(addr, offset, width)?;
-    store_val(mem, region, eff, op, val);
-    Ok(())
+    store_val(mem, region, eff, op, val)
 }
 
 /// Zero-`Drop` register-cached hot dispatch loop (`#3247`).
@@ -3838,7 +3876,7 @@ fn step_cold_op(
             mem_try!(mem.check_span(s, n, false));
             let region = mem_try!(mem.check_span(d, n, true));
             if n > 0 {
-                mem.copy_within_raw(region, d, s, n);
+                mem_try!(mem.copy_within_raw(region, d, s, n));
             }
         }
         BcOp::MemFill { dst_addr, val, len } => {
@@ -3847,7 +3885,7 @@ fn step_cold_op(
             let n = r!(len).u64();
             let region = mem_try!(mem.check_span(d, n, true));
             if n > 0 {
-                mem.fill_raw(region, d, n, b);
+                mem_try!(mem.fill_raw(region, d, n, b));
             }
         }
 
@@ -3866,7 +3904,7 @@ fn step_cold_op(
                 return Some(Step::Finished(ContextExit::Trapped(Trap::MemoryFault)));
             }
             let (region, eff) = mem_try!(mem.check_read(a, offset, width));
-            let v = mem.atomic_load_raw(region, eff, width);
+            let v = mem_try!(mem.atomic_load_raw(region, eff, width));
             w!(
                 dst,
                 match ty {
@@ -3889,7 +3927,7 @@ fn step_cold_op(
                 return Some(Step::Finished(ContextExit::Trapped(Trap::MemoryFault)));
             }
             let (region, eff) = mem_try!(mem.check_write(a, offset, width));
-            mem.atomic_store_raw(region, eff, width, r!(val).u64());
+            mem_try!(mem.atomic_store_raw(region, eff, width, r!(val).u64()));
         }
         BcOp::AtomicRmw {
             dst,
@@ -3907,7 +3945,7 @@ fn step_cold_op(
                 return Some(Step::Finished(ContextExit::Trapped(Trap::MemoryFault)));
             }
             let (region, eff) = mem_try!(mem.check_write(a, offset, width));
-            let old = mem.atomic_rmw_raw(region, eff, width, op, r!(val).u64());
+            let old = mem_try!(mem.atomic_rmw_raw(region, eff, width, op, r!(val).u64()));
             w!(
                 dst,
                 match ty {
@@ -3926,13 +3964,13 @@ fn step_cold_op(
                 return Some(Step::Finished(ContextExit::Trapped(Trap::MemoryFault)));
             }
             let (region, eff) = mem_try!(mem.check_write(a, cx.offset, width));
-            let old = mem.atomic_cmpxchg_raw(
+            let old = mem_try!(mem.atomic_cmpxchg_raw(
                 region,
                 eff,
                 width,
                 r!(cx.expected).u64(),
                 r!(cx.replacement).u64(),
-            );
+            ));
             w!(
                 cx.dst,
                 match cx.ty {
@@ -4072,7 +4110,7 @@ fn step_cold_op(
             let (region, eff) = mem_try!(mem.check_write(r!(buf).u64(), 0, 8));
             let token = state.next_setjmp_token;
             state.next_setjmp_token = state.next_setjmp_token.wrapping_add(1).max(1);
-            mem.write_word_raw(region, eff, 8, token);
+            mem_try!(mem.write_word_raw(region, eff, 8, token));
             let frame_depth = state.frames.len();
             let saved_regs = state.regs[base..base + f.num_regs as usize].to_vec();
             state.setjmps.push(SetJmpCheckpoint {
@@ -4086,7 +4124,7 @@ fn step_cold_op(
         }
         BcOp::LongJmp { buf, val } => {
             let (region, eff) = mem_try!(mem.check_read(r!(buf).u64(), 0, 8));
-            let token = mem.read_word_raw(region, eff, 8);
+            let token = mem_try!(mem.read_word_raw(region, eff, 8));
             let jump_val = {
                 let v = r!(val).i32();
                 if v == 0 {
@@ -4471,13 +4509,13 @@ fn step_cold_op(
         BcOp::V128Load { dst, addr, offset } => {
             let (region, eff) = mem_try!(mem.check_read(r!(addr).u64(), offset, 16));
             let mut bytes = [0u8; 16];
-            mem.read_bytes_raw(region, eff, &mut bytes);
+            mem_try!(mem.read_bytes_raw(region, eff, &mut bytes));
             w!(dst, Reg::from_v128(bytes));
         }
         BcOp::V128Store { addr, val, offset } => {
             let (region, eff) = mem_try!(mem.check_write(r!(addr).u64(), offset, 16));
             let bytes = r!(val).v128();
-            mem.write_bytes_raw(region, eff, &bytes);
+            mem_try!(mem.write_bytes_raw(region, eff, &bytes));
         }
         BcOp::Splat { dst, shape, a } => w!(dst, splat(shape, r!(a))),
         BcOp::ExtractLane {

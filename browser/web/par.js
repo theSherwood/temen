@@ -474,12 +474,13 @@ export function makeRunner({ module, memory, ex }) {
     // it by. An id names one memory across the engine memory's agents (`foreign-mem.js`), so the page
     // registers each once (`held`) and lets them all go after.
     const jsCap = onCap && jsCapServicer(ex, memory, onCap);
-    const held = new Set();
+    const held = new Map();
     const jsCall = (cfg, m) => {
       if (finished || !jsCap) return -38n; // -ENOSYS: no servicer, or the run is over
-      if (cfg.x2Mem && !held.has(cfg.x2MemId)) {
+      if (cfg.x2Mem && held.get(cfg.x2MemId) !== cfg.x2Mem) {
+        if (held.has(cfg.x2MemId)) releaseForeign(memory, cfg.x2MemId);
         registerForeign(memory, cfg.x2Mem, headerOf(cfg.x2Mem).base, cfg.x2MemId);
-        held.add(cfg.x2MemId);
+        held.set(cfg.x2MemId, cfg.x2Mem);
       }
       return jsCap(m.slot, m.op, m.argsPtr, m.nArgs, m.mem);
     };
@@ -699,7 +700,7 @@ export function makeRunner({ module, memory, ex }) {
         threads.clear();
         drainPool(pool);
       }
-      for (const id of held) releaseForeign(memory, id);
+      for (const id of held.keys()) releaseForeign(memory, id);
       if (!pool.broken && typeof ex.temen_par_dealloc === 'function') {
         for (const [p, len] of parAllocs) ex.temen_par_dealloc(p, len);
       }

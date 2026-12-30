@@ -99,14 +99,32 @@ async function runPage({ noMultiMemory, bench }) {
     const burst = Array.from({ length: SPARE_MEMORIES + 2 }, () => mint(PAGE));
     burst.forEach(foreign_release);
     foreign_release(back);
+    const burstKept = burst.filter((id) => held(id) !== undefined).length;
+    const aLetGo = held(a) === undefined;
+    // #2651 Part 2: sequential > SPARE_BYTES mint+release cycles recycle the retired id/table slots
+    // instead of growing `__indirect_function_table` monotonically. Use a distinct `maximum` so
+    // these mints allocate fresh instead of growing one of `burst`'s small spares.
+    const mintLarge = (window) => foreign_mint(desc, 1 + Math.ceil(window / PAGE), maximum - 1);
+    const churnFirst = mintLarge(SPARE_BYTES + PAGE);
+    foreign_release(churnFirst);
+    const tableLenBefore = table.length;
+    let idRecycled = true;
+    for (let i = 0; i < 12; i++) {
+      const next = mintLarge(SPARE_BYTES + PAGE);
+      if (next !== churnFirst) idRecycled = false;
+      foreign_release(next);
+    }
+    const tableBounded = table.length === tableLenBefore;
     ex.temen_dealloc(desc, 64);
     const spares = {
       reused: reused && dirtyReused,
       bigLetGo: held(big) === undefined,
       elsewhereLetGo: held(elsewhere) === undefined,
-      burstKept: burst.filter((id) => held(id) !== undefined).length,
+      burstKept,
       spareMemories: SPARE_MEMORIES,
-      aLetGo: held(a) === undefined,
+      aLetGo,
+      idRecycled,
+      tableBounded,
     };
 
     // The cost gate: kind 0/1 = write_word + read_word over Shared/Foreign, 2/3 = set_byte + byte, 4/5 =
@@ -141,10 +159,10 @@ let ok = mm.foreignImports.sort().join() === 'foreign_mint,foreign_release';
 console.log(`  foreign imports: ${mm.foreignImports.join(', ')}`);
 for (const [label, r, words] of [['multi-memory', mm, false], ['no multi-memory', nomm, true]]) {
   const sp = r.spares;
-  const sparesOk = sp.reused && sp.bigLetGo && sp.elsewhereLetGo && sp.burstKept === sp.spareMemories && sp.aLetGo;
+  const sparesOk = sp.reused && sp.bigLetGo && sp.elsewhereLetGo && sp.burstKept === sp.spareMemories && sp.aLetGo && sp.idRecycled && sp.tableBounded;
   ok &&= r.diff === 0 && r.landed && r.wordSpans === words && sparesOk;
   console.log(`  ${label}: differential=${r.diff === 0 ? 'agree' : 'DIVERGE ' + r.diffMsg} landedInChild=${r.landed} spans=${r.wordSpans ? 'word loops' : 'copier'}`);
-  console.log(`  ${label} spares: given back and minted again zeroed ${sp.reused} · too big let go ${sp.bigLetGo} · minted elsewhere let go ${sp.elsewhereLetGo} · of a burst of ${sp.spareMemories + 2} kept ${sp.burstKept}/${sp.spareMemories} · one more let go ${sp.aLetGo}`);
+  console.log(`  ${label} spares: given back and minted again zeroed ${sp.reused} · too big let go ${sp.bigLetGo} · minted elsewhere let go ${sp.elsewhereLetGo} · of a burst of ${sp.spareMemories + 2} kept ${sp.burstKept}/${sp.spareMemories} · one more let go ${sp.aLetGo} · large id recycled ${sp.idRecycled} · table bounded ${sp.tableBounded}`);
 }
 for (const [name, c] of Object.entries(mm.cost)) {
   ok &&= c.sumEq;

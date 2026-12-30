@@ -2038,24 +2038,11 @@ fn validate_powerbox_manifest(module: &Module) -> Result<(), String> {
             }
             continue;
         };
-        let expected_arity = match (cap.type_id, cap.op) {
-            (cap_id::STREAM, 0 | 1) => Some((2usize, 1usize)),
-            (cap_id::STREAM, 2) => Some((0, 0)),
-            (cap_id::EXIT, 0) => Some((1, 0)),
-            _ => None,
-        };
-        if let (temen_ir::ImportShape::Func(t), Some((ep, er))) = (im.shape, expected_arity) {
-            let ok = matches!(
-                module.types.get(t as usize),
-                Some(temen_ir::TypeEntry::Func(ft))
-                    if ft.params.len() == ep && ft.results.len() == er
-            );
-            if !ok {
-                refusals.push(format!(
-                    "import #{i} `{}`: signature arity does not match capability op",
-                    im.name
-                ));
-            }
+        if !temen_ir::canonical_op_arity_matches(im.shape, &module.types, cap.type_id, cap.op) {
+            refusals.push(format!(
+                "import #{i} `{}`: signature arity does not match capability op",
+                im.name
+            ));
         }
     }
     if refusals.is_empty() {

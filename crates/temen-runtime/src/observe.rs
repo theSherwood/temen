@@ -646,7 +646,7 @@ fn describe_cap_entry(
         CapKind::Instantiator => ("Instantiator".into(), String::new()),
         CapKind::ModuleLoader => ("ModuleLoader".into(), String::new()),
         CapKind::Code(_) => ("Code".into(), String::new()),
-        CapKind::Budget(b) => ("Budget".into(), format!("node#{}", b.0)),
+        CapKind::Budget(b) => ("Budget".into(), format!("node#{}", b.id().0)),
         CapKind::AddressSpace { base, size } => {
             ("AddressSpace".into(), format!("{base:#x}..+{size:#x}"))
         }

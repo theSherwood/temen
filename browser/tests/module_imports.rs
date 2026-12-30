@@ -53,13 +53,21 @@ fn all_served(lines: &[String]) -> bool {
 /// binds, and what this query reports.
 fn module_declaring(imports: &[&str]) -> String {
     let mut s = String::from(
-        "memory 12\ntype 0 func (i64) -> (i64)\ntype 1 func (i64, i64) -> (i64)\n\
-         type 2 func (i32) -> ()\n",
+        "memory 12\n\
+         type 0 func (i64) -> (i64)\n\
+         type 1 func (i64, i64) -> (i64)\n\
+         type 2 func (i32) -> ()\n\
+         type 3 func (i64, i64, i32) -> (i64)\n\
+         type 4 func () -> (i64)\n\
+         type 5 func (i64, i64) -> (i32)\n",
     );
     for (i, name) in imports.iter().enumerate() {
         let ty = match *name {
             "read" | "write" | "stderr" => 1,
             "exit" => 2,
+            "vm_map" => 3,
+            "vm_page_size" => 4,
+            "vm_jit_compile" => 5,
             _ => 0,
         };
         s.push_str(&format!("import {i} func \"{name}\" {ty}\n"));

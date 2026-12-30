@@ -74,6 +74,21 @@ pub(crate) struct CutPlan {
     /// Exclusive cut-internal passive domains `(world, policy)` in deterministic first-encounter
     /// order, matching `RuntimeArtifact::passive_domains`.
     pub passive_domains: Vec<(Arc<DomainWorld>, OfferPolicy)>,
+    /// Compacted, topologically sorted budget snapshots (`0..K`, `#2391`).
+    pub budget_snaps: Vec<BudgetNodeSnap>,
+    /// Mapping from live generational [`BudgetId`]s to dense `0..K` snapshot IDs (`#2391`).
+    pub budget_remap: HashMap<BudgetId, BudgetId>,
+}
+
+impl CutPlan {
+    #[inline]
+    pub(crate) fn remap_budget(&self, id: BudgetId) -> u32 {
+        self.budget_remap
+            .get(&id)
+            .copied()
+            .unwrap_or(BudgetId::ROOT)
+            .0
+    }
 }
 
 /// Canonical 32-byte digest of a verified [`Module`], bound into durable snapshot artifacts so
@@ -679,9 +694,28 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
             ));
         }
     }
+    let (raw_snaps, budget_remap) = world.budgets.snapshot_compacted();
+    let budget_snaps = raw_snaps
+        .into_iter()
+        .map(|s| BudgetNodeSnap {
+            id: s.id.0,
+            parent: s.parent.map(|p| p.0),
+            mem_cap: s.limits.mem,
+            mem_used: s.used_mem,
+            channel_cap: s.limits.mem,
+            channel_used: 0,
+            spawn_cap: s.limits.tasks.min(u64::from(u32::MAX)) as u32,
+            spawn_used: s.used_tasks.min(u64::from(u32::MAX)) as u32,
+            fuel_cap: s.limits.fuel,
+            fuel_used: s.used_fuel,
+            lane_cap: s.limits.lanes,
+        })
+        .collect();
     Ok(CutPlan {
         domain_indices,
         passive_domains,
+        budget_snaps,
+        budget_remap,
     })
 }
 
@@ -817,7 +851,9 @@ pub(crate) fn capture_domain_artifact(
                     }
                 }
                 CapKind::FreezeAuthority => DurableHandleKind::FreezeAuthority,
-                CapKind::Budget(bid) => DurableHandleKind::Budget { budget_id: bid.0 },
+                CapKind::Budget(bid) => DurableHandleKind::Budget {
+                    budget_id: cut_plan.remap_budget(bid.id()),
+                },
                 CapKind::PipeEnd(end) => {
                     let pipe = end.pipe();
                     let pidx = *pipe_id_to_idx.entry(pipe.id).or_insert_with(|| {
@@ -940,7 +976,7 @@ pub(crate) fn capture_domain_artifact(
         None => (0, Vec::new(), 0, Vec::new()),
     };
     let budgets = if is_root {
-        snapshot_budget_tree(&world.budgets)
+        cut_plan.budget_snaps.clone()
     } else {
         Vec::new()
     };

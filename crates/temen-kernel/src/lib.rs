@@ -37,9 +37,9 @@ mod loom_tests;
 mod shuttle_tests;
 
 pub use budget::{
-    maps_pool, pool_workers, BudgetId, BudgetSnapshot, BudgetTree, CapAlloc, CapPool, HostBuffer,
-    HostCharge, LaneGuard, Limits, Pool, DEFAULT_CHANNEL, DEFAULT_FUEL, DEFAULT_MEM, DEFAULT_SPAWN,
-    MAPS_IN_USE, MAPS_PER_DOMAIN, MAPS_PER_VCPU, OFFLOAD_POOL_THREADS, TABLE_ENTRY,
+    maps_pool, pool_workers, BudgetId, BudgetRef, BudgetSnapshot, BudgetTree, CapAlloc, CapPool,
+    HostBuffer, HostCharge, LaneGuard, Limits, Pool, DEFAULT_CHANNEL, DEFAULT_FUEL, DEFAULT_MEM,
+    DEFAULT_SPAWN, MAPS_IN_USE, MAPS_PER_DOMAIN, MAPS_PER_VCPU, OFFLOAD_POOL_THREADS, TABLE_ENTRY,
 };
 pub use domain::{
     pack_fiber_handle, unpack_fiber_handle, ContextMeta, Domain, DomainControl,
@@ -47,9 +47,9 @@ pub use domain::{
     NoopLifecycleHooks,
 };
 pub use mem::{
-    find_free_va_range, va_reservation_insert, va_reservation_overlaps, va_reservation_remove,
-    BackedRun, GuestMem, HostMemCaps, PageProt, PageRun, SharedBacking, SliceGuestMem,
-    VaReservation, MAX_VA_RESERVATIONS,
+    va_reservation_insert, va_reservation_overlaps, va_reservation_remove, BackedRun, GuestMem,
+    HostMemCaps, PageProt, PageRun, ProtTable, SharedBacking, SliceGuestMem, VaReservation,
+    MAX_VA_RESERVATIONS,
 };
 pub use serve::{
     HandoffWaitGuard, HandoffWaitToken, QueuedSvcReqSnapshot, ServeQueue, SvcNotifier, SvcReply,
