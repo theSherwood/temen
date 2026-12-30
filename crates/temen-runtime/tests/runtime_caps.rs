@@ -4620,3 +4620,526 @@ block 3 (vres: i64) {
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     run_one("Cranelift", RunMode::Parallel, true);
 }
+
+#[test]
+fn fiber_notify_and_ready_pop_multiplex_across_engines() {
+    // #2497: Single-thread scheduler multiplexes 3 parked guest fibers (including handle 0!)
+    // over one `SharedRegion` `Post` doorbell via `self.fiber_notify` (op 17) and
+    // `self.fiber_ready_pop` (op 18), woken out-of-order by a sibling thread.
+    let module = parse(
+        r#"
+memory 18
+data 32800 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32800
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+
+  ; Empty ready queue must return -1 (distinct from valid handle 0 = (slot=0, gen=0)).
+  vempty = call.cap 4294967295 18 () -> (i64) vh0 ()
+  vm1 = i64.const -1
+  vok_empty = i64.eq vempty vm1
+  ve1 = i64.const -101
+  br_if vok_empty 1 (vas) 9 (ve1)
+}
+block 1 (vas1: i32) {
+  vh0 = i32.const 0
+  v64k = i64.const 65536
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vreg = call.cap 3 4 (i64) -> (i32) vas1 (v64k)
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+  vbadge = i64.const 32
+  vpost = call.cap 4 5 (i64, i64) -> (i32) vreg (vz64, vbadge)
+
+  ; Arm fiber_notify doorbell: `self.fiber_notify(vpost)` (self_op::FIBER_NOTIFY = 17).
+  varm = call.cap 4294967295 17 (i32) -> (i32) vh0 (vpost)
+  vz32 = i32.const 0
+  vok_arm = i32.eq varm vz32
+  ve2 = i64.const -102
+  br_if vok_arm 2 (vpost) 9 (ve2)
+}
+block 2 (vpost2: i32) {
+  ; Spawn 3 fibers (slots 0, 1, 2 -> first handle is 0!) and resume each once so all 3 park.
+  vfref = ref.func 1
+  va0 = i64.const 0
+  va1 = i64.const 1
+  va2 = i64.const 2
+  vf0 = cont.new vfref va0
+  vf1 = cont.new vfref va1
+  vf2 = cont.new vfref va2
+  vz64 = i64.const 0
+  vt0, vr0 = cont.resume vf0 vz64
+  vt1, vr1 = cont.resume vf1 vz64
+  vt2, vr2 = cont.resume vf2 vz64
+  vparked = i32.const 3
+  vp0 = i32.eq vt0 vparked
+  vp1 = i32.eq vt1 vparked
+  vp2 = i32.eq vt2 vparked
+  vp01 = i32.and vp0 vp1
+  vpall = i32.and vp01 vp2
+  ; Also assert handle 0 was actually issued for vf0.
+  vh_is_zero = i64.eq vf0 vz64
+  vok_all = i32.and vpall vh_is_zero
+  ve3 = i64.const -103
+  br_if vok_all 3 (vpost2) 9 (ve3)
+}
+block 3 (vpost3: i32) {
+  ; Spawn helper thread (func 2) that wakes fibers out-of-order: 2, 0, 1.
+  vz64 = i64.const 0
+  vth = thread.spawn 2 vz64 vz64
+  br 4 (vpost3, vth, vz64, vz64)
+}
+block 4 (vpost4: i32, vth4: i32, vdone_n: i64, vsum: i64) {
+  v3 = i64.const 3
+  vall = i64.ge_s vdone_n v3
+  br_if vall 7 (vpost4, vth4, vsum) 5 (vpost4, vth4, vdone_n, vsum)
+}
+block 5 (vpost5: i32, vth5: i32, vdone5: i64, vsum5: i64) {
+  ; Read Post seq before draining ready queue (standard lost-wakeup-free pattern).
+  vseq_addr = i64.const 65544
+  vseq = i32.atomic.load vseq_addr
+  vh0 = i32.const 0
+  vfh = call.cap 4294967295 18 () -> (i64) vh0 ()
+  vz64 = i64.const 0
+  vhas = i64.ge_s vfh vz64
+  br_if vhas 6 (vpost5, vth5, vdone5, vsum5, vfh) 8 (vpost5, vth5, vdone5, vsum5, vseq)
+}
+block 6 (vpost6: i32, vth6: i32, vdone6: i64, vsum6: i64, vfh6: i64) {
+  vz64 = i64.const 0
+  vret_tag = i32.const 1
+  vtag, vval = cont.resume vfh6 vz64
+  vis_done = i32.eq vtag vret_tag
+  vone = i64.const 1
+  vadd_n = select vis_done vone vz64
+  vadd_v = select vis_done vval vz64
+  vdone_next = i64.add vdone6 vadd_n
+  vsum_next = i64.add vsum6 vadd_v
+  br 4 (vpost6, vth6, vdone_next, vsum_next)
+}
+block 7 (vpost7: i32, vth7: i32, vsum7: i64) {
+  vj_st, vj = thread.join vth7
+  ; Verify badge 0x20 was stamped in Post control block at 65536.
+  vbits_addr = i64.const 65536
+  vbits = i64.load vbits_addr
+  v32 = i64.const 32
+  vmasked = i64.and vbits v32
+  vhas_badge = i64.eq vmasked v32
+  ; Clear notifier with -1, close Post, verify spent Post returns -EBADF (-9).
+  vh0 = i32.const 0
+  vm1_32 = i32.const -1
+  vclr = call.cap 4294967295 17 (i32) -> (i32) vh0 (vm1_32)
+  vcls = call.cap 5 1 () -> (i64) vpost7 ()
+  vspent = call.cap 4294967295 17 (i32) -> (i32) vh0 (vpost7)
+  vebadf = i32.const -9
+  vis_ebadf = i32.eq vspent vebadf
+  vok = i32.and vhas_badge vis_ebadf
+  vbad = i64.const -104
+  vres = select vok vsum7 vbad
+  return vres
+}
+block 8 (vpost8: i32, vth8: i32, vdone8: i64, vsum8: i64, vseq8: i32) {
+  vseq_addr = i64.const 65544
+  vinf = i64.const -1
+  vw = i32.atomic.wait vseq_addr vseq8 vinf
+  br 4 (vpost8, vth8, vdone8, vsum8)
+}
+block 9 (verr: i64) {
+  return verr
+}
+}
+
+; Fiber body: arg0 = index k in {0, 1, 2}. Parks on futex word 32768 + k*4 until non-zero,
+; then returns (k+1)*10 + loaded_word.
+func (i64, i64) -> (i64) {
+block 0 (vk: i64, vres_arg: i64) {
+  v4 = i64.const 4
+  voff = i64.mul vk v4
+  vbase = i64.const 32768
+  vaddr = i64.add vbase voff
+  br 1 (vk, vaddr)
+}
+block 1 (vk1: i64, vaddr1: i64) {
+  vcur = i32.atomic.load vaddr1
+  vz32 = i32.const 0
+  vzero = i32.eq vcur vz32
+  br_if vzero 2 (vk1, vaddr1) 3 (vk1, vcur)
+}
+block 2 (vk2: i64, vaddr2: i64) {
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vaddr2 vz32 vinf
+  br 1 (vk2, vaddr2)
+}
+block 3 (vk3: i64, vval3: i32) {
+  vone = i64.const 1
+  vk1 = i64.add vk3 vone
+  vten = i64.const 10
+  vpart = i64.mul vk1 vten
+  vw64 = i64.extend_i32_u vval3
+  vout = i64.add vpart vw64
+  return vout
+}
+}
+
+; Helper thread: wakes fiber 2 (300), fiber 0 (100), fiber 1 (200).
+func (i64, i64) -> (i64) {
+block 0 (varg: i64, varg1: i64) {
+  va2 = i64.const 32776
+  vv2 = i32.const 300
+  vone = i32.const 1
+  i32.atomic.store va2 vv2
+  vn2 = atomic.notify va2 vone
+
+  va0 = i64.const 32768
+  vv0 = i32.const 100
+  i32.atomic.store va0 vv0
+  vn0 = atomic.notify va0 vone
+
+  va1 = i64.const 32772
+  vv1 = i32.const 200
+  i32.atomic.store va1 vv1
+  vn1 = atomic.notify va1 vone
+
+  vz = i64.const 0
+  return vz
+}
+}
+"#,
+    );
+
+    let mk_cfg = |mode: RunMode| RunConfig {
+        mode,
+        initial_grants: vec![InitialGrant {
+            name: "addrspace".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..RunConfig::default()
+    };
+
+    run_all_engines(
+        &module,
+        &[],
+        |mode, _is_jit| mk_cfg(mode),
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![660]),
+                "{label}: self.fiber_notify + self.fiber_ready_pop must multiplex all 3 fibers (incl. handle 0) and return 660"
+            );
+        },
+    );
+
+    // Also verify inside a HeldDomain (`DomainSession::call_func`).
+    for cranelift in {
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        {
+            vec![false, true]
+        }
+        #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+        {
+            vec![false]
+        }
+    } {
+        let mut session = temen_runtime::DomainSession::new(
+            compile_for(&module, cranelift),
+            mk_cfg(RunMode::Parallel),
+        )
+        .expect("held session");
+        let out = session.call_func(0, &[]);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![660]),
+            "Held(cranelift={cranelift}): fiber_notify + fiber_ready_pop must return 660"
+        );
+    }
+
+    // Negative check: passing a non-Post capability (`addrspace`) to `self.fiber_notify` traps `CapFault`.
+    let bad_type = parse(
+        r#"
+memory 18
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  vr = call.cap 4294967295 17 (i32) -> (i32) vh0 (vas)
+  vr64 = i64.extend_i32_s vr
+  return vr64
+}
+}
+"#,
+    );
+    run_all_engines(
+        &bad_type,
+        &[],
+        |mode, _is_jit| mk_cfg(mode),
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::CapFault),
+                "{label}: non-Post handle in self.fiber_notify must trap CapFault"
+            );
+        },
+    );
+}
+
+#[test]
+fn fiber_notify_durable_freeze_thaw_cross_engine() {
+    // #2497 Durability (Invariant 14): freeze while `self.fiber_notify(post)` is armed on a
+    // cut-internal `SharedRegion` and 2 fibers are parked on futexes; thaw across Bytecode and
+    // Cranelift, verify `TAG_FIBER_NOTIFY` survives, thawed parked fibers populate `ready_fibers`
+    // and ring the restored doorbell on thaw (without any extra `memory.notify`!), and both
+    // fibers complete cleanly after their futex words open.
+    let module = parse(
+        r#"
+memory 18
+data 32800 "addrspace"
+data 32816 "trig"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32800
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+  vpt = i64.const 32816
+  vlt = i64.const 4
+  vtrig = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpt, vlt)
+
+  v64k = i64.const 65536
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+  vbadge = i64.const 64
+  vpost = call.cap 4 5 (i64, i64) -> (i32) vreg (vz64, vbadge)
+  varm = call.cap 4294967295 17 (i32) -> (i32) vh0 (vpost)
+
+  ; Spawn 2 fibers and resume both so they park on futexes 32768 and 32772.
+  vfref = ref.func 1
+  va0 = i64.const 0
+  va1 = i64.const 1
+  vf0 = cont.new vfref va0
+  vf1 = cont.new vfref va1
+  vt0, vr0 = cont.resume vf0 vz64
+  vt1, vr1 = cont.resume vf1 vz64
+
+  ; Trigger freeze while `fiber_notify` is armed and both fibers are parked.
+  vfz = call.cap 100 0 () -> (i64) vtrig ()
+
+  ; Post-thaw: open the futex words (NO `memory.notify`!) — thawed parked fibers MUST already
+  ; be in `ready_fibers` and must have stamped badge 0x40 on the restored `Post` doorbell!
+  vw0 = i64.const 32768
+  vv7 = i32.const 7
+  i32.atomic.store vw0 vv7
+  vw1 = i64.const 32772
+  vv35 = i32.const 35
+  i32.atomic.store vw1 vv35
+
+  vbits_addr = i64.const 65536
+  vbits = i64.load vbits_addr
+  v64 = i64.const 64
+  vmasked = i64.and vbits v64
+  vhas_badge = i64.eq vmasked v64
+  br_if vhas_badge 1 (vz64, vz64) 5 ()
+}
+block 1 (vdone_n: i64, vsum: i64) {
+  v2 = i64.const 2
+  vall = i64.ge_s vdone_n v2
+  br_if vall 4 (vsum) 2 (vdone_n, vsum)
+}
+block 2 (vdone2: i64, vsum2: i64) {
+  vh0 = i32.const 0
+  vfh = call.cap 4294967295 18 () -> (i64) vh0 ()
+  vz64 = i64.const 0
+  vhas = i64.ge_s vfh vz64
+  br_if vhas 3 (vdone2, vsum2, vfh) 6 (vdone2)
+}
+block 3 (vdone3: i64, vsum3: i64, vfh3: i64) {
+  vz64 = i64.const 0
+  vret_tag = i32.const 1
+  vtag, vval = cont.resume vfh3 vz64
+  vis_done = i32.eq vtag vret_tag
+  vone = i64.const 1
+  vadd_n = select vis_done vone vz64
+  vadd_v = select vis_done vval vz64
+  vdone_next = i64.add vdone3 vadd_n
+  vsum_next = i64.add vsum3 vadd_v
+  br 1 (vdone_next, vsum_next)
+}
+block 4 (vsum4: i64) {
+  return vsum4
+}
+block 5 () {
+  vbad = i64.const -10
+  return vbad
+}
+block 6 (vd6: i64) {
+  vm20 = i64.const -20
+  vbad = i64.sub vm20 vd6
+  return vbad
+}
+}
+
+func (i64, i64) -> (i64) {
+block 0 (vk: i64, vres_arg: i64) {
+  v4 = i64.const 4
+  voff = i64.mul vk v4
+  vbase = i64.const 32768
+  vaddr = i64.add vbase voff
+  br 1 (vaddr)
+}
+block 1 (vaddr1: i64) {
+  vcur = i32.atomic.load vaddr1
+  vz32 = i32.const 0
+  vzero = i32.eq vcur vz32
+  br_if vzero 2 (vaddr1) 3 (vcur)
+}
+block 2 (vaddr2: i64) {
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vaddr2 vz32 vinf
+  br 1 (vaddr2)
+}
+block 3 (vval3: i32) {
+  vw64 = i64.extend_i32_u vval3
+  return vw64
+}
+}
+"#,
+    );
+
+    let digest = module_digest(&module);
+    let make_freeze_cfg = |mode: RunMode| {
+        let cap = FreezeOnCallCap::new(true);
+        let cap_ctl = Arc::clone(&cap);
+        let mut router = CapRouter::new();
+        router.route_type(100, cap);
+        RunConfig {
+            mode,
+            module_digest: Some(digest),
+            caps: Arc::new(router),
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_ctl.ctl.lock().unwrap() = Some(ctl);
+            })),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: 100,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        }
+    };
+    let make_thaw_cfg = |mode: RunMode| {
+        let mut router = CapRouter::new();
+        router.route_type(100, FreezeOnCallCap::new(false));
+        RunConfig {
+            mode,
+            caps: Arc::new(router),
+            ..RunConfig::default()
+        }
+    };
+
+    let bc_eng = compile_bytecode(&module).expect("compile bc");
+    let frozen_bc = run(
+        bc_eng.clone(),
+        0,
+        &[],
+        make_freeze_cfg(RunMode::Cooperative),
+    );
+    let snap_bc = frozen_bc
+        .snapshot
+        .expect("freeze with armed cut-internal fiber_notify must succeed (R4)");
+    let art = temen_snapshot::runtime::decode_runtime_artifact(&snap_bc).expect("decode");
+    assert!(
+        art.fiber_notify.is_some(),
+        "TAG_FIBER_NOTIFY must be captured in RuntimeArtifact"
+    );
+    assert_eq!(
+        art.fibers.len(),
+        2,
+        "expected 2 fibers in snapshot, got {:?} (frames={:?})",
+        art.fibers,
+        art.context_frames
+            .iter()
+            .map(|c| (c.kind, c.pending_resume, c.frames.len()))
+            .collect::<Vec<_>>()
+    );
+
+    let thawed_bc = thaw(
+        bc_eng.clone(),
+        digest,
+        0,
+        &snap_bc,
+        make_thaw_cfg(RunMode::Cooperative),
+    )
+    .expect("thaw bc -> bc");
+    assert_eq!(
+        thawed_bc.exit,
+        ContextExit::Returned(vec![42]),
+        "Bytecode -> Bytecode thaw must re-derive ready_fibers, ring restored doorbell, and return 42 (fibers={:?}, frames={:?})",
+        art.fibers,
+        art.context_frames
+            .iter()
+            .map(|c| (
+                c.kind,
+                c.pending_resume,
+                c.frames.iter().map(|f| (f.func, f.block, f.inst)).collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>()
+    );
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let clif_eng = compile_cranelift(&module).expect("compile cranelift");
+        let thawed_clif = thaw(
+            clif_eng.clone(),
+            digest,
+            0,
+            &snap_bc,
+            make_thaw_cfg(RunMode::Parallel),
+        )
+        .expect("thaw bc -> cranelift");
+        assert_eq!(
+            thawed_clif.exit,
+            ContextExit::Returned(vec![42]),
+            "Bytecode -> Cranelift thaw must re-derive ready_fibers, ring restored doorbell, and return 42"
+        );
+
+        let frozen_clif = run(clif_eng, 0, &[], make_freeze_cfg(RunMode::Parallel));
+        let snap_clif = frozen_clif
+            .snapshot
+            .expect("Cranelift freeze with armed cut-internal fiber_notify must succeed");
+        let thawed_back = thaw(
+            bc_eng,
+            digest,
+            0,
+            &snap_clif,
+            make_thaw_cfg(RunMode::Cooperative),
+        )
+        .expect("thaw cranelift -> bc");
+        assert_eq!(
+            thawed_back.exit,
+            ContextExit::Returned(vec![42]),
+            "Cranelift -> Bytecode thaw must re-derive ready_fibers, ring restored doorbell, and return 42"
+        );
+    }
+}

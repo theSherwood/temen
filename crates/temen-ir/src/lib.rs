@@ -106,6 +106,12 @@ pub mod self_op {
     /// `self.svc_notify(post_handle) -> 0 | -errno` (`#3270`): register (or clear with `-1`) a
     /// `cap_id::POST` doorbell signalled whenever the domain's live-serve inbox becomes ready.
     pub const SVC_NOTIFY: u32 = 16;
+    /// `self.fiber_notify(post_handle) -> 0 | -errno` (`#2497`): register (or clear with `-1`) a
+    /// `cap_id::POST` doorbell signalled whenever any parked guest fiber transitions to `WakeReady`.
+    pub const FIBER_NOTIFY: u32 = 17;
+    /// `self.fiber_ready_pop() -> fiber_handle | -1` (`#2497`): pop one deduplicated `WakeReady`
+    /// guest-fiber handle (returns `-1` when empty, since handle `0` is valid `(slot=0, gen=0)`).
+    pub const FIBER_READY_POP: u32 = 18;
 }
 
 /// Canonical op indices on [`CAP_ATTEST_TYPE_ID`] (`u32::MAX - 1`, `#3263`).
@@ -219,6 +225,8 @@ pub const fn is_non_builtin_iface(type_id: u32) -> bool {
 /// | self | 9..=12, 14 | `svc.wait`, `clone_caller`, `reap`, `fuel.remaining`, `pipe` | | i64 |
 /// | self | 13 | `exec_module` | code, grants ptr and count, entry, size_log2 | `-errno` |
 /// | self | 16 | `svc_notify` | post handle (or `-1` to clear) | `0` or `-errno` |
+/// | self | 17 | `fiber_notify` | post handle (or `-1` to clear) | `0` or `-errno` |
+/// | self | 18 | `fiber_ready_pop` | | fiber handle or `-1` |
 #[inline]
 pub fn served_contract(type_id: u32, op: u32) -> Option<(&'static [ValType], &'static [ValType])> {
     use ValType::{I32, I64};
@@ -237,10 +245,11 @@ pub fn served_contract(type_id: u32, op: u32) -> Option<(&'static [ValType], &'s
             | self_op::CLONE_CALLER
             | self_op::REAP
             | self_op::FUEL_REMAINING
-            | self_op::PIPE,
+            | self_op::PIPE
+            | self_op::FIBER_READY_POP,
         ) => Some((&[], &[I64])),
         (CAP_SELF_TYPE_ID, self_op::EXEC_MODULE) => Some((&[I64; 5], &[I64])),
-        (CAP_SELF_TYPE_ID, self_op::SVC_NOTIFY) => Some((&[I32], &[I32])),
+        (CAP_SELF_TYPE_ID, self_op::SVC_NOTIFY | self_op::FIBER_NOTIFY) => Some((&[I32], &[I32])),
         _ => None,
     }
 }

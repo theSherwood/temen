@@ -1058,3 +1058,56 @@ fn loom_fused_notify_and_wait_vs_revoke_domain() {
         assert!(!waits.has_pending_wakes());
     });
 }
+
+/// Model: lock-free `mark_fiber_parked` racing with `wake_fiber_by_ctx` + `pop_ready_fiber`
+/// (`#3126`, `#2497`). Across every interleaving, the fiber transitions cleanly to `WakeReady`,
+/// `pop_ready_fiber()` yields the handle exactly once (no lost wakeup, no duplicate), and a
+/// subsequent `claim_fiber_resume` succeeds with `WakeReason::Ready`.
+#[test]
+fn loom_fiber_park_wake_ready_pop_no_lost_wakeup() {
+    loom::model(|| {
+        let domain = Domain::new(
+            DomainId(0),
+            BudgetId::ROOT,
+            std::sync::Arc::new(NoopLifecycleHooks),
+        );
+        let (ctx, handle) = domain.create_fiber();
+        let key = WaitKey::Futex {
+            space: MemSpaceId(1),
+            offset: 64,
+        };
+        assert_eq!(
+            domain.claim_fiber_resume(handle, CarrierId(0)),
+            FiberResumeClaim::Claimed { ctx, wake: None }
+        );
+
+        let d0 = Arc::clone(&domain);
+        let t_park = thread::spawn(move || d0.mark_fiber_parked(handle, key));
+        let d1 = Arc::clone(&domain);
+        let t_wake = thread::spawn(move || d1.wake_fiber_by_ctx(ctx, WakeReason::Ready));
+
+        let _parked = t_park.join().unwrap();
+        let woke = t_wake.join().unwrap();
+        assert!(
+            woke,
+            "wake_fiber_by_ctx must succeed across every interleaving"
+        );
+        assert_eq!(
+            domain.pop_ready_fiber(),
+            Some(handle),
+            "ready queue must yield the woken fiber handle once"
+        );
+        assert_eq!(
+            domain.pop_ready_fiber(),
+            None,
+            "ready queue must not contain duplicate entries"
+        );
+        assert_eq!(
+            domain.claim_fiber_resume(handle, CarrierId(1)),
+            FiberResumeClaim::Claimed {
+                ctx,
+                wake: Some(WakeReason::Ready),
+            }
+        );
+    });
+}

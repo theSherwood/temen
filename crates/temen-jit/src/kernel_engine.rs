@@ -4140,8 +4140,8 @@ impl CompiledKernelModule {
         // their native stacks and releasing their `Arc<dyn KernelBridge>`).
         truncate_active_fibers(saved_fiber_depth);
         truncate_running_kfibers(saved_running_depth);
-        let captured_frame = mem::take_trap_frame();
         if faulted {
+            let captured_frame = mem::take_trap_frame();
             // Fail-closed Invariant 3: hardware trap bypassed `emit_fuel_flush`; forfeit the
             // un-flushed slice rather than refunding stale fuel back to the budget tree.
             if fuel.metered {
@@ -4164,6 +4164,7 @@ impl CompiledKernelModule {
             return KernelRunOutcome::HostUnwind;
         }
         if let Some(trap) = vmctx.take_trap() {
+            let captured_frame = mem::take_trap_frame();
             if let Some((pc, rets, _)) = captured_frame {
                 let bt = self.trap_backtrace(pc, &rets);
                 if !bt.is_empty() {
@@ -10326,7 +10327,12 @@ fn lower_func(
         b.def_var(fv, fp);
     }
     let demand_page = (demand_pages > 0 && has_mem).then(|| {
-        let tbl = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_PAGES);
+        let tbl = b.ins().load(
+            I64,
+            MemFlags::trusted().with_readonly(),
+            vmctx_val,
+            OFF_PAGES,
+        );
         let pv = bind_entry(&mut b, tbl);
         let shift = (mem::page_size() as u64).trailing_zeros();
         (demand_pages, shift, pv)
@@ -10446,6 +10452,11 @@ fn lower_func(
         BlockVals::Vars(vars)
     };
 
+    let aligns: Vec<u8> = if lctx.demand_page.is_some() {
+        compute_demand_page_aligns(f, m, &fn_results, &block_val_starts, &reachable, total_vals)
+    } else {
+        Vec::new()
+    };
     let mut checked = CheckedBases::new(&lctx, uses_setjmp, f.blocks.len());
     for (bi, blk) in f.blocks.iter().enumerate() {
         let Some(cb) = clif_blocks[bi] else {
@@ -10513,6 +10524,7 @@ fn lower_func(
                 inst,
                 &vals,
                 &ubs,
+                &aligns,
                 &block_vals,
                 &mut checked,
             )?;
@@ -11491,16 +11503,160 @@ fn emit_confine(
     }
 }
 
-/// §2.2 demand-paged inline access-table check (`KernelVmCtx.pages`, Invariant 2):
-/// checks `table[off >> shift]` (and `table[(off + len - 1) >> shift]` when `len > 1`) with
-/// acquire ordering when `off < (pages << shift)`, calling `krt_page_miss` on the cold miss path.
-/// Emits zero instructions when `lctx.demand_page` is `None`.
+/// Proven trailing-zero count (`0..=64`) of each flat SSA value, used to elide the second
+/// page-table probe in [`emit_kernel_page_check`] when `(addr + offset)` is proven aligned to the
+/// access width (`#2494`). Sound greatest fixed point over the finite lattice `[0, 64]`.
+fn compute_demand_page_aligns(
+    f: &Func,
+    m: &IrModule,
+    fn_results: &[usize],
+    block_val_starts: &[ValIdx],
+    reachable: &[bool],
+    total_vals: usize,
+) -> Vec<u8> {
+    let mut aligns = vec![0u8; total_vals];
+    // Start reachable non-entry block parameters at lattice top (64) so loop induction variables
+    // (e.g. `off = 0; off += 8`) converge to their true alignment instead of staying at 0.
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if bi == 0 || !reachable[bi] {
+            continue;
+        }
+        let start = block_val_starts[bi] as usize;
+        for pi in 0..blk.params.len() {
+            aligns[start + pi] = 64;
+        }
+    }
+    let align_of = |inst: &Inst, aligns: &[u8]| -> u8 {
+        let at = |v: ValIdx| aligns.get(v as usize).copied().unwrap_or(0);
+        match inst {
+            Inst::ConstI32(c) => (*c as u32).trailing_zeros().min(32) as u8,
+            Inst::ConstI64(c) => (*c as u64).trailing_zeros() as u8,
+            Inst::IntBin { ty, op, a, b } => {
+                let cap = if *ty == IntTy::I32 { 32 } else { 64 };
+                let aa = at(*a).min(cap);
+                let ab = at(*b).min(cap);
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor => aa.min(ab),
+                    BinOp::And => aa.max(ab),
+                    BinOp::Mul => aa.saturating_add(ab).min(cap),
+                    _ => 0,
+                }
+            }
+            Inst::IntBinImm { ty, op, a, imm } => {
+                let cap = if *ty == IntTy::I32 { 32 } else { 64 };
+                let aa = at(*a).min(cap);
+                let k = if *ty == IntTy::I32 {
+                    (*imm as u32).trailing_zeros().min(32) as u8
+                } else {
+                    (*imm as u64).trailing_zeros() as u8
+                };
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor => aa.min(k),
+                    BinOp::And => aa.max(k),
+                    BinOp::Mul => aa.saturating_add(k).min(cap),
+                    BinOp::Shl => {
+                        let sh = (*imm as u32) & if *ty == IntTy::I32 { 31 } else { 63 };
+                        aa.saturating_add(sh as u8).min(cap)
+                    }
+                    _ => 0,
+                }
+            }
+            Inst::Convert { op, a } => match op {
+                ConvOp::ExtendI32U | ConvOp::ExtendI32S | ConvOp::WrapI64 => at(*a).min(32),
+            },
+            Inst::Select { a, b, .. } => at(*a).min(at(*b)),
+            _ => 0,
+        }
+    };
+    let apply_edge = |target: u32, args: &[ValIdx], aligns: &mut [u8], changed: &mut bool| {
+        let t = target as usize;
+        if t == 0 || !reachable[t] {
+            return;
+        }
+        let dst_start = block_val_starts[t] as usize;
+        for (i, &arg) in args.iter().enumerate() {
+            let incoming = aligns.get(arg as usize).copied().unwrap_or(0);
+            let slot = dst_start + i;
+            if incoming < aligns[slot] {
+                aligns[slot] = incoming;
+                *changed = true;
+            }
+        }
+    };
+    for _ in 0..=64 {
+        let mut changed = false;
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if !reachable[bi] {
+                continue;
+            }
+            let mut slot = block_val_starts[bi] as usize + blk.params.len();
+            for inst in f.insts_of(blk) {
+                let n = inst.result_count(fn_results, &m.imports, &m.types);
+                if n == 1 {
+                    let a = align_of(inst, &aligns);
+                    if aligns[slot] != a {
+                        aligns[slot] = a;
+                        changed = true;
+                    }
+                }
+                slot += n;
+            }
+            match &blk.term {
+                Terminator::Br { target, args } => {
+                    apply_edge(*target, f.vals(*args), &mut aligns, &mut changed);
+                }
+                Terminator::BrIf {
+                    then_blk,
+                    then_args,
+                    else_blk,
+                    else_args,
+                    ..
+                } => {
+                    apply_edge(*then_blk, f.vals(*then_args), &mut aligns, &mut changed);
+                    apply_edge(*else_blk, f.vals(*else_args), &mut aligns, &mut changed);
+                }
+                Terminator::BrTable {
+                    targets, default, ..
+                } => {
+                    for &(t_blk, t_args) in f.edges(*targets) {
+                        apply_edge(t_blk, f.vals(t_args), &mut aligns, &mut changed);
+                    }
+                    apply_edge(default.0, f.vals(default.1), &mut aligns, &mut changed);
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    aligns
+}
+
+#[inline]
+fn is_aligned_access(aligns: &[u8], addr: ValIdx, offset: u64, width: u32) -> bool {
+    if width <= 1 {
+        return true;
+    }
+    if !width.is_power_of_two() || (offset & (u64::from(width) - 1)) != 0 {
+        return false;
+    }
+    let need = width.trailing_zeros() as u8;
+    aligns.get(addr as usize).copied().unwrap_or(0) >= need
+}
+
+/// §2.2 demand-paged inline access-table check (`KernelVmCtx.pages`, Invariant 2, `#2494`):
+/// branchlessly clamps `off >> shift` against `pages` into the trailing sentinel byte
+/// `table[pages] == PAGE_READ | PAGE_WRITE` (eliminating the `in_window` branch), checks
+/// `table[(off + len - 1) >> shift]` only when `len > 1 && !single_page`, and calls
+/// `krt_page_miss` on the cold miss path. Emits zero instructions when `lctx.demand_page` is `None`.
 fn emit_kernel_page_check(
     b: &mut FunctionBuilder,
     lctx: &LowerCtx,
     phys: Value,
     len: u32,
     write: bool,
+    single_page: bool,
     site: Option<FreezeSite<'_>>,
 ) {
     let Some((pages, shift, table_var)) = lctx.demand_page else {
@@ -11511,24 +11667,32 @@ fn emit_kernel_page_check(
         .expect("mem_base declared when has_mem")
         .read(b);
     let off = b.ins().isub(phys, base);
-    let check = b.create_block();
-    let miss = b.create_block();
-    let done = b.create_block();
-    let declared = (pages << shift) as i64;
-    let in_window = b.ins().icmp_imm(IntCC::UnsignedLessThan, off, declared);
-    b.ins().brif(in_window, check, &[], done, &[]);
-
-    b.switch_to_block(check);
     let t = table_var.read(b);
-    let state = |b: &mut FunctionBuilder, at: Value| {
+    let sentinel = b.ins().iconst(I64, pages as i64);
+    let load_state = |b: &mut FunctionBuilder, at: Value| {
         let index = b.ins().ushr_imm(at, i64::from(shift));
-        let byte = b.ins().iadd(t, index);
-        b.ins().atomic_load(I8, MemFlags::trusted(), byte)
+        let in_win = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, index, pages as i64);
+        let clamped = b.ins().select(in_win, index, sentinel);
+        let byte = b.ins().iadd(t, clamped);
+        #[cfg(target_arch = "x86_64")]
+        {
+            // x86-64 TSO gives every byte load acquire ordering; using a plain `load` instead of
+            // `atomic_load` lets Cranelift fuse `[table + clamped]` with `test` and schedule freely.
+            b.ins().load(I8, MemFlags::trusted(), byte, 0)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            // Weakly-ordered targets (e.g. AArch64) need `ldarb` so page bytes written by
+            // `supply_page` before its Release store to `table[index]` are visible after this check.
+            b.ins().atomic_load(I8, MemFlags::trusted(), byte)
+        }
     };
-    let mut admits = state(b, off);
-    if len > 1 {
+    let mut admits = load_state(b, off);
+    if len > 1 && !single_page {
         let last = b.ins().iadd_imm(off, i64::from(len - 1));
-        let last = state(b, last);
+        let last = load_state(b, last);
         admits = b.ins().band(admits, last);
     }
     let need = if write {
@@ -11537,6 +11701,8 @@ fn emit_kernel_page_check(
         temen_ir::PAGE_READ
     };
     let ok = b.ins().band_imm(admits, i64::from(need));
+    let miss = b.create_block();
+    let done = b.create_block();
     b.ins().brif(ok, done, &[], miss, &[]);
 
     b.set_cold_block(miss);
@@ -11710,6 +11876,7 @@ fn lower_inst(
     inst: &Inst,
     vals: &[Value],
     ubs: &[u64],
+    aligns: &[u8],
     block_vals: &BlockVals,
     checked: &mut CheckedBases,
 ) -> Result<Vec<Value>, KernelCompileError> {
@@ -12046,7 +12213,8 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideOrShare,
             );
-            emit_kernel_page_check(b, lctx, phys, width, false, Some(site_reexec));
+            let single_page = is_aligned_access(aligns, *addr, *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, false, single_page, Some(site_reexec));
             let res = if matches!(rty, ValType::F32 | ValType::F64 | ValType::V128) {
                 b.ins().load(clif_ty(rty)?, mem_flags(), phys, 0)
             } else {
@@ -12081,7 +12249,8 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideOrShare,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
+            let single_page = is_aligned_access(aligns, *addr, *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, true, single_page, Some(site_reexec));
             if matches!(vty, ValType::F32 | ValType::F64 | ValType::V128) {
                 b.ins().store(mem_flags(), v(*value), phys, 0);
             } else {
@@ -12139,7 +12308,9 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, false, Some(site_reexec));
+            // `emit_align_check` proved `(addr + offset) & (width - 1) == 0`, so the access
+            // cannot cross a page boundary.
+            emit_kernel_page_check(b, lctx, phys, width, false, true, Some(site_reexec));
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             let r = if matches!(order, IrOrdering::Relaxed) {
                 b.ins().load(clif, mem_flags(), phys, 0)
@@ -12168,7 +12339,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
+            emit_kernel_page_check(b, lctx, phys, width, true, true, Some(site_reexec));
             if matches!(order, IrOrdering::Relaxed) {
                 b.ins().store(mem_flags(), v(*value), phys, 0);
             } else {
@@ -12197,7 +12368,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
+            emit_kernel_page_check(b, lctx, phys, width, true, true, Some(site_reexec));
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             vec![b
                 .ins()
@@ -12224,7 +12395,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
+            emit_kernel_page_check(b, lctx, phys, width, true, true, Some(site_reexec));
             vec![b
                 .ins()
                 .atomic_cas(mem_flags(), phys, v(*expected), v(*replacement))]

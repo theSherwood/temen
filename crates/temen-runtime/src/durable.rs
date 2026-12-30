@@ -303,6 +303,36 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 .or_insert_with(|| (Arc::clone(&notifier.region), 0));
             e.1 += 1;
         }
+        // Cut-internal `self.fiber_notify` doorbell (`#2497`): same R4 closure rule as `svc_notify`.
+        {
+            let post_guard = w
+                .fiber_notify_post
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref notifier) = *post_guard {
+                if is_passive_inner {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "live fiber_notify hook inside passive domain",
+                    ));
+                }
+                if notifier.region.outside_writers() {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "SharedRegion has outside writers",
+                    ));
+                }
+                if notifier.region.is_write_sealed() {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "fiber_notify on sealed region",
+                    ));
+                }
+                // `w.fiber_notify_post` and `w.domain` share the single `Arc<RegionPostNotifier>`
+                // which owns one `Arc<RuntimeSharedRegion>`.
+                let e = regs
+                    .entry(notifier.region.region_id())
+                    .or_insert_with(|| (Arc::clone(&notifier.region), 0));
+                e.1 += 1;
+            }
+        }
         // Check caller-side `pending_live_calls`: cut-internal `AwaitingReply` with a live
         // `ServeQueue` `CallId` is durable (`#3374`); external targets, held-domain deferred
         // calls, and fork-twin handoffs/reaps fail closed.
@@ -735,21 +765,19 @@ pub(crate) fn collect_world_regions(
             idx
         });
     }
-    if let Some(ref notifier) = *world
-        .svc_notify_post
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-    {
-        let r = &notifier.region;
-        region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
-            let idx = cut_regions.len() as u32;
-            cut_regions.push(RegionSnap {
-                id: r.region_id(),
-                bytes: r.snapshot_bytes(),
-                sealed_write: r.is_write_sealed(),
+    for post_slot in [&world.svc_notify_post, &world.fiber_notify_post] {
+        if let Some(ref notifier) = *post_slot.lock().unwrap_or_else(|e| e.into_inner()) {
+            let r = &notifier.region;
+            region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
+                let idx = cut_regions.len() as u32;
+                cut_regions.push(RegionSnap {
+                    id: r.region_id(),
+                    bytes: r.snapshot_bytes(),
+                    sealed_write: r.is_write_sealed(),
+                });
+                idx
             });
-            idx
-        });
+        }
     }
     let pb = world.powerbox.lock_read();
     for (_, entry) in pb.caps.live() {
@@ -1040,6 +1068,20 @@ pub(crate) fn capture_domain_artifact(
                     badge: notifier.badge,
                 })
         });
+    let fiber_notify = world
+        .fiber_notify_post
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|notifier| {
+            region_id_to_idx
+                .get(&notifier.region.region_id())
+                .map(|&region_idx| SvcNotifySnap {
+                    region_idx,
+                    off: notifier.off,
+                    badge: notifier.badge,
+                })
+        });
 
     let w_rt = Arc::as_ptr(&world.runtime) as usize;
     let pending_svc_reqs: Vec<PendingSvcReqSnap> = world
@@ -1165,6 +1207,7 @@ pub(crate) fn capture_domain_artifact(
         pending_calls,
         pending_passive,
         va_reservations,
+        fiber_notify,
     }
 }
 

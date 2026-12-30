@@ -90,6 +90,7 @@ fn minimal_artifact(
         pending_calls: vec![],
         pending_passive: vec![],
         va_reservations: vec![],
+        fiber_notify: None,
     }
 }
 

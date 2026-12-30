@@ -12846,6 +12846,29 @@ fn lower_vm_builtin(
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
+        // #2497 — `int __vm_fiber_notify(int post_handle)` registers (or clears with `-1`) a
+        // `cap_id::POST` doorbell signalled whenever any parked guest fiber wakes.
+        "__vm_fiber_notify" => {
+            let post_h = ctx.operand_i32(vm_arg(c, 0)?)?;
+            let sig = temen_ir::FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            };
+            let r = ctx.cap_self_call(temen_ir::self_op::FIBER_NOTIFY, sig, vec![post_h], 1)[0];
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
+        // #2497 — `int64_t __vm_fiber_ready_pop(void)` pops one deduplicated `WakeReady` guest
+        // fiber handle, or returns `-1` when empty.
+        "__vm_fiber_ready_pop" => {
+            let sig = temen_ir::FuncType {
+                params: vec![],
+                results: vec![ValType::I64],
+            };
+            let r = ctx.cap_self_call(temen_ir::self_op::FIBER_READY_POP, sig, vec![], 1)[0];
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
         // #2961 — `int __vm_serve_grant(const char *descriptor)`: the grant-record handle that names
         // this module's served interface `descriptor` (its `__temen_iface__<name>`) as a live offer
         // its serve loop answers, `GRANT_SERVE_LIVE_TAG | export`. Decided here, so the source never

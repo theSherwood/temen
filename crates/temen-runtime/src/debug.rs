@@ -1826,13 +1826,10 @@ impl RuntimeDebugSession {
             let next_carrier = w.next_carrier.load(Ordering::Relaxed);
             let domain_table = w.domain.snapshot_table_for_debug();
             let threads = w.threads.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let fibers = w
-                .fibers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .map(|(&ctx, rec)| (ctx, rec.clone_for_bytecode_debug()))
-                .collect();
+            let mut fibers = std::collections::HashMap::new();
+            w.fibers.for_each_mut(|ctx, rec| {
+                fibers.insert(ctx, rec.clone_for_bytecode_debug());
+            });
             let powerbox = w.powerbox.lock_read().clone();
             domains.push(DomainCheckpoint {
                 world: w,
@@ -1889,21 +1886,18 @@ impl RuntimeDebugSession {
                 }
             }
             let mut timed_parked = 0usize;
-            *d.world.fibers.lock().unwrap_or_else(|e| e.into_inner()) = d
-                .fibers
-                .iter()
-                .map(|(&ctx, rec)| {
-                    if rec.parked.as_ref().is_some_and(|p| p.deadline.is_some()) {
-                        timed_parked += 1;
-                    }
-                    let mut cloned = rec.clone_for_bytecode_debug();
-                    cloned.mem_charge = Some(crate::driver::FiberMemCharge::from_existing(
-                        Arc::clone(&d.world.budgets),
-                        d.world.domain.budget,
-                    ));
-                    (ctx, cloned)
-                })
-                .collect();
+            d.world.fibers.clear();
+            for (&ctx, rec) in &d.fibers {
+                if rec.parked.as_ref().is_some_and(|p| p.deadline.is_some()) {
+                    timed_parked += 1;
+                }
+                let mut cloned = rec.clone_for_bytecode_debug();
+                cloned.mem_charge = Some(crate::driver::FiberMemCharge::from_existing(
+                    Arc::clone(&d.world.budgets),
+                    d.world.domain.budget,
+                ));
+                d.world.fibers.insert(cloned.handle, ctx, cloned);
+            }
             d.world
                 .timed_parked_fibers
                 .store(timed_parked, Ordering::Release);

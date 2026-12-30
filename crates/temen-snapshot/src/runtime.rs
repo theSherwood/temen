@@ -99,6 +99,7 @@ const TAG_PENDING_SVC_REQS: u64 = 15;
 const TAG_PENDING_CALLS: u64 = 16;
 const TAG_PENDING_PASSIVE: u64 = 17;
 const TAG_VA_RESERVATIONS: u64 = 18;
+const TAG_FIBER_NOTIFY: u64 = 19;
 
 const FVAL_I32: u8 = 0;
 const FVAL_I64: u8 = 1;
@@ -639,6 +640,8 @@ pub struct RuntimeArtifact {
     pub pending_passive: Vec<PendingPassiveCallSnap>,
     /// Uncommitted `PROT_NONE` virtual-address reservations (`TAG_VA_RESERVATIONS`, `#3444`).
     pub va_reservations: Vec<VaReservationSnap>,
+    /// Cut-internal `self.fiber_notify` doorbell (`TAG_FIBER_NOTIFY`, `#2497`).
+    pub fiber_notify: Option<SvcNotifySnap>,
 }
 
 impl RuntimeArtifact {
@@ -1467,6 +1470,15 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         });
     }
 
+    // Section 19 — Cut-internal `self.fiber_notify` doorbell (`TAG_FIBER_NOTIFY`, `#2497`).
+    if let Some(ref fn_snap) = art.fiber_notify {
+        put_section(&mut out, TAG_FIBER_NOTIFY, |b| {
+            put_uleb(b, u64::from(fn_snap.region_idx));
+            put_uleb(b, u64::from(fn_snap.off));
+            put_u64(b, fn_snap.badge);
+        });
+    }
+
     out
 }
 
@@ -1633,10 +1645,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut pending_calls = Vec::new();
     let mut pending_passive = Vec::new();
     let mut va_reservations = Vec::new();
+    let mut fiber_notify: Option<SvcNotifySnap> = None;
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_VA_RESERVATIONS || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_FIBER_NOTIFY || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -2347,6 +2360,14 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 }
                 va_reservations = decode_va_reservations_section(&mut sr, reserved_log2)?;
             }
+            TAG_FIBER_NOTIFY => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "fiber_notify before header",
+                    ));
+                }
+                fiber_notify = Some(decode_svc_notify_section(&mut sr)?);
+            }
             _ => unreachable!(),
         }
     }
@@ -2513,6 +2534,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         pending_calls,
         pending_passive,
         va_reservations,
+        fiber_notify,
     })
 }
 
@@ -3756,6 +3778,7 @@ fn encode_with_pages(
         pending_calls: template.pending_calls.clone(),
         pending_passive: template.pending_passive.clone(),
         va_reservations: template.va_reservations.clone(),
+        fiber_notify: template.fiber_notify.clone(),
     };
     encode_runtime_artifact(&art)
 }
@@ -4297,6 +4320,11 @@ mod tests {
                 start: 1 << 17,
                 len: 1 << 16,
             }],
+            fiber_notify: Some(SvcNotifySnap {
+                region_idx: 0,
+                off: 32,
+                badge: 0x20,
+            }),
         };
 
         let bytes = encode_runtime_artifact(&art);

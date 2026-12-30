@@ -993,6 +993,9 @@ impl Runtime {
         let bell_for_wake = Arc::clone(&coop_doorbell);
         let carriers_for_wake = Arc::clone(&carrier_state);
         let wake_seq_for_wake = Arc::clone(&carrier_wake_seq);
+        let waits_weak: Arc<std::sync::OnceLock<Weak<WaitIndex>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let waits_for_wake = Arc::clone(&waits_weak);
         let on_wake = Arc::new(move |spec: WaiterSpec, reason: WakeReason| {
             if spec.kind == ContextKind::GuestFiber {
                 let dom = doms_for_wake
@@ -1001,7 +1004,11 @@ impl Runtime {
                     .get(&spec.domain)
                     .and_then(Weak::upgrade);
                 if let Some(d) = dom {
-                    d.wake_fiber_by_ctx(spec.ctx, reason);
+                    if let Some(w) = waits_for_wake.get().and_then(Weak::upgrade) {
+                        d.wake_fiber_by_ctx_with_waits(spec.ctx, reason, &w);
+                    } else {
+                        d.wake_fiber_by_ctx(spec.ctx, reason);
+                    }
                 }
             }
             let (lock, cv) = &*bell_for_wake;
@@ -1015,6 +1022,7 @@ impl Runtime {
             cv.notify_all();
         });
         let waits = Arc::new(WaitIndex::new(Some(on_wake)));
+        let _ = waits_weak.set(Arc::downgrade(&waits));
         let host_caps = match max_mappings {
             Some(m) => Arc::new(HostMemCaps::new(m, u64::MAX)),
             None => Arc::new(HostMemCaps::default()),
@@ -4746,49 +4754,61 @@ fn dispatch_self(
             };
             CapOutcome::Ready(vec![i64::from(cap.min(workers))])
         }
-        // op 16 (`self_op::SVC_NOTIFY`): `self.svc_notify(post_h) -> 0 | -EBADF` (`#3270`).
-        // Registers a `cap_id::POST` doorbell (`-1` to clear) signalled whenever `world.serve`
-        // receives a call, client-gone token, or close.
-        self_op::SVC_NOTIFY => {
+        // op 16 (`self_op::SVC_NOTIFY`) and op 17 (`self_op::FIBER_NOTIFY`):
+        // Register (or clear with `-1`) a `cap_id::POST` doorbell signalled whenever `world.serve`
+        // receives a call/client-gone/close (`#3270`) or any parked guest fiber wakes (`#2497`).
+        self_op::SVC_NOTIFY | self_op::FIBER_NOTIFY => {
             let raw = *args.first().unwrap_or(&-1);
-            if raw == -1 || raw == i64::from(u32::MAX) {
+            let notifier: Option<Arc<RegionPostNotifier>> =
+                if raw == -1 || raw == i64::from(u32::MAX) {
+                    None
+                } else {
+                    let post_h = raw as i32;
+                    let pb = world.powerbox.lock_read();
+                    match pb.caps.name(post_h) {
+                        Named::Forged => return CapOutcome::Trap(Trap::CapFault),
+                        Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
+                        Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
+                            CapKind::RegionPost {
+                                region,
+                                off,
+                                badge,
+                                lease,
+                            } => Some(Arc::new(RegionPostNotifier {
+                                region: Arc::clone(region),
+                                off: *off,
+                                badge: *badge,
+                                _lease: lease.clone(),
+                            })),
+                            _ => return CapOutcome::Trap(Trap::CapFault),
+                        },
+                    }
+                };
+            let kernel_notifier = notifier
+                .as_ref()
+                .map(|n| Arc::clone(n) as Arc<dyn SvcNotifier>);
+            if op == self_op::SVC_NOTIFY {
                 *world
                     .svc_notify_post
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                world.serve.set_notifier(&world.waits, None);
-                return CapOutcome::Ready(vec![0]);
+                    .unwrap_or_else(|e| e.into_inner()) = notifier;
+                world.serve.set_notifier(&world.waits, kernel_notifier);
+            } else {
+                *world
+                    .fiber_notify_post
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = notifier;
+                world
+                    .domain
+                    .set_fiber_notifier(&world.waits, kernel_notifier);
             }
-            let post_h = raw as i32;
-            let notifier: Arc<RegionPostNotifier> = {
-                let pb = world.powerbox.lock_read();
-                match pb.caps.name(post_h) {
-                    Named::Forged => return CapOutcome::Trap(Trap::CapFault),
-                    Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
-                    Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
-                        CapKind::RegionPost {
-                            region,
-                            off,
-                            badge,
-                            lease,
-                        } => Arc::new(RegionPostNotifier {
-                            region: Arc::clone(region),
-                            off: *off,
-                            badge: *badge,
-                            _lease: lease.clone(),
-                        }),
-                        _ => return CapOutcome::Trap(Trap::CapFault),
-                    },
-                }
-            };
-            *world
-                .svc_notify_post
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&notifier));
-            world
-                .serve
-                .set_notifier(&world.waits, Some(notifier as Arc<dyn SvcNotifier>));
             CapOutcome::Ready(vec![0])
+        }
+        // op 18 (`self_op::FIBER_READY_POP`): `self.fiber_ready_pop() -> fiber_handle | -1` (`#2497`).
+        // Pops one deduplicated `WakeReady` guest-fiber handle (returns `-1` when empty, since
+        // handle `0` is a valid live handle `(slot=0, gen=0)`).
+        self_op::FIBER_READY_POP => {
+            CapOutcome::Ready(vec![world.domain.pop_ready_fiber().unwrap_or(-1)])
         }
         // Packed reflection ops: low byte 6 (`type_id`), 7 (`covers`), 8 (`export.handle`)
         packed => match packed & 0xFF {
@@ -6002,30 +6022,30 @@ pub(crate) fn compact_jit_world(world: &DomainWorld, guest_initiated: bool) -> u
         }
         if !candidates.is_empty() {
             let ranges: Vec<(usize, usize)> = candidates.iter().map(|c| c.2).collect();
-            let fibers_guard = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-            let serve_guard = world
-                .parked_serve_handlers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut parked_slices: Vec<&[u8]> = Vec::new();
-            for rec in fibers_guard.values() {
-                if let Some(ref kf) = rec.kfiber {
-                    if let Some(sl) = kf.parked_stack_slice() {
-                        parked_slices.push(sl);
+            let hits = world.fibers.with_all_slots(|fiber_guards| {
+                let serve_guard = world
+                    .parked_serve_handlers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut parked_slices: Vec<&[u8]> = Vec::new();
+                for g in fiber_guards {
+                    if let Some((_, ref rec)) = **g {
+                        if let Some(ref kf) = rec.kfiber {
+                            if let Some(sl) = kf.parked_stack_slice() {
+                                parked_slices.push(sl);
+                            }
+                        }
                     }
                 }
-            }
-            for vec in serve_guard.values() {
-                for psh in vec {
-                    if let Some(sl) = psh.kfiber.parked_stack_slice() {
-                        parked_slices.push(sl);
+                for vec in serve_guard.values() {
+                    for psh in vec {
+                        if let Some(sl) = psh.kfiber.parked_stack_slice() {
+                            parked_slices.push(sl);
+                        }
                     }
                 }
-            }
-            let hits =
-                temen_jit::kernel_engine::scan_live_stacks_for_ranges(&ranges, &parked_slices);
-            drop(serve_guard);
-            drop(fibers_guard);
+                temen_jit::kernel_engine::scan_live_stacks_for_ranges(&ranges, &parked_slices)
+            });
             for ((ti, ui32, _), hit) in candidates.into_iter().zip(hits) {
                 if hit {
                     live_handles.insert((ti, ui32));
