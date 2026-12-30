@@ -69,6 +69,8 @@ pub(crate) enum RuntimeGrant {
     AddressSpaceWindow { op: u32 },
     /// §14 `Instantiator` capability (`HostCap::instantiator()`).
     Instantiator,
+    /// §12 / `#3548` `FreezeAuthority` capability (`HostCap::freeze_authority()`).
+    FreezeAuthority,
     /// §14 / exec `ModuleLoader` capability (`HostCap::module_loader()`).
     ModuleLoader,
     /// Pre-verified `Module` capability (`HostCap::module(Arc<Module>)`).
@@ -539,6 +541,17 @@ fn wire_host_cap(
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::Instantiator,
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: 0,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::FreezeAuthority => {
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::FreezeAuthority,
             });
             let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
                 grant_name: name.to_string(),

@@ -556,7 +556,7 @@ block 0 () {
   _ = call.cap 100 0 () -> (i64) vh ()
   n = i64.const 120
   r = call 1 (n)
-  base = i64.const 32768
+  base = i64.const 65536
   memv = i64.load base
   out = i64.add r memv
   return out
@@ -586,7 +586,7 @@ block 3 (bi: i64, bacc: i64) {
   one = i64.const 1
   ni = i64.add bi one
   nacc = i64.add bacc ni
-  base = i64.const 32768
+  base = i64.const 65536
   i64.store base nacc
   br 1(ni, nacc)
 }
@@ -596,7 +596,7 @@ block 3 (bi: i64, bacc: i64) {
     let digest = module_digest(&m);
 
     // Expected final result: sum(1..=120) = 7260; f1 returns 7260 + 37 = 7297;
-    // mem[32768] = 7260; f0 returns 7297 + 7260 = 14557.
+    // mem[65536] = 7260; f0 returns 7297 + 7260 = 14557.
     let expected: i64 = 14557;
 
     struct FreezeOnFirstCap {
@@ -795,8 +795,8 @@ block 3 (bi: i64, bacc: i64) {
                     let data = mem.data(&store);
                     let region = pump.active_region().expect("active_region");
                     region.write_from(
-                        32768,
-                        &data[WIN_BASE as usize + 32768..WIN_BASE as usize + 32776],
+                        65536,
+                        &data[WIN_BASE as usize + 65536..WIN_BASE as usize + 65544],
                     );
                     let base = ENV_PTR as usize;
                     let cur = u32::from_le_bytes(
@@ -861,7 +861,7 @@ block 3 (bi: i64, bacc: i64) {
         );
         let mem = out.memory.expect("final memory");
         let mut buf = [0u8; 8];
-        mem.read_bytes(32768, &mut buf).unwrap();
+        mem.read_bytes(65536, &mut buf).unwrap();
         assert_eq!(
             i64::from_le_bytes(buf),
             7260,

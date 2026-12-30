@@ -1619,6 +1619,17 @@ impl HostCap {
         }
     }
 
+    /// The §12 / `#3548` attenuating `FreezeAuthority` capability required by `Instantiator`
+    /// ops 7/8/9 (`freeze_child`, `thaw_child`, `pause_child`).
+    pub fn freeze_authority() -> HostCap {
+        HostCap {
+            type_id: cap_id::FREEZE_AUTHORITY,
+            op: 0,
+            unbound: false,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::FreezeAuthority),
+        }
+    }
+
     /// The §14 / `execve` `ModuleLoader` capability (`from_bytes` -> `Module` handle).
     pub fn module_loader() -> HostCap {
         HostCap {
