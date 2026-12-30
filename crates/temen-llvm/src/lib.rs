@@ -15610,54 +15610,70 @@ fn lower_overflow_intrinsic(
     let cmp = |ctx: &mut BlockCtx, op: CmpOp, x: ValIdx, y: ValIdx| {
         ctx.push(Inst::IntCmp { ty, op, a: x, b: y })
     };
-    let r = bin(ctx, arith, a, b);
-    let overflow = match (arith, signed) {
-        // unsigned add: wrapped sum is below an operand.
-        (BinOp::Add, false) => cmp(ctx, CmpOp::LtU, r, a),
-        // unsigned sub: borrow ⇔ a <u b.
-        (BinOp::Sub, false) => cmp(ctx, CmpOp::LtU, a, b),
-        // signed add: operands agree in sign but the result disagrees ⇔ `((a^r)&(b^r)) < 0`.
-        (BinOp::Add, true) => {
-            let ar = bin(ctx, BinOp::Xor, a, r);
-            let br = bin(ctx, BinOp::Xor, b, r);
-            let m = bin(ctx, BinOp::And, ar, br);
-            let zero = k(ctx, 0);
-            cmp(ctx, CmpOp::LtS, m, zero)
-        }
-        // signed sub: `((a^b)&(a^r)) < 0`.
-        (BinOp::Sub, true) => {
-            let ab = bin(ctx, BinOp::Xor, a, b);
-            let ar = bin(ctx, BinOp::Xor, a, r);
-            let m = bin(ctx, BinOp::And, ab, ar);
-            let zero = k(ctx, 0);
-            cmp(ctx, CmpOp::LtS, m, zero)
-        }
-        // mul: `a != 0 && (r / a) != b`, dividing by a zero-guarded `a` so the check never traps.
-        (BinOp::Mul, _) => {
-            let zero = k(ctx, 0);
-            let one = k(ctx, 1);
-            let a_nz = cmp(ctx, CmpOp::Ne, a, zero);
-            let safe_a = ctx.push(Inst::Select {
-                cond: a_nz,
-                a,
-                b: one,
+    // Multiply overflow (#3542): avoid 64/32-bit division (which is slow and traps on `MIN / -1`).
+    // - i64: single `Inst::WideMul { signed, a, b }` → unsigned overflows iff `hi != 0`; signed
+    //   overflows iff `hi != (lo >>s 63)`.
+    // - i32: widen both operands to i64, multiply exactly in i64, wrap to i32, and check whether
+    //   re-extending the wrapped result reproduces the full 64-bit product.
+    let (r, overflow) = if arith == BinOp::Mul {
+        if ty == IntTy::I64 {
+            let (lo, hi) = emit_mul_wide(ctx, signed, a, b);
+            let expected_hi = if signed {
+                let c63 = ctx.const_i64(63);
+                i64bin(ctx, BinOp::ShrS, lo, c63)
+            } else {
+                ctx.const_i64(0)
+            };
+            let ov = icmp64(ctx, CmpOp::Ne, hi, expected_hi);
+            (lo, ov)
+        } else {
+            let ext_op = if signed {
+                ConvOp::ExtendI32S
+            } else {
+                ConvOp::ExtendI32U
+            };
+            let a64 = ctx.push(Inst::Convert { op: ext_op, a });
+            let b64 = ctx.push(Inst::Convert { op: ext_op, a: b });
+            let prod = i64bin(ctx, BinOp::Mul, a64, b64);
+            let lo = ctx.push(Inst::Convert {
+                op: ConvOp::WrapI64,
+                a: prod,
             });
-            let q = bin(
-                ctx,
-                if signed { BinOp::DivS } else { BinOp::DivU },
-                r,
-                safe_a,
-            );
-            let q_ne = cmp(ctx, CmpOp::Ne, q, b);
-            // `a_nz & q_ne` (both `i32` 0/1) — a plain bitwise AND of the boolean flags.
-            ctx.push(Inst::IntBin {
-                ty: IntTy::I32,
-                op: BinOp::And,
-                a: a_nz,
-                b: q_ne,
-            })
+            let canon = ctx.push(Inst::Convert { op: ext_op, a: lo });
+            let ov = icmp64(ctx, CmpOp::Ne, prod, canon);
+            (lo, ov)
         }
-        _ => unreachable!(),
+    } else {
+        let r = bin(ctx, arith, a, b);
+        let ov = match (arith, signed) {
+            // unsigned add: wrapped sum is below an operand.
+            (BinOp::Add, false) => cmp(ctx, CmpOp::LtU, r, a),
+            // unsigned sub: borrow ⇔ a <u b.
+            (BinOp::Sub, false) => cmp(ctx, CmpOp::LtU, a, b),
+            // signed add: operands agree in sign but the result disagrees ⇔ `((a^r)&(b^r)) < 0`.
+            (BinOp::Add, true) => {
+                let ar = bin(ctx, BinOp::Xor, a, r);
+                let br = bin(ctx, BinOp::Xor, b, r);
+                let m = bin(ctx, BinOp::And, ar, br);
+                let zero = k(ctx, 0);
+                cmp(ctx, CmpOp::LtS, m, zero)
+            }
+            // signed sub: `((a^b)&(a^r)) < 0`.
+            (BinOp::Sub, true) => {
+                let ab = bin(ctx, BinOp::Xor, a, b);
+                let ar = bin(ctx, BinOp::Xor, a, r);
+                let m = bin(ctx, BinOp::And, ab, ar);
+                let zero = k(ctx, 0);
+                cmp(ctx, CmpOp::LtS, m, zero)
+            }
+            _ => unreachable!(),
+        };
+        // Record 64-bit unsigned carry/borrow provenance so downstream `zext i1 -> i64` + `add`/`sub`
+        // carry chains can lower directly to `Inst::WideAddSub` (#3542).
+        if ty == IntTy::I64 && !signed {
+            ctx.ov_carry.insert(ov, (arith == BinOp::Sub, a, b));
+        }
+        (r, ov)
     };
     if let Some(dest) = &c.dest {
         if let Some(&vid) = ctx.s.name2id.get(dest) {
@@ -17438,6 +17454,17 @@ struct BlockCtx<'a> {
     /// several IR values — but, unlike `agg`, these *do* cross block boundaries (a vectorized loop's
     /// wide accumulator), fanned out per part at block boundaries, as φ params or captures.
     wide_vals: HashMap<ValueId, Vec<ValIdx>>,
+    /// Block-local `i128` widening provenance (#3542): `false` = `zext` from `<=64` bits (`hi == 0`),
+    /// `true` = `sext` from `<=64` bits (`hi == lo >>s 63`). Lets `mul i128` emit a single
+    /// `Inst::WideMul` without cross-multiplies.
+    i128_ext: HashMap<ValueId, bool>,
+    /// Block-local 64-bit unsigned carry/borrow provenance (#3542): maps an `i32` overflow flag from
+    /// `llvm.{uadd,usub}.with.overflow.i64` (and its `zext i1 -> i64`) to `(sub, a_lo, b_lo)`.
+    ov_carry: HashMap<ValIdx, (bool, ValIdx, ValIdx)>,
+    /// Block-local 64-bit `Add`/`Sub` provenance (#3542): maps an `i64` result to `(sub, lhs, rhs)`
+    /// so `add(add(a_hi, b_hi), zext(carry))` / `sub(sub(a_hi, b_hi), zext(borrow))` fuses into
+    /// `Inst::WideAddSub`.
+    i64_addsub: HashMap<ValIdx, (bool, ValIdx, ValIdx)>,
     next_val: ValIdx,
     /// Set true only while lowering a block's final instruction when it is a tail-position call
     /// (`tail`/`musttail` + the block's `ret` returns exactly its result). The direct/indirect call
@@ -18631,6 +18658,9 @@ fn translate_block(
         offs: HashMap::new(),
         agg: HashMap::new(),
         wide_vals: HashMap::new(),
+        i128_ext: HashMap::new(),
+        ov_carry: HashMap::new(),
+        i64_addsub: HashMap::new(),
         next_val: 0,
         tail_return: false,
         pending_tail: None,
@@ -19135,18 +19165,63 @@ fn i128_icmp(
     bin32(ctx, BinOp::Or, hi_strict, lo_and)
 }
 
+/// Emit a signed or unsigned 64×64→128 widening multiply via `Inst::WideMul` (`#3528`, `#3542`),
+/// returning `(lo, hi)` block-local value indices.
+fn emit_mul_wide(ctx: &mut BlockCtx, signed: bool, a: ValIdx, b: ValIdx) -> (ValIdx, ValIdx) {
+    let rs = ctx.push_multi(Inst::WideMul { signed, a, b }, 2);
+    (rs[0], rs[1])
+}
+
 /// Emit an unsigned 64×64→128 widening multiply via `Inst::WideMul` (`#3528`), returning
 /// `(lo, hi)` block-local value indices.
 fn emit_mul_wide_u(ctx: &mut BlockCtx, a: ValIdx, b: ValIdx) -> (ValIdx, ValIdx) {
-    let rs = ctx.push_multi(
-        Inst::WideMul {
-            signed: false,
-            a,
-            b,
+    emit_mul_wide(ctx, false, a, b)
+}
+
+/// Known 64-bit widening provenance of an `i128` operand (#3542).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum I128Ext {
+    /// Zero-extended from `<= 64` bits (`hi == 0`).
+    Unsigned,
+    /// Sign-extended from `<= 64` bits (`hi == lo >>s 63`).
+    Signed,
+    /// Non-negative constant in `[0, i64::MAX]` — valid as both `Unsigned` and `Signed`.
+    Both,
+    /// Arbitrary 128-bit value.
+    General,
+}
+
+fn i128_ext_kind(ctx: &BlockCtx, op: &Operand) -> I128Ext {
+    match op {
+        Operand::LocalOperand { name, .. } => ctx
+            .s
+            .name2id
+            .get(name)
+            .and_then(|vid| ctx.i128_ext.get(vid))
+            .map(|&signed| {
+                if signed {
+                    I128Ext::Signed
+                } else {
+                    I128Ext::Unsigned
+                }
+            })
+            .unwrap_or(I128Ext::General),
+        Operand::ConstantOperand(c) => match c.as_ref() {
+            Constant::Int { bits: 128, value } => {
+                if *value <= i64::MAX as u128 {
+                    I128Ext::Both
+                } else if *value <= u64::MAX as u128 {
+                    I128Ext::Unsigned
+                } else if (*value as i128) >= i64::MIN as i128 && (*value as i128) < 0 {
+                    I128Ext::Signed
+                } else {
+                    I128Ext::General
+                }
+            }
+            _ => I128Ext::General,
         },
-        2,
-    );
-    (rs[0], rs[1])
+        Operand::MetadataOperand => I128Ext::General,
+    }
 }
 
 /// Which double-word shift to lower.
@@ -19491,6 +19566,9 @@ fn lower_i128(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
             };
             let hi = ctx.const_i64(0);
             set_i128(ctx, &x.dest, lo, hi);
+            if let Some(&vid) = ctx.s.name2id.get(&x.dest) {
+                ctx.i128_ext.insert(vid, false);
+            }
             Ok(true)
         }
         // sext iN X to i128 (N ≤ 64) → (sext(X, N→64), sign >>s 63)
@@ -19507,6 +19585,9 @@ fn lower_i128(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
             let c63 = ctx.const_i64(63);
             let hi = i64bin(ctx, BinOp::ShrS, lo, c63);
             set_i128(ctx, &x.dest, lo, hi);
+            if let Some(&vid) = ctx.s.name2id.get(&x.dest) {
+                ctx.i128_ext.insert(vid, true);
+            }
             Ok(true)
         }
         // trunc i128 V to iN (N ≤ 64) → the low word, masked when N < 64.
@@ -19595,15 +19676,37 @@ fn lower_i128(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
             set_i128(ctx, &x.dest, rs[0], rs[1]);
             Ok(true)
         }
-        // mul: `(lo, mh) = i64.mul_wide_u(alo, blo); hi = mh + alo·bhi + ahi·blo (mod 2⁶⁴)` (#3528).
+        // mul (#3528, #3542):
+        // - both operands unsigned-widened from `<=64` bits → single `WideMul { signed: false }`
+        // - both operands signed-widened from `<=64` bits → single `WideMul { signed: true }`
+        // - one operand unsigned-widened (`hi == 0`) → `WideMul { signed: false }` + one cross term
+        // - general 128×128 → `WideMul { signed: false }` + two cross terms (`alo·bhi + ahi·blo`)
         I::Mul(x) if is_i128(&x.operand0) => {
+            let ka = i128_ext_kind(ctx, &x.operand0);
+            let kb = i128_ext_kind(ctx, &x.operand1);
             let (alo, ahi) = i128_parts(ctx, &x.operand0)?;
             let (blo, bhi) = i128_parts(ctx, &x.operand1)?;
-            let (lo, mh) = emit_mul_wide_u(ctx, alo, blo);
-            let ab = i64bin(ctx, BinOp::Mul, alo, bhi);
-            let cd = i64bin(ctx, BinOp::Mul, ahi, blo);
-            let t = i64bin(ctx, BinOp::Add, mh, ab);
-            let hi = i64bin(ctx, BinOp::Add, t, cd);
+            let is_u = |k| matches!(k, I128Ext::Unsigned | I128Ext::Both);
+            let is_s = |k| matches!(k, I128Ext::Signed | I128Ext::Both);
+            let (lo, hi) = if is_u(ka) && is_u(kb) {
+                emit_mul_wide(ctx, false, alo, blo)
+            } else if is_s(ka) && is_s(kb) {
+                emit_mul_wide(ctx, true, alo, blo)
+            } else if is_u(ka) {
+                let (lo, mh) = emit_mul_wide(ctx, false, alo, blo);
+                let ab = i64bin(ctx, BinOp::Mul, alo, bhi);
+                (lo, i64bin(ctx, BinOp::Add, mh, ab))
+            } else if is_u(kb) {
+                let (lo, mh) = emit_mul_wide(ctx, false, alo, blo);
+                let cd = i64bin(ctx, BinOp::Mul, ahi, blo);
+                (lo, i64bin(ctx, BinOp::Add, mh, cd))
+            } else {
+                let (lo, mh) = emit_mul_wide(ctx, false, alo, blo);
+                let ab = i64bin(ctx, BinOp::Mul, alo, bhi);
+                let cd = i64bin(ctx, BinOp::Mul, ahi, blo);
+                let t = i64bin(ctx, BinOp::Add, mh, ab);
+                (lo, i64bin(ctx, BinOp::Add, t, cd))
+            };
             set_i128(ctx, &x.dest, lo, hi);
             Ok(true)
         }
@@ -21048,7 +21151,13 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             let to = int_bits(x.to_type.as_ref())
                 .ok_or_else(|| Error::Unsupported("zext to non-int".into()))?;
             let v = ctx.operand(&x.operand)?;
-            (&x.dest, emit_ext(ctx, v, from, to, false))
+            let ext = emit_ext(ctx, v, from, to, false);
+            if from == 1 && to == 64 {
+                if let Some(&carry) = ctx.ov_carry.get(&v) {
+                    ctx.ov_carry.insert(ext, carry);
+                }
+            }
+            (&x.dest, ext)
         }
         I::SExt(x) => {
             let st = x.operand.get_type(types);
@@ -22843,7 +22952,50 @@ fn bin<'d>(
             }
         }
     }
+    // Carry-chain fusion (#3542): lower `add(a_hi + b_hi, zext(ov))` / `add(a_hi, zext(ov))`
+    // (from `llvm.uadd.with.overflow.i64`) and `sub(a_hi - b_hi, zext(ov))` / `sub(a_hi, zext(ov))`
+    // (from `llvm.usub.with.overflow.i64`) directly to `Inst::WideAddSub` (`add; adc` / `sub; sbb`).
+    if ty == IntTy::I64 && width == Some(64) && matches!(op, BinOp::Add | BinOp::Sub) {
+        let sub = op == BinOp::Sub;
+        let carry_match = if !sub {
+            ctx.ov_carry
+                .get(&b)
+                .filter(|&&(cs, _, _)| !cs)
+                .map(|&(_, al, bl)| (a, al, bl))
+                .or_else(|| {
+                    ctx.ov_carry
+                        .get(&a)
+                        .filter(|&&(cs, _, _)| !cs)
+                        .map(|&(_, al, bl)| (b, al, bl))
+                })
+        } else {
+            ctx.ov_carry
+                .get(&b)
+                .filter(|&&(cs, _, _)| cs)
+                .map(|&(_, al, bl)| (a, al, bl))
+        };
+        if let Some((hi_src, a_lo, b_lo)) = carry_match {
+            let (a_hi, b_hi) = match ctx.i64_addsub.get(&hi_src) {
+                Some(&(hs, xh, yh)) if hs == sub => (xh, yh),
+                _ => (hi_src, ctx.const_i64(0)),
+            };
+            let rs = ctx.push_multi(
+                Inst::WideAddSub {
+                    sub,
+                    a_lo,
+                    a_hi,
+                    b_lo,
+                    b_hi,
+                },
+                2,
+            );
+            return Ok((dest, rs[1]));
+        }
+    }
     let r = ctx.push(Inst::IntBin { ty, op, a, b });
+    if ty == IntTy::I64 && width == Some(64) && matches!(op, BinOp::Add | BinOp::Sub) {
+        ctx.i64_addsub.insert(r, (op == BinOp::Sub, a, b));
+    }
     // Keep a **narrow** `iN` value **canonical**: the de-normalizing ops (`add`/`sub`/`mul`/`shl`) can
     // set bits `≥ N`, and the signed ops above (`ashr`/`sdiv`/`srem`) sign-fill the high bits for a
     // negative result — either way mask back to the low `N` bits. Downstream `lshr`/`trunc`/unsigned-
