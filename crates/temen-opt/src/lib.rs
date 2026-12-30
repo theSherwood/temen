@@ -152,6 +152,37 @@ pub(crate) fn pure_inst_eq(pools: temen_ir::FuncPools<'_>, a: &Inst, b: &Inst) -
             },
         ) => a1 == a2 && t1 == t2 && pools.sym(n1) == pools.sym(n2),
         (Inst::RefSym { name: n1 }, Inst::RefSym { name: n2 }) => pools.sym(n1) == pools.sym(n2),
+        (
+            Inst::WideMul {
+                signed: s1,
+                a: a1,
+                b: b1,
+            },
+            Inst::WideMul {
+                signed: s2,
+                a: a2,
+                b: b2,
+            },
+        ) => s1 == s2 && ((a1 == a2 && b1 == b2) || (a1 == b2 && b1 == a2)),
+        (
+            Inst::WideAddSub {
+                sub: false,
+                a_lo: al1,
+                a_hi: ah1,
+                b_lo: bl1,
+                b_hi: bh1,
+            },
+            Inst::WideAddSub {
+                sub: false,
+                a_lo: al2,
+                a_hi: ah2,
+                b_lo: bl2,
+                b_hi: bh2,
+            },
+        ) => {
+            (al1 == al2 && ah1 == ah2 && bl1 == bl2 && bh1 == bh2)
+                || (al1 == bl2 && ah1 == bh2 && bl1 == al2 && bh1 == ah2)
+        }
         _ => a == b,
     }
 }
@@ -542,8 +573,9 @@ pub fn optimize_func_with(
     f
 }
 
-/// Forward pass over every block: replace foldable instructions with constants in place, then
-/// resolve terminators against the constants discovered. No value indices move.
+/// Forward pass over every block: replace foldable instructions with constants in place (expanding
+/// a foldable 2-result pure op like `WideMul`/`WideAddSub` into two `ConstI64`s, which preserves
+/// every value index), then resolve terminators against the constants discovered.
 fn fold_func(
     f: &mut Func,
     fn_results: &[usize],
@@ -557,26 +589,55 @@ fn fold_func(
         // block params (always unknown), then extend by each instruction's result arity in order.
         let mut known: Vec<Option<Known>> = vec![None; f.blocks[bi].params.len()];
         let span = f.blocks[bi].insts;
+        let mut rebuilt: Option<Vec<Inst>> = None;
 
         for ii in span.range() {
             let inst = f.insts[ii];
             let rc = inst.result_count(fn_results, imports, types);
             if rc == 1 {
-                if let Some(k) = try_fold(&inst, &f.shuffles, &known, floats) {
+                let out_inst = if let Some(k) = try_fold(&inst, &f.shuffles, &known, floats) {
                     let ni = k.to_const_inst();
                     if ni != inst {
-                        f.insts[ii] = ni;
                         changed = true;
                     }
                     known.push(Some(k));
+                    ni
                 } else {
                     known.push(const_value(&inst));
+                    inst
+                };
+                if let Some(ref mut v) = rebuilt {
+                    v.push(out_inst);
+                } else if out_inst != inst {
+                    f.insts[ii] = out_inst;
+                }
+            } else if rc == 2 {
+                if let Some([k0, k1]) = try_fold_wide(&inst, &known) {
+                    let v =
+                        rebuilt.get_or_insert_with(|| f.insts[span.start as usize..ii].to_vec());
+                    v.push(k0.to_const_inst());
+                    v.push(k1.to_const_inst());
+                    known.push(Some(k0));
+                    known.push(Some(k1));
+                    changed = true;
+                } else {
+                    if let Some(ref mut v) = rebuilt {
+                        v.push(inst);
+                    }
+                    known.push(None);
+                    known.push(None);
                 }
             } else {
+                if let Some(ref mut v) = rebuilt {
+                    v.push(inst);
+                }
                 for _ in 0..rc {
                     known.push(None);
                 }
             }
+        }
+        if let Some(new_insts) = rebuilt {
+            f.blocks[bi].insts = f.push_insts(&new_insts);
         }
 
         let old_term = f.blocks[bi].term;
@@ -587,6 +648,46 @@ fn fold_func(
         }
     }
     changed
+}
+
+/// Try to constant-fold a pure 2-result wide-arithmetic instruction (`WideMul` / `WideAddSub`)
+/// using the exact semantics of `temen-interp::eval_wide` (#3543).
+pub(crate) fn try_fold_wide(inst: &Inst, known: &[Option<Known>]) -> Option<[Known; 2]> {
+    match *inst {
+        Inst::WideMul { signed, a, b } => {
+            let av = get(known, a)?.as_i64()?;
+            let bv = get(known, b)?.as_i64()?;
+            let (lo, hi) = if signed {
+                let p = i128::from(av) * i128::from(bv);
+                (p as i64, (p >> 64) as i64)
+            } else {
+                let p = u128::from(av as u64) * u128::from(bv as u64);
+                (p as i64, (p >> 64) as i64)
+            };
+            Some([Known::I64(lo), Known::I64(hi)])
+        }
+        Inst::WideAddSub {
+            sub,
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        } => {
+            let al = get(known, a_lo)?.as_i64()? as u64;
+            let ah = get(known, a_hi)?.as_i64()? as u64;
+            let bl = get(known, b_lo)?.as_i64()? as u64;
+            let bh = get(known, b_hi)?.as_i64()? as u64;
+            let av = (u128::from(ah) << 64) | u128::from(al);
+            let bv = (u128::from(bh) << 64) | u128::from(bl);
+            let r = if sub {
+                av.wrapping_sub(bv)
+            } else {
+                av.wrapping_add(bv)
+            };
+            Some([Known::I64(r as i64), Known::I64((r >> 64) as i64)])
+        }
+        _ => None,
+    }
 }
 
 /// The constant an instruction *is*, if it is a literal `const` (after folding, every folded
@@ -2020,24 +2121,22 @@ fn local_cse_func(
             });
             f.insts[ii] = inst;
             let rc = inst.result_count(fn_results, imports, types);
-            if rc == 1 {
-                let root = if inst.effects().is_pure() {
-                    let pools = f.pools();
-                    match seen
-                        .iter()
-                        .find(|(prev, _)| pure_inst_eq(pools, prev, &inst))
-                    {
-                        Some((_, e)) => *e, // a matching earlier pure op — reuse its result
-                        None => {
-                            seen.push((inst, next));
-                            next
-                        }
+            if rc >= 1 && inst.effects().is_pure() {
+                let pools = f.pools();
+                let base = match seen
+                    .iter()
+                    .find(|(prev, _)| pure_inst_eq(pools, prev, &inst))
+                {
+                    Some((_, e)) => *e, // matching earlier pure op — reuse its consecutive results
+                    None => {
+                        seen.push((inst, next));
+                        next
                     }
-                } else {
-                    next
                 };
-                repl.push(root);
-                next += 1;
+                for k in 0..rc as u32 {
+                    repl.push(base + k);
+                }
+                next += rc as u32;
             } else {
                 for _ in 0..rc {
                     repl.push(next);

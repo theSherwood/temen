@@ -22,12 +22,16 @@
 //! the differential harness (`tests/sccp.rs`) is the correctness spec — `sccp`'d module ≡ original on
 //! the reference interpreter, for results *and* traps *and* final memory.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use temen_ir::{Func, Inst, Terminator};
 
 use crate::ssa::{from_ssa, to_ssa, Value};
-use crate::{const_value, each_operand, resolve_term, try_fold, Known};
+use crate::{
+    const_value, each_operand, map_operands, map_term_operands, resolve_term, try_fold,
+    try_fold_wide, Known,
+};
 
 /// The constant lattice: `Top` (not yet known — may still become constant) ⊒ `Const(k)` ⊒ `Bottom`
 /// (overdefined / varies at runtime). Monotone: a value only ever moves *down*.
@@ -256,6 +260,29 @@ pub fn sccp(
         }
     };
 
+    // Transfer function for a 2-result pure wide instruction (`WideMul`/`WideAddSub`, #3543).
+    let eval_wide_inst = |inst: &Inst, lat: &[Lat], known: &[Option<Known>]| -> [Lat; 2] {
+        let mut any_top = false;
+        let mut any_bottom = false;
+        each_operand(inst, &s.func.vals, &s.func.cap_calls, |v| {
+            match lat[v as usize] {
+                Lat::Top => any_top = true,
+                Lat::Bottom => any_bottom = true,
+                Lat::Const(_) => {}
+            }
+        });
+        if any_bottom {
+            return [Lat::Bottom, Lat::Bottom];
+        }
+        if any_top {
+            return [Lat::Top, Lat::Top];
+        }
+        match try_fold_wide(inst, known) {
+            Some([k0, k1]) => [Lat::Const(k0), Lat::Const(k1)],
+            None => [Lat::Bottom, Lat::Bottom],
+        }
+    };
+
     // Evaluate block b's parameters (phis): each is the meet of the matching arg over executable
     // in-edges. The entry block's parameters are the function's inputs → `Bottom`.
     macro_rules! eval_params {
@@ -305,9 +332,15 @@ pub fn sccp(
                 if results.len() == 1 {
                     let nl = eval_inst(&b_insts[ii], &lat, &known);
                     set_val!(results[0], nl);
+                } else if results.len() == 2
+                    && matches!(b_insts[ii], Inst::WideMul { .. } | Inst::WideAddSub { .. })
+                {
+                    let [l0, l1] = eval_wide_inst(&b_insts[ii], &lat, &known);
+                    set_val!(results[0], l0);
+                    set_val!(results[1], l1);
                 } else {
                     for &r in results {
-                        set_val!(r, Lat::Bottom); // 0-result (no value) skipped; multi-result ⇒ varies
+                        set_val!(r, Lat::Bottom); // 0-result (no value) skipped; other multi-result ⇒ varies
                     }
                 }
             }
@@ -342,6 +375,13 @@ pub fn sccp(
                     let inst = s.func.insts_of(&s.func.blocks[b as usize])[ii as usize];
                     let nl = eval_inst(&inst, &lat, &known);
                     set_val!(results[0], nl);
+                } else if results.len() == 2 {
+                    let inst = s.func.insts_of(&s.func.blocks[b as usize])[ii as usize];
+                    if matches!(inst, Inst::WideMul { .. } | Inst::WideAddSub { .. }) {
+                        let [l0, l1] = eval_wide_inst(&inst, &lat, &known);
+                        set_val!(results[0], l0);
+                        set_val!(results[1], l1);
+                    }
                 }
             }
             for &b in &sel_uses[v as usize].clone() {
@@ -357,22 +397,87 @@ pub fn sccp(
         break;
     }
 
-    // ---- Rewrite: materialize proven constants, resolve constant-selector branches. ----
-    for (block, b_results) in s.func.blocks.iter_mut().zip(&inst_results) {
-        let span = block.insts;
-        for (ii, slot) in span.range().enumerate() {
-            let results = &b_results[ii];
-            if results.len() == 1 {
-                if let Some(k) = known[results[0] as usize] {
-                    s.func.insts[slot] = k.to_const_inst();
-                }
-            }
-        }
-    }
+    // ---- Rewrite: resolve constant-selector branches, materialize proven-constant instructions
+    // (including 2-result wide ops, #3543) and proven-constant block parameters (#3544). ----
     for b in 0..s.func.blocks.len() {
         let term = s.func.blocks[b].term;
         let new_term = resolve_term(&s.func, &term, &known);
         s.func.blocks[b].term = new_term;
+    }
+
+    let mut param_repl: BTreeMap<Value, Value> = BTreeMap::new();
+    for b in 0..s.func.blocks.len() {
+        let nparams = s.func.blocks[b].params.len();
+        let mut param_consts: Vec<(Inst, Value)> = Vec::new();
+        if b > 0 && reachable[b] {
+            for j in 0..nparams {
+                let pv = s.values[b][j];
+                if let Some(k) = known[pv as usize] {
+                    let cv = s.num_values;
+                    s.num_values += 1;
+                    param_consts.push((k.to_const_inst(), cv));
+                    param_repl.insert(pv, cv);
+                }
+            }
+        }
+        let span = s.func.blocks[b].insts;
+        let b_results = &inst_results[b];
+        let any_wide_fold = b_results.iter().any(|r| {
+            r.len() == 2 && known[r[0] as usize].is_some() && known[r[1] as usize].is_some()
+        });
+        if param_consts.is_empty() && !any_wide_fold {
+            for (ii, slot) in span.range().enumerate() {
+                let results = &b_results[ii];
+                if results.len() == 1 {
+                    if let Some(k) = known[results[0] as usize] {
+                        s.func.insts[slot] = k.to_const_inst();
+                    }
+                }
+            }
+            continue;
+        }
+        let mut new_insts: Vec<Inst> = Vec::with_capacity(param_consts.len() + span.len());
+        for (idx, &(cinst, cv)) in param_consts.iter().enumerate() {
+            new_insts.push(cinst);
+            s.values[b].insert(nparams + idx, cv);
+        }
+        for (ii, slot) in span.range().enumerate() {
+            let results = &b_results[ii];
+            if results.len() == 1 {
+                if let Some(k) = known[results[0] as usize] {
+                    new_insts.push(k.to_const_inst());
+                    continue;
+                }
+            } else if results.len() == 2 {
+                if let (Some(k0), Some(k1)) =
+                    (known[results[0] as usize], known[results[1] as usize])
+                {
+                    new_insts.push(k0.to_const_inst());
+                    new_insts.push(k1.to_const_inst());
+                    continue;
+                }
+            }
+            new_insts.push(s.func.insts[slot]);
+        }
+        s.func.blocks[b].insts = s.func.push_insts(&new_insts);
+    }
+
+    if !param_repl.is_empty() {
+        let find = |v: Value| -> Value { param_repl.get(&v).copied().unwrap_or(v) };
+        let func = &mut s.func;
+        for bi in 0..func.blocks.len() {
+            let span = func.blocks[bi].insts;
+            for ii in span.range() {
+                let mut inst = func.insts[ii];
+                map_operands(&mut inst, &mut func.vals, &mut func.cap_calls, &mut |o| {
+                    find(o)
+                });
+                func.insts[ii] = inst;
+            }
+            let mut term = func.blocks[bi].term;
+            map_term_operands(&mut term, &mut func.vals, &func.edges, &mut |o| find(o));
+            func.blocks[bi].term = term;
+        }
     }
 
     from_ssa(&s)

@@ -220,3 +220,166 @@ fn trapping_op_is_never_marked_constant() {
     );
     assert!(run(&opt, &[Value::I32(0)]).is_err(), "still traps");
 }
+
+#[test]
+fn wide_mul_and_wide_add_sub_fold_through_sccp_3543() {
+    // Cross-block constant operands feeding `WideMul` (signed & unsigned) and `WideAddSub` (add & sub)
+    // must fold through SCCP (#3543) with zero surviving wide ops and exact 128-bit semantics.
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I64]);
+    let t0 = f.br_if(0, 1, &[1, 2], 1, &[1, 2]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI64(i64::MIN), Inst::ConstI64(-1)],
+        t0,
+    );
+    // b1(a = i64::MIN, b = -1):
+    //   (v2, v3) = WideMul { signed: true, a, b }       -> (i64::MIN, 0)
+    //   (v4, v5) = WideMul { signed: false, a, b }      -> (i64::MIN, 0x7fff_ffff_ffff_ffff)
+    //   (v6, v7) = WideAddSub { sub: false, v2, v3, v4, v5 }
+    //   (v8, v9) = WideAddSub { sub: true, v6, v7, v2, v3 }
+    //   v10 = v6 ^ v7 ^ v8 ^ v9
+    let t1 = f.ret(&[12]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[
+            Inst::WideMul {
+                signed: true,
+                a: 0,
+                b: 1,
+            }, // v2, v3
+            Inst::WideMul {
+                signed: false,
+                a: 0,
+                b: 1,
+            }, // v4, v5
+            Inst::WideAddSub {
+                sub: false,
+                a_lo: 2,
+                a_hi: 3,
+                b_lo: 4,
+                b_hi: 5,
+            }, // v6, v7
+            Inst::WideAddSub {
+                sub: true,
+                a_lo: 6,
+                a_hi: 7,
+                b_lo: 2,
+                b_hi: 3,
+            }, // v8, v9
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Xor,
+                a: 6,
+                b: 7,
+            }, // v10
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Xor,
+                a: 8,
+                b: 9,
+            }, // v11
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Xor,
+                a: 10,
+                b: 11,
+            }, // v12
+        ],
+        t1,
+    );
+    let m = module(f);
+    let opt = check_equiv(&m, &[vec![Value::I32(0)], vec![Value::I32(1)]]);
+    assert_eq!(
+        count(&opt, |i| matches!(
+            i,
+            Inst::WideMul { .. } | Inst::WideAddSub { .. }
+        )),
+        0,
+        "all constant-operand WideMul/WideAddSub ops must fold away in SCCP"
+    );
+}
+
+#[test]
+fn constant_block_param_is_substituted_and_pruned_3544() {
+    // Regression for #3544: a loop-invariant constant (`base = 16384`) carried as a block parameter
+    // and used inside a non-foldable expression (`acc + base`) must be materialized by SCCP and
+    // pruned by `drop_dead_params`, reducing the loop header's parameter count from 3 to 2.
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    // b0(n): v1 = 0 (acc), v2 = 16384 (base); br b1(n, v1, v2)
+    let t0 = f.br(1, &[0, 1, 2]);
+    f.push_block(
+        0,
+        &[ValType::I64],
+        &[Inst::ConstI64(0), Inst::ConstI64(16384)],
+        t0,
+    );
+    // b1(i, acc, base):
+    //   v3 = i >s 0
+    //   br_if v3 b2(i, acc, base) b3(acc)
+    let t1 = f.br_if(4, 2, &[0, 1, 2], 3, &[1]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[
+            Inst::ConstI64(0),
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: temen_ir::CmpOp::GtS,
+                a: 0,
+                b: 3,
+            },
+        ],
+        t1,
+    );
+    // b2(i, acc, base):
+    //   v3 = acc + base (non-foldable because acc varies)
+    //   v4 = 1
+    //   v5 = i - 1
+    //   br b1(v5, v3, base)
+    let t2 = f.br(1, &[5, 3, 2]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 2,
+            },
+            Inst::ConstI64(1),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 0,
+                b: 4,
+            },
+        ],
+        t2,
+    );
+    let t3 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I64], &[], t3);
+
+    let m = module(f);
+    assert_eq!(m.funcs[0].blocks[1].params.len(), 3);
+    let opt = check_equiv(
+        &m,
+        &[
+            vec![Value::I64(0)],
+            vec![Value::I64(1)],
+            vec![Value::I64(5)],
+        ],
+    );
+    let max_params = opt.funcs[0]
+        .blocks
+        .iter()
+        .map(|b| b.params.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_params <= 2,
+        "constant block parameter `base = 16384` must be substituted and pruned (got max_params={max_params})"
+    );
+}

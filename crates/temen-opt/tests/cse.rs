@@ -168,3 +168,88 @@ fn loads_across_a_may_alias_store_are_not_merged() {
         Ok(vec![Value::I32(5)])
     );
 }
+
+#[test]
+fn redundant_wide_mul_and_wide_add_sub_are_deduped_and_folded_3543() {
+    // Intra-block CSE deduplicates duplicate (including commuted) 2-result pure ops
+    // (`WideMul` and `WideAddSub { sub: false }`), and `fold_func` folds constant `WideMul`.
+    let mut f = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let ret = f.ret(&[16]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[
+            Inst::WideMul {
+                signed: false,
+                a: 0,
+                b: 1,
+            }, // v2, v3
+            Inst::WideMul {
+                signed: false,
+                a: 1,
+                b: 0,
+            }, // v4, v5 (commuted duplicate)
+            Inst::WideAddSub {
+                sub: false,
+                a_lo: 2,
+                a_hi: 3,
+                b_lo: 0,
+                b_hi: 1,
+            }, // v6, v7
+            Inst::WideAddSub {
+                sub: false,
+                a_lo: 0,
+                a_hi: 1,
+                b_lo: 4,
+                b_hi: 5,
+            }, // v8, v9 (commuted duplicate after v4->v2, v5->v3)
+            Inst::ConstI64(7), // v10
+            Inst::ConstI64(9), // v11
+            Inst::WideMul {
+                signed: true,
+                a: 10,
+                b: 11,
+            }, // v12, v13 (constant -> folds away)
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Xor,
+                a: 6,
+                b: 9,
+            }, // v14
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Xor,
+                a: 8,
+                b: 7,
+            }, // v15
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 14,
+                b: 12,
+            }, // v16 (use v12 + v14)
+        ],
+        ret,
+    );
+    let m = module(f);
+    assert_eq!(count(&m, |i| matches!(i, Inst::WideMul { .. })), 3);
+    assert_eq!(count(&m, |i| matches!(i, Inst::WideAddSub { .. })), 2);
+    let opt = check_equiv(
+        &m,
+        &[
+            vec![Value::I64(0), Value::I64(0)],
+            vec![Value::I64(u64::MAX as i64), Value::I64(u64::MAX as i64)],
+            vec![Value::I64(0x1234_5678_9abc_def0), Value::I64(-19)],
+        ],
+    );
+    assert_eq!(
+        count(&opt, |i| matches!(i, Inst::WideMul { .. })),
+        1,
+        "constant WideMul folds away and commuted duplicate WideMul dedups"
+    );
+    assert_eq!(
+        count(&opt, |i| matches!(i, Inst::WideAddSub { .. })),
+        1,
+        "commuted duplicate WideAddSub dedups"
+    );
+}

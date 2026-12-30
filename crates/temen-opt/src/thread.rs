@@ -126,9 +126,18 @@ impl Threader<'_> {
     /// place a hoisted computation (or a rematerialized constant) in a preheader before threading its
     /// result back into the loop.
     pub fn emit(&mut self, b: u32, inst: Inst, ty: ValType) -> Value {
-        let v = self.s.num_values;
-        self.s.num_values += 1;
-        self.gtype.push(ty);
+        self.emit_multi(b, inst, &[ty])[0]
+    }
+
+    /// Append a `tys.len()`-result instruction to block `b` and return its fresh values in order.
+    pub fn emit_multi(&mut self, b: u32, inst: Inst, tys: &[ValType]) -> Vec<Value> {
+        let mut out = Vec::with_capacity(tys.len());
+        for &ty in tys {
+            let v = self.s.num_values;
+            self.s.num_values += 1;
+            self.gtype.push(ty);
+            out.push(v);
+        }
         let mut insts = self
             .s
             .func
@@ -137,7 +146,7 @@ impl Threader<'_> {
         insts.push(inst);
         let ispan = self.s.func.push_insts(&insts);
         self.s.func.blocks[b as usize].insts = ispan;
-        self.s.values[b as usize].push(v);
-        v
+        self.s.values[b as usize].extend_from_slice(&out);
+        out
     }
 }
