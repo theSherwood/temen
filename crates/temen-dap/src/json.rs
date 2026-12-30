@@ -52,9 +52,32 @@ impl Json {
         }
     }
 
+    /// Exact integral `i64` extraction (`#2921`): rejects `NaN`, infinities, fractional numbers,
+    /// and values outside `[i64::MIN, 2^63)` so malformed JSON numbers never saturate silently.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Json::Num(n) => Some(*n as i64),
+            Json::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= (i64::MIN as f64)
+                    && *n < 9_223_372_036_854_775_808.0 =>
+            {
+                Some(*n as i64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Parse a non-negative 32-bit DAP identifier (`frameId`, `threadId`, `variablesReference`).
+    /// Rejects non-finite, fractional, negative, or `> u32::MAX` numbers so `i64::from(id) +/- 1`
+    /// can never overflow (`#2921`).
+    pub fn as_id(&self) -> Option<u32> {
+        match self {
+            Json::Num(n)
+                if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= (u32::MAX as f64) =>
+            {
+                Some(*n as u32)
+            }
             _ => None,
         }
     }

@@ -142,11 +142,19 @@ fn concurrency(only: &[String]) {
             continue;
         }
         let m = ir_from_text(&src);
-        let tw = per_iter(&m, small, large, |m, n| {
-            let mut fuel = u64::MAX;
-            let r = temen_interp::run(m, 0, &[Value::I32(n)], &mut fuel);
-            std::hint::black_box(r.expect("the kernel runs to completion"));
-        });
+        // `temen_interp` is the pure-ISA `OpOracle` (INVARIANTS.md #9) and declines thread/fiber
+        // ops with `ThreadFault`/`FiberFault`; only time it on kernels it supports.
+        let mut probe_fuel = u64::MAX;
+        let tw = if temen_interp::run(&m, 0, &[Value::I32(small)], &mut probe_fuel).is_ok() {
+            let ns = per_iter(&m, small, large, |m, n| {
+                let mut fuel = u64::MAX;
+                let r = temen_interp::run(m, 0, &[Value::I32(n)], &mut fuel);
+                std::hint::black_box(r.expect("the kernel runs to completion"));
+            });
+            format!("{ns:>10.1}ns")
+        } else {
+            format!("{:>12}", "-")
+        };
         let eng = temen::runtime::compile_bytecode(&m).expect("bytecode compiles");
         let pump = per_iter(&m, small, large, |_, n| {
             let cfg = temen::runtime::RunConfig {
@@ -172,7 +180,7 @@ fn concurrency(only: &[String]) {
             Some(ns) => format!("{ns:>10.1}ns"),
             None => format!("{:>12}", "-"),
         };
-        println!("{name:>18}  {tw:>10.1}ns  {pump:>10.1}ns  {parallel:>10.1}ns  {blocks}  {jit}");
+        println!("{name:>18}  {tw}  {pump:>10.1}ns  {parallel:>10.1}ns  {blocks}  {jit}");
     }
     if only.is_empty() || only.iter().any(|o| o == "pingpong_work") {
         pingpong_work();

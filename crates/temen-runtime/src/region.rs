@@ -251,6 +251,18 @@ impl RuntimeSharedRegion {
     }
 }
 
+#[inline]
+fn decode_rmw_op(op: u8) -> RmwOp {
+    match op {
+        0 => RmwOp::Add,
+        1 => RmwOp::Sub,
+        2 => RmwOp::And,
+        3 => RmwOp::Or,
+        4 => RmwOp::Xor,
+        _ => RmwOp::Xchg,
+    }
+}
+
 impl SharedBacking for RuntimeSharedRegion {
     #[inline]
     fn region_id(&self) -> u64 {
@@ -311,6 +323,76 @@ impl SharedBacking for RuntimeSharedRegion {
     }
 
     #[inline]
+    fn try_read_into(&self, off: u64, out: &mut [u8]) -> bool {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_read_into(off, out),
+            RegionStorage::External(b) => b.try_read_into(off, out),
+        }
+    }
+
+    #[inline]
+    fn try_write_from(&self, off: u64, src: &[u8]) -> bool {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_write_from(off, src),
+            RegionStorage::External(b) => b.try_write_from(off, src),
+        }
+    }
+
+    #[inline]
+    fn try_read_word(&self, off: u64, width: u32) -> Option<u64> {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_read_word(off, width),
+            RegionStorage::External(b) => b.try_read_word(off, width),
+        }
+    }
+
+    #[inline]
+    fn try_write_word(&self, off: u64, width: u32, val: u64) -> bool {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_write_word(off, width, val),
+            RegionStorage::External(b) => b.try_write_word(off, width, val),
+        }
+    }
+
+    #[inline]
+    fn try_atomic_load(&self, off: u64, width: u32) -> Option<u64> {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_atomic_load(off, width),
+            RegionStorage::External(b) => b.try_atomic_load(off, width),
+        }
+    }
+
+    #[inline]
+    fn try_atomic_store(&self, off: u64, width: u32, val: u64) -> bool {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_atomic_store(off, width, val),
+            RegionStorage::External(b) => b.try_atomic_store(off, width, val),
+        }
+    }
+
+    #[inline]
+    fn try_atomic_rmw(&self, off: u64, width: u32, op: u8, val: u64) -> Option<u64> {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_atomic_rmw(off, width, decode_rmw_op(op), val),
+            RegionStorage::External(b) => b.try_atomic_rmw(off, width, op, val),
+        }
+    }
+
+    #[inline]
+    fn try_atomic_cmpxchg(
+        &self,
+        off: u64,
+        width: u32,
+        expected: u64,
+        replacement: u64,
+    ) -> Option<u64> {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_atomic_cmpxchg(off, width, expected, replacement),
+            RegionStorage::External(b) => b.try_atomic_cmpxchg(off, width, expected, replacement),
+        }
+    }
+
+    #[inline]
     fn atomic_load(&self, off: u64, width: u32) -> u64 {
         match &self.mem {
             RegionStorage::Owned(m) => m.atomic_load(off, width),
@@ -329,17 +411,7 @@ impl SharedBacking for RuntimeSharedRegion {
     #[inline]
     fn atomic_rmw(&self, off: u64, width: u32, op: u8, val: u64) -> u64 {
         match &self.mem {
-            RegionStorage::Owned(m) => {
-                let rmw = match op {
-                    0 => RmwOp::Add,
-                    1 => RmwOp::Sub,
-                    2 => RmwOp::And,
-                    3 => RmwOp::Or,
-                    4 => RmwOp::Xor,
-                    _ => RmwOp::Xchg,
-                };
-                m.atomic_rmw(off, width, rmw, val)
-            }
+            RegionStorage::Owned(m) => m.atomic_rmw(off, width, decode_rmw_op(op), val),
             RegionStorage::External(b) => b.atomic_rmw(off, width, op, val),
         }
     }

@@ -246,6 +246,43 @@ fn scalar_int(ops: &mut Vec<Op>) {
             );
         }
     }
+    // Scalar 64×64→128 wide integer arithmetic (#3528).
+    for (name, signed) in [("i64.mul_wide_u", false), ("i64.mul_wide_s", true)] {
+        let i = Inst::WideMul { signed, a: 0, b: 1 };
+        push(
+            ops,
+            name.into(),
+            FAM,
+            i,
+            unit(
+                &[ValType::I64, ValType::I64],
+                i,
+                &[ValType::I64, ValType::I64],
+                false,
+            ),
+        );
+    }
+    for (name, sub) in [("i64.add128", false), ("i64.sub128", true)] {
+        let i = Inst::WideAddSub {
+            sub,
+            a_lo: 0,
+            a_hi: 1,
+            b_lo: 2,
+            b_hi: 3,
+        };
+        push(
+            ops,
+            name.into(),
+            FAM,
+            i,
+            unit(
+                &[ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                i,
+                &[ValType::I64, ValType::I64],
+                false,
+            ),
+        );
+    }
     // Select is type-generic; enumerate the representative i32 form (support is shape-agnostic).
     let sel = Inst::Select {
         cond: 0,

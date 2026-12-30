@@ -11,7 +11,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 - 🚧 **Not yet (parity not achieved)** — a real lowering gap tracked by a cited issue.
 - 🔶 **Conditional** — Full where a target/build cfg holds, Declines elsewhere (the note names the condition).
 
-**510 ops.** Across the two JIT columns: 970 ✅ Full · 40 ⛔ Declines · 0 🚧 Not-yet · 10 🔶 Conditional.
+**514 ops.** Across the two JIT columns: 978 ✅ Full · 40 ⛔ Declines · 0 🚧 Not-yet · 10 🔶 Conditional.
 
 ## scalar integer
 
@@ -131,6 +131,10 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `i64.extend8_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.extend16_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.extend32_s` | ✅ | ✅ | ✅ | ✅ |  |
+| `i64.mul_wide_u` | ✅ | ✅ | ✅ | ✅ |  |
+| `i64.mul_wide_s` | ✅ | ✅ | ✅ | ✅ |  |
+| `i64.add128` | ✅ | ✅ | ✅ | ✅ |  |
+| `i64.sub128` | ✅ | ✅ | ✅ | ✅ |  |
 | `select` | ✅ | ✅ | ✅ | ✅ |  |
 
 ## scalar float

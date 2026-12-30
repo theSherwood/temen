@@ -269,3 +269,89 @@ fn two_libraries_exporting_a_name_another_imports_fail_the_link() {
         "the failure names the ambiguous symbol: {e}"
     );
 }
+
+/// `#2768`: a Nim wrapper proc returning the `int32` result of a linked C library function must
+/// verify and run cleanly (previously `call_import` left the C library call typed as `i64` in
+/// return/temp contexts, causing `TypeMismatch { expected: I64, found: I32 }` after link).
+#[test]
+fn wrapper_proc_returning_c_library_int32_verifies_and_runs_2768() {
+    const C_LIB_I32: &str = "\
+import 0 \"exit\" (i32) -> ()
+export 0 func \"c_head\" 0
+export 1 func \"lib_quit32\" 1
+
+func (i64, i64) -> (i32) {
+block 0 (v0: i64, v1: i64) {
+  v2 = i32.wrap_i64 v1
+  v3 = i32.const 12
+  v4 = i32.add v2 v3
+  return v4
+  }
+}
+
+func (i64, i32) -> () {
+block 0 (v0: i64, v1: i32) {
+  call.import 0 (v1)
+  return
+  }
+}";
+    const BINDINGS: &str = "\
+(stmts
+ (proc :c_head.0. (params (param :r.0 . (i +64))) (i +32) (pragmas (importc \"c_head\")) (stmts .))
+ (proc :lib_quit32.0. (params (param :code.0 . (i +32))) . (pragmas (importc \"lib_quit32\")) (stmts .)))";
+    // Mirror the exact nimony NIF shape from #2768: a wrapper proc storing the cross-module
+    // `importc` i32 call into an `(i +32)` temp and returning it, then calling it from `main`.
+    const APP: &str = "\
+(stmts
+ (proc :head.0.
+  (params (param :r.0 . (i +64)))
+  (i +32)
+  .
+  (stmts .
+   (var :res.0 . (i +32) (call c_head.0.bind r.0))
+   (ret res.0)))
+ (proc :main.0.
+  (params
+   (param :argc.0 . (i +32))
+   (param :argv.0 . (ptr (ptr (c +8))))
+   (param :envp.0 . (ptr (ptr (c +8)))))
+  (i +32)
+  (pragmas (exportc \"main\"))
+  (stmts .
+   (call lib_quit32.0.bind (call head.0. 30))
+   (ret 0))))";
+    let units = [
+        WholeModule {
+            stem: "sysvstub",
+            src: SYSTEM,
+        },
+        WholeModule {
+            stem: "bind",
+            src: BINDINGS,
+        },
+        WholeModule {
+            stem: "prog",
+            src: APP,
+        },
+    ];
+    let lib = encoded(C_LIB_I32);
+    let m = temen_leng::link_nim(
+        &units,
+        Edge::Caps,
+        None,
+        &[lib.as_slice()],
+        temen_leng::Build::default(),
+    )
+    .unwrap_or_else(|e| panic!("link #2768: {e}"));
+    temen_verify::verify_module(&m).unwrap_or_else(|e| panic!("verify #2768: {e:?}"));
+    for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let run = temen_run::instantiate(m.clone())
+            .and_then(|i| i.run(engine, &temen_run::RunConfig::default()))
+            .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
+        assert!(
+            matches!(run.outcome, temen_run::Outcome::Exited(42)),
+            "{engine:?}: head(30) == 42, got {:?}",
+            run.outcome
+        );
+    }
+}

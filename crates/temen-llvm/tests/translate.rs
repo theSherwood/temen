@@ -17043,3 +17043,56 @@ entry:
     let got = run_ll_i64("odd_int_alloc_size_and_i24_load_store", ll);
     assert_eq!(got, expected);
 }
+
+#[test]
+fn vec_i128_slp_pack_trunc_and_extract_3541() {
+    // Regression for `<2 x i128>` SLP vectorization emitted by clang `-O2 -march=x86-64-v3`
+    // on real libsodium `u128` crypto kernels (`chacha20_poly1305` and `x25519`, #3541):
+    // exercises `insertelement`, `extractelement`, `shufflevector`, `trunc <2 x i128> to <2 x i64>/<2 x i32>`,
+    // and `zext`/`sext` into `<2 x i128>`.
+    let ll = r#"
+define i64 @run() {
+  %a = zext i64 4294967297 to i128       ; 0x1_0000_0001
+  %b = zext i64 1147797409030816545 to i128 ; 0x0fedcba987654321
+  %big = shl i128 %b, 32
+  %v0 = insertelement <2 x i128> poison, i128 %a, i64 0
+  %v1 = insertelement <2 x i128> %v0, i128 %big, i64 1
+  %sw = shufflevector <2 x i128> %v1, <2 x i128> poison, <2 x i32> <i32 1, i32 0>
+  %e0 = extractelement <2 x i128> %sw, i64 0
+  %e0_hi = lshr i128 %e0, 64
+  %e0_hi64 = trunc i128 %e0_hi to i64
+
+  %t64 = trunc <2 x i128> %v1 to <2 x i64>
+  %l0 = extractelement <2 x i64> %t64, i64 0
+  %l1 = extractelement <2 x i64> %t64, i64 1
+
+  %t32 = trunc <2 x i128> %v1 to <2 x i32>
+  %s0 = extractelement <2 x i32> %t32, i64 0
+  %s0_64 = zext i32 %s0 to i64
+
+  %neg = insertelement <2 x i32> poison, i32 -5, i64 0
+  %neg2 = insertelement <2 x i32> %neg, i32 7, i64 1
+  %se = sext <2 x i32> %neg2 to <2 x i128>
+  %se0 = extractelement <2 x i128> %se, i64 0
+  %se0_hi = lshr i128 %se0, 64
+  %se0_hi64 = trunc i128 %se0_hi to i64
+
+  %r1 = xor i64 %e0_hi64, %l0
+  %r2 = xor i64 %r1, %l1
+  %r3 = xor i64 %r2, %s0_64
+  %r4 = xor i64 %r3, %se0_hi64
+  ret i64 %r4
+}
+"#;
+    let a: u128 = 0x1_0000_0001u128;
+    let b: u128 = 0x0fed_cba9_8765_4321u128;
+    let big: u128 = b << 32;
+    let e0_hi64 = (big >> 64) as u64;
+    let l0 = a as u64;
+    let l1 = big as u64;
+    let s0_64 = (a as u32) as u64;
+    let se0_hi64 = u64::MAX; // sign-extended -5 has hi == -1
+    let expected = (e0_hi64 ^ l0 ^ l1 ^ s0_64 ^ se0_hi64) as i64;
+    let got = run_ll_i64("vec_i128_slp_pack_trunc_and_extract_3541", ll);
+    assert_eq!(got, expected);
+}

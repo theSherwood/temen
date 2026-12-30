@@ -209,7 +209,11 @@ struct CarrierGuard;
 impl Drop for CarrierGuard {
     fn drop(&mut self) {
         CARRIER.with(|c| {
-            *c.borrow_mut() = None;
+            if let Some(ref mut f) = *c.borrow_mut() {
+                f.ctx_stack.clear();
+                f.lane_budget = None;
+                f.lane = None;
+            }
         });
         CURRENT_CTX_FAST.with(|fast| fast.set((CarrierId(0), ContextId(0), ContextKind::Root)));
     }
@@ -223,12 +227,21 @@ fn install_carrier(
     lane: Option<LaneGuard>,
 ) -> CarrierGuard {
     CARRIER.with(|c| {
-        *c.borrow_mut() = Some(CarrierFrame {
-            carrier_id,
-            ctx_stack: vec![(ctx, kind)],
-            lane_budget,
-            lane,
-        });
+        let mut slot = c.borrow_mut();
+        if let Some(ref mut f) = *slot {
+            f.carrier_id = carrier_id;
+            f.ctx_stack.clear();
+            f.ctx_stack.push((ctx, kind));
+            f.lane_budget = lane_budget;
+            f.lane = lane;
+        } else {
+            *slot = Some(CarrierFrame {
+                carrier_id,
+                ctx_stack: vec![(ctx, kind)],
+                lane_budget,
+                lane,
+            });
+        }
     });
     CURRENT_CTX_FAST.with(|fast| fast.set((carrier_id, ctx, kind)));
     CarrierGuard
@@ -383,6 +396,51 @@ impl CraneliftBridge {
         owns_held_busy: Arc<AtomicBool>,
     ) -> CraneliftBridge {
         let (cached_image_epoch, cached_kmem) = world.kernel_mem_with_epoch();
+        Self::build(
+            world,
+            fuel_world,
+            single_busy,
+            held_gate,
+            owns_held_busy,
+            cached_image_epoch,
+            cached_kmem,
+        )
+    }
+
+    fn new_with_kmem(
+        world: Arc<DomainWorld>,
+        fuel_world: Arc<DomainWorld>,
+        single_busy: Option<Arc<AtomicBool>>,
+        held_gate: Option<Arc<HeldGate>>,
+        owns_held_busy: Arc<AtomicBool>,
+        kmem: Arc<KernelMemory>,
+    ) -> CraneliftBridge {
+        let (cached_image_epoch, cached_kmem) = if world.image_epoch() == 0 {
+            (0, Some(kmem))
+        } else {
+            world.kernel_mem_with_epoch()
+        };
+        Self::build(
+            world,
+            fuel_world,
+            single_busy,
+            held_gate,
+            owns_held_busy,
+            cached_image_epoch,
+            cached_kmem,
+        )
+    }
+
+    #[inline]
+    fn build(
+        world: Arc<DomainWorld>,
+        fuel_world: Arc<DomainWorld>,
+        single_busy: Option<Arc<AtomicBool>>,
+        held_gate: Option<Arc<HeldGate>>,
+        owns_held_busy: Arc<AtomicBool>,
+        cached_image_epoch: u64,
+        cached_kmem: Option<Arc<KernelMemory>>,
+    ) -> CraneliftBridge {
         let pb_id = world.powerbox.id();
         let domain_id = world.domain.id;
         let caps_has_fast = world.caps.supports_call_fast();
@@ -648,6 +706,10 @@ impl KernelBridge for CraneliftBridge {
         self.world.record_trap_backtrace(converted);
     }
 
+    fn record_trap_fiber(&self, fiber: i64) {
+        self.world.record_trap_fiber(fiber);
+    }
+
     fn on_poll(
         &self,
         flags: u64,
@@ -795,10 +857,9 @@ impl KernelBridge for CraneliftBridge {
                         // `cont.resume.block` immediately re-claims and delivers `WAIT_NOT_EQUAL`.
                         let slot = temen_kernel::WaitSlot::new();
                         slot.wake(WakeReason::NotEqual);
-                        {
-                            let mut fibers =
-                                owner_world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(rec) = fibers.get_mut(&ctx) {
+                        owner_world
+                            .fibers
+                            .with_ctx_mut(&owner_world.domain, ctx, |rec| {
                                 owner_world.set_fiber_parked(
                                     rec,
                                     FiberParkInfo {
@@ -809,8 +870,7 @@ impl KernelBridge for CraneliftBridge {
                                         reexec_on_wake: false,
                                     },
                                 );
-                            }
-                        }
+                            });
                         self.release_single_for_park();
                         let wake_val = park_current_fiber()
                             .ok_or_else(|| BridgeErr::from(Trap::FiberFault))?;
@@ -861,10 +921,9 @@ impl KernelBridge for CraneliftBridge {
                         // Record park metadata on the fiber's owning domain (`fuel_world`) BEFORE
                         // yielding; `fiber_resume` stores the suspended `KernelFiber` back FIRST and
                         // calls `mark_fiber_parked` SECOND.
-                        {
-                            let mut fibers =
-                                owner_world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(rec) = fibers.get_mut(&ctx) {
+                        owner_world
+                            .fibers
+                            .with_ctx_mut(&owner_world.domain, ctx, |rec| {
                                 owner_world.set_fiber_parked(
                                     rec,
                                     FiberParkInfo {
@@ -875,8 +934,7 @@ impl KernelBridge for CraneliftBridge {
                                         reexec_on_wake: false,
                                     },
                                 );
-                            }
-                        }
+                            });
                         self.release_single_for_park();
                         let wake_val = park_current_fiber()
                             .ok_or_else(|| BridgeErr::from(Trap::FiberFault))?;
@@ -1157,10 +1215,9 @@ impl KernelBridge for CraneliftBridge {
                                     return Err(self.terminal_fallback().into());
                                 }
                             } else if decision == ParkDecision::YieldFiber {
-                                {
-                                    let mut fibers =
-                                        self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(rec) = fibers.get_mut(&ctx) {
+                                self.world
+                                    .fibers
+                                    .with_ctx_mut(&self.world.domain, ctx, |rec| {
                                         self.world.set_fiber_parked(
                                             rec,
                                             FiberParkInfo {
@@ -1171,8 +1228,7 @@ impl KernelBridge for CraneliftBridge {
                                                 reexec_on_wake: true,
                                             },
                                         );
-                                    }
-                                }
+                                    });
                                 self.release_single_for_park();
                                 let _ = park_current_fiber()
                                     .ok_or_else(|| BridgeErr::from(Trap::FiberFault))?;
@@ -1240,7 +1296,7 @@ impl KernelBridge for CraneliftBridge {
             return Err(Trap::FiberFault);
         };
         let bridge = self.world.cached_kernel_bridge();
-        let kfiber = KernelFiber::try_new_with_table(
+        let mut kfiber = KernelFiber::try_new_with_table(
             entry_compiled,
             entry_func,
             arg0,
@@ -1252,24 +1308,24 @@ impl KernelBridge for CraneliftBridge {
         )
         .ok();
         let (ctx, handle) = self.world.domain.create_fiber();
-        self.world
-            .fibers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                ctx,
-                FiberRecord {
-                    handle,
-                    func_idx: slot_idx,
-                    arg0,
-                    exec: None,
-                    kfiber,
-                    started: false,
-                    parked: None,
-                    mem_charge: Some(mem_charge),
-                    consumed: false,
-                },
-            );
+        if let Some(ref mut f) = kfiber {
+            f.set_guest_handle(handle);
+        }
+        self.world.fibers.insert(
+            handle,
+            ctx,
+            FiberRecord {
+                handle,
+                func_idx: slot_idx,
+                arg0,
+                exec: None,
+                kfiber,
+                started: false,
+                parked: None,
+                mem_charge: Some(mem_charge),
+                consumed: false,
+            },
+        );
         Ok(handle)
     }
 
@@ -1282,6 +1338,7 @@ impl KernelBridge for CraneliftBridge {
         carrier_tls: &mut i64,
     ) -> Result<(i32, i64), BridgeErr> {
         let carrier_id = current_carrier_id();
+        let (fslot, _) = temen_kernel::unpack_fiber_handle(handle);
         loop {
             if self.world.is_frame_freezing() {
                 return Err(BridgeErr::Freeze);
@@ -1289,24 +1346,26 @@ impl KernelBridge for CraneliftBridge {
             self.world.expire_fiber_if_timed_out(handle);
             match self.world.domain.claim_fiber_resume(handle, carrier_id) {
                 FiberResumeClaim::Claimed { ctx, wake } => {
-                    let (kfiber_opt, exec_opt, started, was_parked, reexec_on_wake) = {
-                        let mut fibers =
-                            self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                        let Some(rec) = fibers.get_mut(&ctx) else {
-                            return Err(Trap::FiberFault.into());
-                        };
-                        let parked = self.world.take_fiber_parked(rec);
-                        let was_parked = parked.is_some();
-                        let reexec = parked.is_some_and(|p| p.reexec_on_wake);
-                        let kf = rec.kfiber.take();
-                        let ex = if kf.is_none() { rec.exec.take() } else { None };
-                        if kf.is_none() && ex.is_none() {
-                            return Err(Trap::FiberFault.into());
-                        }
-                        let was_started = rec.started;
-                        rec.started = true;
-                        rec.consumed = false;
-                        (kf, ex, was_started, was_parked, reexec)
+                    let Some((kfiber_opt, exec_opt, started, was_parked, reexec_on_wake)) = self
+                        .world
+                        .fibers
+                        .with_slot_ctx_mut(fslot, ctx, |rec| {
+                            let parked = self.world.take_fiber_parked(rec);
+                            let was_parked = parked.is_some();
+                            let reexec = parked.is_some_and(|p| p.reexec_on_wake);
+                            let kf = rec.kfiber.take();
+                            let ex = if kf.is_none() { rec.exec.take() } else { None };
+                            if kf.is_none() && ex.is_none() {
+                                return None;
+                            }
+                            let was_started = rec.started;
+                            rec.started = true;
+                            rec.consumed = false;
+                            Some((kf, ex, was_started, was_parked, reexec))
+                        })
+                        .flatten()
+                    else {
+                        return Err(Trap::FiberFault.into());
                     };
 
                     if let Some(mut fexec) = exec_opt {
@@ -1330,7 +1389,6 @@ impl KernelBridge for CraneliftBridge {
                         } else if fexec.has_pending_result() {
                             fexec.deliver_results(&[val]);
                         }
-                        let fslot_u32 = temen_ir::handles::slot_of(handle as i32) as u32;
                         push_fiber_ctx(ctx);
                         let outcome = {
                             let _guard = FiberCtxGuard;
@@ -1340,20 +1398,16 @@ impl KernelBridge for CraneliftBridge {
                                 &mut fexec,
                                 fuel,
                                 carrier_tls,
-                                ContextFramesKind::Fiber(fslot_u32),
+                                ContextFramesKind::Fiber(fslot),
                                 true,
                             )
                         };
                         match outcome {
                             ResumedExecOutcome::FiberSuspended(yval) => {
-                                {
-                                    let mut fibers =
-                                        self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(rec) = fibers.get_mut(&ctx) {
-                                        rec.exec = Some(fexec);
-                                        rec.consumed = true;
-                                    }
-                                }
+                                self.world.fibers.with_slot_ctx_mut(fslot, ctx, |rec| {
+                                    rec.exec = Some(fexec);
+                                    rec.consumed = true;
+                                });
                                 self.world.domain.suspend_fiber(handle);
                                 return Ok((FIBER_SUSPENDED, yval));
                             }
@@ -1364,17 +1418,17 @@ impl KernelBridge for CraneliftBridge {
                                     park_info.deadline,
                                     park_info.ctx,
                                 );
-                                {
-                                    let mut fibers =
-                                        self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(rec) = fibers.get_mut(&ctx) {
-                                        rec.exec = Some(fexec);
-                                        self.world.set_fiber_parked(rec, park_info);
-                                    }
-                                }
+                                self.world.fibers.with_slot_ctx_mut(fslot, ctx, |rec| {
+                                    rec.exec = Some(fexec);
+                                    self.world.set_fiber_parked(rec, park_info);
+                                });
                                 let still_parked = self.world.domain.mark_fiber_parked(handle, key);
                                 if let Some(reason) = slot.poll() {
-                                    let _ = self.world.domain.wake_fiber_by_ctx(park_ctx, reason);
+                                    let _ = self.world.domain.wake_fiber_by_ctx_with_waits(
+                                        park_ctx,
+                                        reason,
+                                        &self.world.waits,
+                                    );
                                     if block {
                                         continue;
                                     }
@@ -1406,51 +1460,31 @@ impl KernelBridge for CraneliftBridge {
                             }
                             ResumedExecOutcome::Frozen(snap) => {
                                 self.world.push_captured_frame(snap);
-                                {
-                                    let mut fibers =
-                                        self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(rec) = fibers.get_mut(&ctx) {
-                                        rec.exec = Some(fexec);
-                                    }
-                                }
+                                self.world.fibers.with_slot_ctx_mut(fslot, ctx, |rec| {
+                                    rec.exec = Some(fexec);
+                                });
                                 self.world.domain.suspend_fiber(handle);
                                 return Err(BridgeErr::Freeze);
                             }
                             ResumedExecOutcome::Finished(ContextExit::Returned(vals)) => {
-                                self.world
-                                    .fibers
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&ctx);
+                                self.world.fibers.remove_by_handle_ctx(handle, ctx);
                                 self.world.domain.finish_fiber(handle);
                                 return Ok((FIBER_RETURNED, vals.first().copied().unwrap_or(0)));
                             }
                             ResumedExecOutcome::Finished(ContextExit::Trapped(t)) => {
-                                self.world
-                                    .fibers
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&ctx);
+                                self.world.fibers.remove_by_handle_ctx(handle, ctx);
                                 self.world.domain.finish_fiber(handle);
                                 self.world.ctl.end(ContextExit::Trapped(t));
                                 return Err(t.into());
                             }
                             ResumedExecOutcome::Finished(ContextExit::Exited(code)) => {
-                                self.world
-                                    .fibers
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&ctx);
+                                self.world.fibers.remove_by_handle_ctx(handle, ctx);
                                 self.world.domain.finish_fiber(handle);
                                 self.world.ctl.end(ContextExit::Exited(code));
                                 return Err(Trap::Exit(code).into());
                             }
                             ResumedExecOutcome::ExecCommitted(_, _) => {
-                                self.world
-                                    .fibers
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&ctx);
+                                self.world.fibers.remove_by_handle_ctx(handle, ctx);
                                 self.world.domain.finish_fiber(handle);
                                 return Err(Trap::FiberFault.into());
                             }
@@ -1486,37 +1520,35 @@ impl KernelBridge for CraneliftBridge {
 
                     match step {
                         KernelFiberStep::Suspended(yval) => {
-                            {
-                                let mut fibers =
-                                    self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(rec) = fibers.get_mut(&ctx) {
-                                    rec.kfiber = returned_kfiber;
-                                }
-                            }
+                            self.world.fibers.with_slot_ctx_mut(fslot, ctx, |rec| {
+                                rec.kfiber = returned_kfiber;
+                            });
                             self.world.domain.suspend_fiber(handle);
                             return Ok((FIBER_SUSPENDED, yval));
                         }
                         KernelFiberStep::Parked => {
                             // Store the suspended `KernelFiber` back FIRST, then publish `Parked`
                             // on `Domain` so any concurrent wake/claim sees a fully parked stack.
-                            let park_info = {
-                                let mut fibers =
-                                    self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(rec) = fibers.get_mut(&ctx) {
+                            let park_info = self
+                                .world
+                                .fibers
+                                .with_slot_ctx_mut(fslot, ctx, |rec| {
                                     rec.kfiber = returned_kfiber;
                                     rec.parked
                                         .as_ref()
                                         .map(|p| (p.key, Arc::clone(&p.slot), p.deadline, p.ctx))
-                                } else {
-                                    None
-                                }
-                            };
+                                })
+                                .flatten();
                             let Some((key, slot, deadline, park_ctx)) = park_info else {
                                 return Err(Trap::FiberFault.into());
                             };
                             let still_parked = self.world.domain.mark_fiber_parked(handle, key);
                             if let Some(reason) = slot.poll() {
-                                let _ = self.world.domain.wake_fiber_by_ctx(park_ctx, reason);
+                                let _ = self.world.domain.wake_fiber_by_ctx_with_waits(
+                                    park_ctx,
+                                    reason,
+                                    &self.world.waits,
+                                );
                                 if block {
                                     continue;
                                 }
@@ -1546,10 +1578,9 @@ impl KernelBridge for CraneliftBridge {
                             return Ok((FIBER_PARKED, 0));
                         }
                         KernelFiberStep::Frozen(captured) => {
-                            let fslot_u32 = temen_ir::handles::slot_of(handle as i32) as u32;
                             match self.world.finalize_cranelift_frames(
                                 captured,
-                                ContextFramesKind::Fiber(fslot_u32),
+                                ContextFramesKind::Fiber(fslot),
                                 true,
                                 None,
                             ) {
@@ -1559,31 +1590,20 @@ impl KernelBridge for CraneliftBridge {
                                     return Err(BridgeErr::Freeze);
                                 }
                                 Err(_) => {
-                                    self.world
-                                        .fibers
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&ctx);
+                                    self.world.fibers.remove_by_handle_ctx(handle, ctx);
                                     self.world.domain.finish_fiber(handle);
                                     return Err(self.terminal_trap(Trap::OutOfFuel).into());
                                 }
                             }
                         }
                         KernelFiberStep::Complete(rval) => {
-                            self.world
-                                .fibers
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&ctx);
+                            self.world.fibers.remove_by_handle_ctx(handle, ctx);
                             self.world.domain.finish_fiber(handle);
                             return Ok((FIBER_RETURNED, rval));
                         }
                         KernelFiberStep::Trapped(t) => {
-                            self.world
-                                .fibers
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&ctx);
+                            self.world.record_trap_fiber(handle);
+                            self.world.fibers.remove_by_handle_ctx(handle, ctx);
                             self.world.domain.finish_fiber(handle);
                             self.world.ctl.end(ContextExit::Trapped(t));
                             return Err(t.into());
@@ -1625,12 +1645,11 @@ impl KernelBridge for CraneliftBridge {
         if self.world.is_frame_freezing() {
             return Err(BridgeErr::Freeze);
         }
-        {
-            let mut fibers = self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = fibers.get_mut(&ctx) {
+        self.world
+            .fibers
+            .with_ctx_mut(&self.world.domain, ctx, |rec| {
                 rec.consumed = true;
-            }
-        }
+            });
         let resumed =
             suspend_current_fiber(val).ok_or_else(|| BridgeErr::from(Trap::FiberFault))?;
         if self.world.is_frame_freezing() {
@@ -1930,10 +1949,9 @@ impl CraneliftBridge {
                         }
                         return Ok(wake_val);
                     } else if decision == ParkDecision::YieldFiber {
-                        {
-                            let mut fibers =
-                                owner_world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(rec) = fibers.get_mut(&ctx) {
+                        owner_world
+                            .fibers
+                            .with_ctx_mut(&owner_world.domain, ctx, |rec| {
                                 owner_world.set_fiber_parked(
                                     rec,
                                     FiberParkInfo {
@@ -1944,8 +1962,7 @@ impl CraneliftBridge {
                                         reexec_on_wake: false,
                                     },
                                 );
-                            }
-                        }
+                            });
                         self.release_single_for_park();
                         let wake_val = park_current_fiber()
                             .ok_or_else(|| BridgeErr::from(Trap::FiberFault))?;
@@ -2429,12 +2446,9 @@ impl CraneliftBridge {
                                 // `cont.resume.block` immediately re-claims without blocking.
                                 let slot = temen_kernel::WaitSlot::new();
                                 slot.wake(WakeReason::Ready);
-                                {
-                                    let mut fibers = owner_world
-                                        .fibers
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    if let Some(rec) = fibers.get_mut(&ctx) {
+                                owner_world
+                                    .fibers
+                                    .with_ctx_mut(&owner_world.domain, ctx, |rec| {
                                         owner_world.set_fiber_parked(
                                             rec,
                                             FiberParkInfo {
@@ -2445,8 +2459,7 @@ impl CraneliftBridge {
                                                 reexec_on_wake: true,
                                             },
                                         );
-                                    }
-                                }
+                                    });
                                 self.release_single_for_park();
                                 let _ = park_current_fiber().ok_or(Trap::FiberFault)?;
                                 self.reacquire_single_after_park();
@@ -2502,12 +2515,9 @@ impl CraneliftBridge {
                                 && !(type_id == temen_ir::cap_id::INSTANTIATOR && op == 1)
                             {
                                 drop(handoff_guard);
-                                {
-                                    let mut fibers = owner_world
-                                        .fibers
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    if let Some(rec) = fibers.get_mut(&ctx) {
+                                owner_world
+                                    .fibers
+                                    .with_ctx_mut(&owner_world.domain, ctx, |rec| {
                                         owner_world.set_fiber_parked(
                                             rec,
                                             FiberParkInfo {
@@ -2518,8 +2528,7 @@ impl CraneliftBridge {
                                                 reexec_on_wake: true,
                                             },
                                         );
-                                    }
-                                }
+                                    });
                                 self.release_single_for_park();
                                 let _ = park_current_fiber().ok_or(Trap::FiberFault)?;
                                 self.reacquire_single_after_park();
@@ -2998,43 +3007,40 @@ fn unwind_live_cranelift_fibers_for_freeze(world: &Arc<DomainWorld>) {
         })
         .collect();
     let mut to_unwind: Vec<(ContextId, u32, KernelFiber)> = Vec::new();
-    {
-        let mut fibers = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-        for (&ctx, rec) in fibers.iter_mut() {
-            let fslot = temen_ir::handles::slot_of(rec.handle as i32) as u32;
-            if already.contains(&fslot) {
-                continue;
+    world.fibers.for_each_mut(|ctx, rec| {
+        let fslot = temen_ir::handles::slot_of(rec.handle as i32) as u32;
+        if already.contains(&fslot) {
+            return;
+        }
+        if let Some(ref fexec) = rec.exec {
+            if let Ok(cf) = fexec.capture_frames(&base_code, ContextFramesKind::Fiber(fslot)) {
+                world.push_captured_frame(cf);
             }
-            if let Some(ref fexec) = rec.exec {
-                if let Ok(cf) = fexec.capture_frames(&base_code, ContextFramesKind::Fiber(fslot)) {
+            return;
+        }
+        if !rec.started {
+            let fe_opt = if let Some(ref tbl) = bc_fn_table {
+                tbl.resolve_slot(rec.func_idx).and_then(|(uc, uid, fidx)| {
+                    if uid == 0 && !tbl.is_linked() {
+                        ExecState::new_fiber_entry(&base_code, fidx, rec.arg0).ok()
+                    } else {
+                        ExecState::new_unit_fiber_entry(uc, uid, fidx, rec.arg0).ok()
+                    }
+                })
+            } else {
+                ExecState::new_fiber_entry(&base_code, rec.func_idx, rec.arg0).ok()
+            };
+            if let Some(fe) = fe_opt {
+                if let Ok(cf) = fe.capture_frames(&base_code, ContextFramesKind::Fiber(fslot)) {
                     world.push_captured_frame(cf);
                 }
-                continue;
             }
-            if !rec.started {
-                let fe_opt = if let Some(ref tbl) = bc_fn_table {
-                    tbl.resolve_slot(rec.func_idx).and_then(|(uc, uid, fidx)| {
-                        if uid == 0 && !tbl.is_linked() {
-                            ExecState::new_fiber_entry(&base_code, fidx, rec.arg0).ok()
-                        } else {
-                            ExecState::new_unit_fiber_entry(uc, uid, fidx, rec.arg0).ok()
-                        }
-                    })
-                } else {
-                    ExecState::new_fiber_entry(&base_code, rec.func_idx, rec.arg0).ok()
-                };
-                if let Some(fe) = fe_opt {
-                    if let Ok(cf) = fe.capture_frames(&base_code, ContextFramesKind::Fiber(fslot)) {
-                        world.push_captured_frame(cf);
-                    }
-                }
-                continue;
-            }
-            if let Some(kf) = rec.kfiber.take() {
-                to_unwind.push((ctx, fslot, kf));
-            }
+            return;
         }
-    }
+        if let Some(kf) = rec.kfiber.take() {
+            to_unwind.push((ctx, fslot, kf));
+        }
+    });
     for (ctx, fslot, mut kf) in to_unwind {
         let mut fuel = FuelCell::unlimited();
         let mut tls = 0i64;
@@ -3129,7 +3135,17 @@ struct HeldActiveGuard(Arc<HeldGate>);
 impl Drop for HeldActiveGuard {
     fn drop(&mut self) {
         if self.0.active_calls.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.notify_all();
+            self.0.notify_if_waiters();
+        }
+    }
+}
+
+struct HeldActiveGuardRef<'a>(&'a HeldGate);
+
+impl Drop for HeldActiveGuardRef<'_> {
+    fn drop(&mut self) {
+        if self.0.active_calls.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.notify_if_waiters();
         }
     }
 }
@@ -3140,6 +3156,19 @@ struct HeldBusyGuard {
 }
 
 impl Drop for HeldBusyGuard {
+    fn drop(&mut self) {
+        if self.owns_busy.swap(false, Ordering::AcqRel) {
+            self.gate.release_busy();
+        }
+    }
+}
+
+struct HeldBusyGuardRef<'a> {
+    gate: &'a HeldGate,
+    owns_busy: &'a AtomicBool,
+}
+
+impl Drop for HeldBusyGuardRef<'_> {
     fn drop(&mut self) {
         if self.owns_busy.swap(false, Ordering::AcqRel) {
             self.gate.release_busy();
@@ -3169,33 +3198,61 @@ impl Drop for HeldTargetTrackGuard {
     }
 }
 
+pub(crate) type HeldBridgeCache =
+    std::sync::Mutex<Option<(Arc<AtomicBool>, Arc<dyn KernelBridge>)>>;
+
 /// Run an external embedder activation (`DomainSession::call_held`) on `Engine::Cranelift`
 /// directly on the caller's thread, burning caller-lent `fuel_loan` and serializing through the
 /// domain's shared [`HeldGate`].
 pub(crate) fn run_cranelift_held_activation(
     world: &Arc<DomainWorld>,
+    compiled: &Arc<CompiledKernelModule>,
+    kmem: &Arc<KernelMemory>,
+    bridge_cache: &HeldBridgeCache,
     func_idx: u32,
     args: &[i64],
     fuel_loan: &mut u64,
 ) -> crate::HeldCallOutcome {
     let _flush_guard = DeferredHandoffFlushGuard(&world.waits);
-    let Some(gate) = world.held.clone() else {
+    let Some(gate) = world.held.as_ref() else {
         return crate::HeldCallOutcome::Failed(temen_ir::errno::EINVAL);
     };
     gate.active_calls.fetch_add(1, Ordering::AcqRel);
-    let _active_guard = HeldActiveGuard(Arc::clone(&gate));
+    let _active_guard = HeldActiveGuardRef(gate);
 
     if !gate.acquire_busy(world, None) {
         return crate::HeldCallOutcome::Failed(temen_ir::errno::EBADF);
     }
-    let owns_busy = Arc::new(AtomicBool::new(true));
-    let _busy_guard = HeldBusyGuard {
-        gate: Arc::clone(&gate),
-        owns_busy: Arc::clone(&owns_busy),
+    let cached_pair = bridge_cache.try_lock().ok().and_then(|mut g| g.take());
+    let (owns_busy, bridge) = if let Some((owns_busy, bridge)) = cached_pair {
+        owns_busy.store(true, Ordering::Release);
+        (owns_busy, bridge)
+    } else {
+        let owns_busy = Arc::new(AtomicBool::new(true));
+        let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new_with_kmem(
+            Arc::clone(world),
+            Arc::clone(world),
+            None,
+            Some(Arc::clone(gate)),
+            Arc::clone(&owns_busy),
+            Arc::clone(kmem),
+        ));
+        (owns_busy, bridge)
     };
-    let _held_dom_guard = ActiveHeldDomainGuard::enter(world.domain.id, Arc::clone(&owns_busy));
+    let _busy_guard = HeldBusyGuardRef {
+        gate,
+        owns_busy: &owns_busy,
+    };
+    let held_dom_guard = ActiveHeldDomainGuard::enter(world.domain.id, Arc::clone(&owns_busy));
 
-    let ctx = world.domain.register_context(ContextKind::Thread);
+    // Reuse a cached pre-registered context ID when available (`#2933`) so uncontended calls
+    // avoid locking `Domain::table` twice per call.
+    let cached = gate.cached_ctx.swap(0, Ordering::AcqRel);
+    let ctx = if cached != 0 {
+        ContextId(cached - 1)
+    } else {
+        world.domain.register_context(ContextKind::Thread)
+    };
     let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
     let _carrier_guard = install_carrier(cid, ctx, ContextKind::Thread, None, None);
 
@@ -3210,41 +3267,42 @@ pub(crate) fn run_cranelift_held_activation(
     let _loan_guard = ExternalFuelLoanGuard::enter(finite_loan);
     let mut tls = gate.root_tls.load(Ordering::Acquire);
 
-    let (compiled, kmem) = {
-        let img = world.image();
-        let compiled = match img.engine {
-            Engine::Cranelift(ref c) => Arc::clone(c),
-            Engine::Bytecode(_) => unreachable!(),
-        };
-        let kmem = Arc::clone(
-            img.kernel_mem
-                .as_ref()
-                .expect("Engine::Cranelift initializes KernelMemory"),
-        );
-        (compiled, kmem)
-    };
-    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new_with(
-        Arc::clone(world),
-        Arc::clone(world),
-        None,
-        Some(Arc::clone(&gate)),
-        Arc::clone(&owns_busy),
-    ));
     let fn_table = world.kernel_fn_table();
     let res = compiled.run_entry_with_table(
         func_idx,
         args,
-        &kmem,
+        kmem,
         world.domain.poll_word(),
         &mut fuel,
         &mut tls,
         fn_table.as_deref(),
         KernelGotHandle::NULL,
-        bridge,
+        Arc::clone(&bridge),
     );
-    world.domain.finish_context(ctx);
+    drop(held_dom_guard);
+    let ctx_raw = ctx.0.checked_add(1);
+    let ended = world.domain.poll_flags().contains(PollFlags::ENDED);
+    if ended
+        || ctx_raw.is_none_or(|v| {
+            gate.cached_ctx
+                .compare_exchange(0, v, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+        })
+    {
+        world.domain.finish_context(ctx);
+    }
     if finite_loan {
         *fuel_loan = fuel.remaining.min(*fuel_loan);
+    }
+    // Release busy and return the reusable `(owns_busy, bridge)` pair to `bridge_cache` when no
+    // child fiber or concurrent activation retained a clone (`strong_count == 1`).
+    drop(_busy_guard);
+    if !ended && Arc::strong_count(&bridge) == 1 && Arc::strong_count(&owns_busy) == 2 {
+        if let Ok(mut g) = bridge_cache.try_lock() {
+            if g.is_none() {
+                *g = Some((owns_busy, bridge));
+            }
+        }
     }
 
     match res {
@@ -5393,6 +5451,7 @@ fn run_cranelift_resumed_exec(
             temen_bytecode::tierup::ProgramEmit {
                 eligible: eligible.into(),
                 page_checked: false,
+                parks: false,
                 hot: temen_bytecode::tierup::Hotness {
                     per_call: 0,
                     window: 0,
@@ -5426,6 +5485,8 @@ fn run_cranelift_resumed_exec(
                         null_guard,
                         page_size,
                         backed_pages: None,
+                        backed_base_page: 0,
+                        backed_flat: &[],
                         demand_limit,
                     }
                 }

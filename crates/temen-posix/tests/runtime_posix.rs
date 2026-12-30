@@ -985,3 +985,280 @@ block 2 (vpid: i64, vrfd: i64, vwfd: i64) {
     );
     assert_eq!(String::from_utf8(posix.stdout()).unwrap(), "PIPE");
 }
+
+/// `#2900` — `dup(0)` + `close(0)` still routes `read(dup_fd, ...)` through the interactive
+/// `temen-runtime` terminal pipe across every mode/backend.
+#[test]
+fn runtime_posix_dup_stdin_reads_terminal_2900() {
+    let mut guest = parse(
+        r#"
+memory 17
+type 0 (i64) -> (i64)
+type 1 (i64, i64, i64) -> (i64)
+import 0 func "__px_dup" 0
+import 1 func "__px_close" 0
+import 2 func "__px_read" 1
+import 3 func "__px_write" 1
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 0
+  vdup = call.import 0 (v0)
+  _cl = call.import 1 (v0)
+  v1 = i64.const 1
+  vr = i64.const 32768
+  _wr = call.import 3 (v1, vr, v1)
+  vbuf = i64.const 49152
+  v16 = i64.const 16
+  vn = call.import 2 (vdup, vbuf, v16)
+  _wo = call.import 3 (v1, vbuf, vn)
+  return vn
+}
+}
+"#,
+    );
+    guest.data.push(temen_ir::Data {
+        offset: 32768,
+        readonly: true,
+        bytes: b"R".to_vec(),
+    });
+
+    for (label, mode, clif) in all_modes() {
+        let posix = Posix::new_runtime(65536, 131072, Vec::new());
+        posix.enable_terminal_runtime();
+        let posix_feeder = posix.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_feeder = Arc::clone(&done);
+        let feeder = std::thread::spawn(move || {
+            while !done_feeder.load(Ordering::Acquire) {
+                if posix_feeder.stdout().contains(&b'R') {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            posix_feeder.feed_terminal(b"ok\n");
+        });
+
+        let mut cfg = RunConfig {
+            mode,
+            ..RunConfig::default()
+        };
+        posix.configure_run(&mut cfg);
+        let out = run(compile_engine(&guest, clif), 0, &[], cfg);
+        done.store(true, Ordering::Release);
+        feeder.join().unwrap();
+
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![3]),
+            "{label}: read(dup(0)) must receive 3 bytes from terminal"
+        );
+        let stdout = String::from_utf8(posix.stdout()).unwrap();
+        assert!(
+            stdout.contains("ok\n"),
+            "{label}: expected terminal echo/output containing ok\\n, got {stdout:?}"
+        );
+    }
+}
+
+/// `#2896` — a caught signal raised while a child is stopped (`SIGSTOP`) is held until `SIGCONT`
+/// and then immediately delivered on resume (not lost after `take_upcall` disarmed during stop).
+#[test]
+fn runtime_posix_caught_signal_while_stopped_delivers_on_sigcont_2896() {
+    let prog = parse(
+        r#"
+memory 17
+type 0 (i64) -> (i64)
+type 1 (i64, i64) -> (i64)
+type 2 (i64, i64, i64) -> (i64)
+type 3 (i64) -> ()
+type 4 () -> (i64)
+import 0 func "__px_fork" 0
+import 1 func "__px_sigaltstack" 1
+import 2 func "__px_signal" 1
+import 3 func "__px_kill" 1
+import 4 func "__px_waitpid" 2
+import 5 func "__px_getpid" 4
+import 6 func "__px_exit" 3
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  vpid = call.import 0 (vz)
+  vis_child = i64.eq vpid vz
+  br_if vis_child 1 () 4 (vpid)
+}
+block 1 () {
+  vsp = i64.const 57344
+  vsz = i64.const 4096
+  _sa = call.import 1 (vsp, vsz)
+  vusr1 = i64.const 10
+  vfh = i64.const 2
+  _sh = call.import 2 (vusr1, vfh)
+  vflag = i64.const 49152
+  vz0 = i64.const 0
+  i64.store vflag vz0
+  vstop = i64.const 19
+  _ks = call.import 3 (vz0, vstop)
+  br 2 ()
+}
+block 2 () {
+  _gp = call.import 5 ()
+  vflag2 = i64.const 49152
+  vhit = i64.load vflag2
+  vz2 = i64.const 0
+  vdone = i64.ne vhit vz2
+  br_if vdone 3 () 2 ()
+}
+block 3 () {
+  v42 = i64.const 42
+  call.import 6 (v42)
+  return v42
+}
+block 4 (vcpid: i64) {
+  vst = i64.const 49200
+  vwuntraced = i64.const 2
+  _w1 = call.import 4 (vcpid, vst, vwuntraced)
+  vusr1 = i64.const 10
+  _k1 = call.import 3 (vcpid, vusr1)
+  vcont = i64.const 18
+  _k2 = call.import 3 (vcpid, vcont)
+  vz3 = i64.const 0
+  _w2 = call.import 4 (vcpid, vst, vz3)
+  vraw = i32.load vst
+  v8 = i32.const 8
+  vcode = i32.shr_u vraw v8
+  vext = i64.extend_i32_u vcode
+  return vext
+}
+}
+func () -> () {
+block 0 () {
+  return
+}
+}
+func (i64, i32) -> () {
+block 0 (vsp: i64, vsig: i32) {
+  vflag = i64.const 49152
+  vone = i64.const 1
+  i64.store vflag vone
+  return
+}
+}
+"#,
+    );
+
+    for (label, mode, clif) in all_modes() {
+        let posix = Posix::new_runtime(65536, 131072, Vec::new());
+        let mut cfg = RunConfig {
+            mode,
+            ..RunConfig::default()
+        };
+        posix.configure_run(&mut cfg);
+        let out = run(compile_engine(&prog, clif), 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![42]),
+            "{label}: caught SIGUSR1 raised while stopped must deliver after SIGCONT"
+        );
+    }
+}
+
+/// `#2887` — 3-generation orphan reparenting: when child `C` exits leaving an unreaped grandchild
+/// `G1` (exits 11) and a live grandchild `G2` (waits until `getppid() == 1`, then exits 22),
+/// PID 1's blocking `waitpid(-1, &status, 0)` reaps all three (`33 + 11 + 22 = 66`) and then
+/// returns `-ECHILD` (`-10`).
+#[test]
+fn runtime_posix_orphan_reparenting_live_and_zombie_2887() {
+    let prog = parse(
+        r#"
+memory 17
+type 0 (i64) -> (i64)
+type 1 (i64, i64, i64) -> (i64)
+type 2 (i64) -> ()
+type 3 () -> (i64)
+import 0 func "__px_fork" 0
+import 1 func "__px_getppid" 3
+import 2 func "__px_waitpid" 1
+import 3 func "__px_exit" 2
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  vc = call.import 0 (vz)
+  vis_c = i64.eq vc vz
+  br_if vis_c 1 () 7 ()
+}
+block 1 () {
+  vz1 = i64.const 0
+  vg1 = call.import 0 (vz1)
+  vis_g1 = i64.eq vg1 vz1
+  br_if vis_g1 2 () 3 ()
+}
+block 2 () {
+  v11 = i64.const 11
+  call.import 3 (v11)
+  return v11
+}
+block 3 () {
+  vz2 = i64.const 0
+  vg2 = call.import 0 (vz2)
+  vis_g2 = i64.eq vg2 vz2
+  br_if vis_g2 4 () 6 ()
+}
+block 4 () {
+  vpp = call.import 1 ()
+  vone = i64.const 1
+  vreparented = i64.eq vpp vone
+  br_if vreparented 5 () 4 ()
+}
+block 5 () {
+  v22 = i64.const 22
+  call.import 3 (v22)
+  return v22
+}
+block 6 () {
+  v33 = i64.const 33
+  call.import 3 (v33)
+  return v33
+}
+block 7 () {
+  vneg1 = i64.const -1
+  vst = i64.const 49200
+  vz3 = i64.const 0
+  _r1 = call.import 2 (vneg1, vst, vz3)
+  vs1 = i32.load vst
+  _r2 = call.import 2 (vneg1, vst, vz3)
+  vs2 = i32.load vst
+  _r3 = call.import 2 (vneg1, vst, vz3)
+  vs3 = i32.load vst
+  vr4 = call.import 2 (vneg1, vst, vz3)
+  v8 = i32.const 8
+  vc1 = i32.shr_u vs1 v8
+  vc2 = i32.shr_u vs2 v8
+  vc3 = i32.shr_u vs3 v8
+  vsum12 = i32.add vc1 vc2
+  vsum = i32.add vsum12 vc3
+  vsum64 = i64.extend_i32_u vsum
+  v1000 = i64.const 1000
+  vhi = i64.mul vsum64 v1000
+  vres = i64.sub vhi vr4
+  return vres
+}
+}
+"#,
+    );
+
+    for (label, mode, clif) in all_modes() {
+        let posix = Posix::new_runtime(65536, 131072, Vec::new());
+        let mut cfg = RunConfig {
+            mode,
+            ..RunConfig::default()
+        };
+        posix.configure_run(&mut cfg);
+        let out = run(compile_engine(&prog, clif), 0, &[], cfg);
+        // sum = 33 + 11 + 22 = 66; 4th waitpid = -ECHILD (-10); 66 * 1000 - (-10) = 66010.
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![66010]),
+            "{label}: PID 1 must reap child (33) + both reparented grandchildren (11, 22) then see -ECHILD (-10)"
+        );
+    }
+}

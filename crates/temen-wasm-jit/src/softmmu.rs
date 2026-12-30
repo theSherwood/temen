@@ -89,39 +89,258 @@ pub fn build_identity_pte_table(
     out
 }
 
-/// Module-internal wasm function indices for the 4 SoftMMU cold/bulk helpers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SoftMmuHelpers {
-    /// `(env: i32, ea: i64, width: i32) -> (i64)`
-    pub load_split: u32,
-    /// `(env: i32, ea: i64, val: i64, width: i32) -> ()`
-    pub store_split: u32,
-    /// `(env: i32, dst: i64, val: i32, len: i64) -> ()`
-    pub memfill: u32,
-    /// `(env: i32, dst: i64, src: i64, len: i64) -> ()`
-    pub memcopy: u32,
-    /// Page size exponent (`12` = 4 KiB, `14` = 16 KiB, `16` = 64 KiB).
+/// Lazy per-module pool of module-internal SoftMMU helper functions (`#3446`, `#3534`).
+///
+/// Helpers are allocated and emitted strictly on first use at the tail of the module's function
+/// list (`base_widx + bodies.len()`), sharing a single `$softmmu_fault(env, ea)` helper for all
+/// `MemoryFault` traps. Provably aligned scalar accesses use branch-free aligned helpers and never
+/// pull in `$load_split` / `$store_split`.
+pub(crate) struct SoftMmuPool {
+    base_widx: u32,
     pub page_log2: u8,
-    /// Spike tuning knob: when `true`, elide the per-access page-crossing split check.
-    /// Production always sets `false` and elides only provably aligned accesses via [`tz_of`].
     pub assume_aligned: bool,
+    ti_fault: u32,
+    ti_load_split: u32,
+    ti_store_split: u32,
+    ti_memfill: u32,
+    ti_memcopy: u32,
+    ti_ld32: u32,
+    ti_ld64: u32,
+    ti_st32: u32,
+    ti_st64: u32,
+    fault_slot: Option<u32>,
+    load_split_slot: Option<u32>,
+    store_split_slot: Option<u32>,
+    memfill_slot: Option<u32>,
+    memcopy_slot: Option<u32>,
+    // Indexed by width_idx (0=1B, 1=2B, 2=4B, 3=8B) * 2 + aligned (0=unaligned, 1=aligned).
+    scalar_ld: [Option<u32>; 8],
+    scalar_st: [Option<u32>; 8],
+    type_idx: Vec<u32>,
+    bodies: Vec<Vec<u8>>,
 }
 
-impl SoftMmuHelpers {
+impl SoftMmuPool {
+    pub(crate) fn new(
+        types: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        base_widx: u32,
+        page_log2: u8,
+        assume_aligned: bool,
+    ) -> Self {
+        debug_assert!((12..=16).contains(&page_log2));
+        let ti_fault = intern_type(types, (vec![0x7f, 0x7e], vec![]));
+        let ti_load_split = intern_type(types, (vec![0x7f, 0x7e, 0x7f], vec![0x7e]));
+        let ti_store_split = intern_type(types, (vec![0x7f, 0x7e, 0x7e, 0x7f], vec![]));
+        let ti_memfill = intern_type(types, (vec![0x7f, 0x7e, 0x7f, 0x7e], vec![]));
+        let ti_memcopy = intern_type(types, (vec![0x7f, 0x7e, 0x7e, 0x7e], vec![]));
+        let ti_ld32 = intern_type(types, (vec![0x7f, 0x7e], vec![0x7f]));
+        let ti_ld64 = intern_type(types, (vec![0x7f, 0x7e], vec![0x7e]));
+        let ti_st32 = intern_type(types, (vec![0x7f, 0x7e, 0x7f], vec![]));
+        let ti_st64 = intern_type(types, (vec![0x7f, 0x7e, 0x7e], vec![]));
+        Self {
+            base_widx,
+            page_log2,
+            assume_aligned,
+            ti_fault,
+            ti_load_split,
+            ti_store_split,
+            ti_memfill,
+            ti_memcopy,
+            ti_ld32,
+            ti_ld64,
+            ti_st32,
+            ti_st64,
+            fault_slot: None,
+            load_split_slot: None,
+            store_split_slot: None,
+            memfill_slot: None,
+            memcopy_slot: None,
+            scalar_ld: [None; 8],
+            scalar_st: [None; 8],
+            type_idx: Vec::new(),
+            bodies: Vec::new(),
+        }
+    }
+
     #[inline]
-    pub(crate) fn page_size(self) -> u64 {
+    pub(crate) fn page_size(&self) -> u64 {
         1u64 << self.page_log2
     }
 
     #[inline]
-    pub(crate) fn page_mask(self) -> i32 {
+    pub(crate) fn page_mask(&self) -> i32 {
         ((1u32 << self.page_log2) - 1) as i32
     }
 
     #[inline]
-    pub(crate) fn addr_mask(self) -> i32 {
+    pub(crate) fn addr_mask(&self) -> i32 {
         softmmu_pte_addr_mask(self.page_log2) as i32
     }
+
+    fn push_helper(&mut self, ti: u32, body: Vec<u8>) -> u32 {
+        let widx = self.base_widx + self.bodies.len() as u32;
+        self.type_idx.push(ti);
+        self.bodies.push(body);
+        widx
+    }
+
+    pub(crate) fn fault(&mut self) -> u32 {
+        if let Some(w) = self.fault_slot {
+            return w;
+        }
+        let w = self.push_helper(self.ti_fault, emit_softmmu_fault_body());
+        self.fault_slot = Some(w);
+        w
+    }
+
+    pub(crate) fn load_split(&mut self) -> u32 {
+        if let Some(w) = self.load_split_slot {
+            return w;
+        }
+        let fault = self.fault();
+        let w = self.push_helper(
+            self.ti_load_split,
+            emit_softmmu_load_split_body(self.page_log2, fault),
+        );
+        self.load_split_slot = Some(w);
+        w
+    }
+
+    pub(crate) fn store_split(&mut self) -> u32 {
+        if let Some(w) = self.store_split_slot {
+            return w;
+        }
+        let fault = self.fault();
+        let w = self.push_helper(
+            self.ti_store_split,
+            emit_softmmu_store_split_body(self.page_log2, fault),
+        );
+        self.store_split_slot = Some(w);
+        w
+    }
+
+    pub(crate) fn memfill(&mut self) -> u32 {
+        if let Some(w) = self.memfill_slot {
+            return w;
+        }
+        let fault = self.fault();
+        let w = self.push_helper(
+            self.ti_memfill,
+            emit_softmmu_memfill_body(self.page_log2, fault),
+        );
+        self.memfill_slot = Some(w);
+        w
+    }
+
+    pub(crate) fn memcopy(&mut self) -> u32 {
+        if let Some(w) = self.memcopy_slot {
+            return w;
+        }
+        let fault = self.fault();
+        let w = self.push_helper(
+            self.ti_memcopy,
+            emit_softmmu_memcopy_body(self.page_log2, fault),
+        );
+        self.memcopy_slot = Some(w);
+        w
+    }
+
+    pub(crate) fn scalar_load(&mut self, width: u64, aligned: bool) -> u32 {
+        let aligned = width == 1 || aligned || self.assume_aligned;
+        let wi = match width {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            _ => unreachable!("invalid scalar width"),
+        };
+        let slot = wi * 2 + usize::from(aligned);
+        if let Some(w) = self.scalar_ld[slot] {
+            return w;
+        }
+        let fault = self.fault();
+        let load_split = if aligned { 0 } else { self.load_split() };
+        let (ti, opcode) = match width {
+            1 => (self.ti_ld32, 0x2d), // i32.load8_u
+            2 => (self.ti_ld32, 0x2f), // i32.load16_u
+            4 => (self.ti_ld32, 0x28), // i32.load
+            8 => (self.ti_ld64, 0x29), // i64.load
+            _ => unreachable!(),
+        };
+        let body = emit_softmmu_scalar_load_body(
+            self.page_log2,
+            width,
+            opcode,
+            load_split,
+            fault,
+            aligned,
+        );
+        let w = self.push_helper(ti, body);
+        self.scalar_ld[slot] = Some(w);
+        w
+    }
+
+    pub(crate) fn scalar_store(&mut self, width: u64, aligned: bool) -> u32 {
+        let aligned = width == 1 || aligned || self.assume_aligned;
+        let wi = match width {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            _ => unreachable!("invalid scalar width"),
+        };
+        let slot = wi * 2 + usize::from(aligned);
+        if let Some(w) = self.scalar_st[slot] {
+            return w;
+        }
+        let fault = self.fault();
+        let store_split = if aligned { 0 } else { self.store_split() };
+        let (ti, opcode) = match width {
+            1 => (self.ti_st32, 0x3a), // i32.store8
+            2 => (self.ti_st32, 0x3b), // i32.store16
+            4 => (self.ti_st32, 0x36), // i32.store
+            8 => (self.ti_st64, 0x37), // i64.store
+            _ => unreachable!(),
+        };
+        let body = emit_softmmu_scalar_store_body(
+            self.page_log2,
+            width,
+            opcode,
+            store_split,
+            fault,
+            aligned,
+        );
+        let w = self.push_helper(ti, body);
+        self.scalar_st[slot] = Some(w);
+        w
+    }
+
+    pub(crate) fn into_parts(self) -> (Vec<u32>, Vec<Vec<u8>>) {
+        (self.type_idx, self.bodies)
+    }
+}
+
+fn emit_softmmu_fault_body() -> Vec<u8> {
+    // Params: 0 = env(i32), 1 = ea(i64) -> ()
+    let mut body = Vec::new();
+    uleb(&mut body, 0); // 0 local groups
+    push_u32_local_get(&mut body, 0);
+    push_u32_local_get(&mut body, 1);
+    body.push(0x37); // i64.store
+    uleb(&mut body, 3);
+    uleb(&mut body, ENV_FAULT_OFF as u64);
+    emit_trap(&mut body, TRAP_MEMORY_FAULT);
+    body.push(OP_END);
+    body
+}
+
+#[inline]
+fn emit_call_softmmu_fault(body: &mut Vec<u8>, env_local: u32, addr_local: u32, fault_widx: u32) {
+    push_u32_local_get(body, env_local);
+    push_u32_local_get(body, addr_local);
+    body.push(OP_CALL);
+    uleb(body, fault_widx as u64);
+    body.push(0x00); // unreachable
 }
 
 fn intern_type(types: &mut Vec<(Vec<u8>, Vec<u8>)>, key: (Vec<u8>, Vec<u8>)) -> u32 {
@@ -131,47 +350,6 @@ fn intern_type(types: &mut Vec<(Vec<u8>, Vec<u8>)>, key: (Vec<u8>, Vec<u8>)) -> 
             types.push(key);
             (types.len() - 1) as u32
         }
-    }
-}
-
-/// Append the 4 SoftMMU helper functions to `extra_type_idx` / `extra_bodies` and return their
-/// assigned wasm function indices.
-pub(crate) fn append_softmmu_helpers(
-    types: &mut Vec<(Vec<u8>, Vec<u8>)>,
-    extra_type_idx: &mut Vec<u32>,
-    extra_bodies: &mut Vec<Vec<u8>>,
-    next_widx: u32,
-    page_log2: u8,
-    assume_aligned: bool,
-) -> SoftMmuHelpers {
-    debug_assert!((12..=16).contains(&page_log2));
-    // 0: load_split(env: i32, ea: i64, width: i32) -> (i64)
-    let ti_load = intern_type(types, (vec![0x7f, 0x7e, 0x7f], vec![0x7e]));
-    extra_type_idx.push(ti_load);
-    extra_bodies.push(emit_softmmu_load_split_body(page_log2));
-
-    // 1: store_split(env: i32, ea: i64, val: i64, width: i32) -> ()
-    let ti_store = intern_type(types, (vec![0x7f, 0x7e, 0x7e, 0x7f], vec![]));
-    extra_type_idx.push(ti_store);
-    extra_bodies.push(emit_softmmu_store_split_body(page_log2));
-
-    // 2: memfill(env: i32, dst: i64, val: i32, len: i64) -> ()
-    let ti_fill = intern_type(types, (vec![0x7f, 0x7e, 0x7f, 0x7e], vec![]));
-    extra_type_idx.push(ti_fill);
-    extra_bodies.push(emit_softmmu_memfill_body(page_log2));
-
-    // 3: memcopy(env: i32, dst: i64, src: i64, len: i64) -> ()
-    let ti_copy = intern_type(types, (vec![0x7f, 0x7e, 0x7e, 0x7e], vec![]));
-    extra_type_idx.push(ti_copy);
-    extra_bodies.push(emit_softmmu_memcopy_body(page_log2));
-
-    SoftMmuHelpers {
-        load_split: next_widx,
-        store_split: next_widx + 1,
-        memfill: next_widx + 2,
-        memcopy: next_widx + 3,
-        page_log2,
-        assume_aligned,
     }
 }
 
@@ -249,7 +427,7 @@ pub(crate) fn emit_softmmu_translate_prefix(
     width: u64,
     align: bool,
     write: bool,
-    helpers: SoftMmuHelpers,
+    helpers: &SoftMmuPool,
 ) {
     // 1. ea = addr + offset
     code.push(OP_LOCAL_GET);
@@ -368,7 +546,7 @@ pub(crate) fn emit_softmmu_translate_prefix(
 
 /// Push the confined physical linear-memory address `(pte_l & addr_mask) | off_l` (`i32`).
 #[inline]
-pub(crate) fn emit_softmmu_paddr(cx: &FnCtx, code: &mut Vec<u8>, helpers: SoftMmuHelpers) {
+pub(crate) fn emit_softmmu_paddr(cx: &FnCtx, code: &mut Vec<u8>, helpers: &SoftMmuPool) {
     code.push(OP_LOCAL_GET);
     uleb(code, cx.pte_l as u64);
     code.push(OP_I32_CONST);
@@ -379,7 +557,40 @@ pub(crate) fn emit_softmmu_paddr(cx: &FnCtx, code: &mut Vec<u8>, helpers: SoftMm
     code.push(0x72); // i32.or
 }
 
+/// Compute `ea = addr + offset` when `offset != 0`, trapping via the caller's fault block with
+/// `ENV_FAULT_OFF = ea` on `u64` wrap, and push `(env, ea)` onto the wasm stack.
+#[inline]
+fn emit_scalar_env_ea(cx: &FnCtx, code: &mut Vec<u8>, addr_local: u32, offset: u64) {
+    if offset == 0 {
+        code.push(OP_LOCAL_GET);
+        uleb(code, 1); // env
+        code.push(OP_LOCAL_GET);
+        uleb(code, addr_local as u64);
+    } else {
+        code.push(OP_LOCAL_GET);
+        uleb(code, addr_local as u64);
+        code.push(OP_I64_CONST);
+        sleb64(code, offset as i64);
+        code.push(0x7c); // i64.add
+        code.push(OP_LOCAL_TEE);
+        uleb(code, cx.ea_l as u64);
+        code.push(OP_LOCAL_GET);
+        uleb(code, addr_local as u64);
+        code.push(0x54); // i64.lt_u
+        emit_trap_if(cx, code);
+        code.push(OP_LOCAL_GET);
+        uleb(code, 1); // env
+        code.push(OP_LOCAL_GET);
+        uleb(code, cx.ea_l as u64);
+    }
+}
+
 /// Emit a complete SoftMMU scalar `Inst::Load`, pushing the loaded value onto the wasm stack.
+///
+/// `#3534`: delegates translation, bounds/PTE/permission checks, and cross-page splitting to the
+/// compact module-internal `$softmmu_ld_{8,16,32,64}` helpers (~7–18 B per access instead of
+/// ~110–140 B inline), keeping emitted wasm ~5–8× smaller while preserving exact `#3446`
+/// confinement and `ENV_FAULT_OFF` semantics.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_softmmu_load(
     cx: &mut FnCtx,
@@ -388,54 +599,53 @@ pub(crate) fn emit_softmmu_load(
     addr_local: u32,
     offset: u64,
     provably_aligned: bool,
-    helpers: SoftMmuHelpers,
+    helpers: &mut SoftMmuPool,
 ) -> Result<(), Error> {
-    let (opcode, width, res_ty) = load_op(op)?;
-    emit_softmmu_translate_prefix(cx, code, addr_local, offset, width, false, false, helpers);
-    if width == 1 || provably_aligned || helpers.assume_aligned {
-        emit_softmmu_paddr(cx, code, helpers);
-        code.extend_from_slice(&[opcode, 0x00, 0x00]);
-        return Ok(());
-    }
-    // Cold page-crossing branch (`off > page_size - width`): calls shared `$softmmu_load_split`.
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.off_l as u64);
-    code.push(OP_I32_CONST);
-    sleb32(code, (helpers.page_size() - width) as i32);
-    code.push(0x4b); // i32.gt_u
-    code.push(OP_IF);
-    code.push(valtype_byte(res_ty)?);
-    cx.depth += 1;
-    // Cold arm: call $load_split(env, ea, width) -> i64, then narrow/extend/reinterpret.
-    code.push(OP_LOCAL_GET);
-    uleb(code, 1); // env
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.ea_l as u64);
-    code.push(OP_I32_CONST);
-    sleb32(code, width as i32);
+    emit_scalar_env_ea(cx, code, addr_local, offset);
+    let width = match op {
+        temen_ir::LoadOp::I32_8U
+        | temen_ir::LoadOp::I32_8S
+        | temen_ir::LoadOp::I64_8U
+        | temen_ir::LoadOp::I64_8S => 1,
+        temen_ir::LoadOp::I32_16U
+        | temen_ir::LoadOp::I32_16S
+        | temen_ir::LoadOp::I64_16U
+        | temen_ir::LoadOp::I64_16S => 2,
+        temen_ir::LoadOp::I32
+        | temen_ir::LoadOp::I64_32U
+        | temen_ir::LoadOp::I64_32S
+        | temen_ir::LoadOp::F32 => 4,
+        temen_ir::LoadOp::I64 | temen_ir::LoadOp::F64 => 8,
+        temen_ir::LoadOp::V128 => {
+            return Err(Error::Unsupported("v128 load in scalar softmmu helper"));
+        }
+    };
+    let helper = helpers.scalar_load(width, provably_aligned);
     code.push(OP_CALL);
-    uleb(code, helpers.load_split as u64);
+    uleb(code, helper as u64);
     match op {
-        temen_ir::LoadOp::I64 | temen_ir::LoadOp::I64_16U | temen_ir::LoadOp::I64_32U => {}
-        temen_ir::LoadOp::I64_16S => code.push(0xc3), // i64.extend16_s
-        temen_ir::LoadOp::I64_32S => code.push(0xc4), // i64.extend32_s
-        temen_ir::LoadOp::I32 | temen_ir::LoadOp::I32_16U => code.push(0xa7), // i32.wrap_i64
-        temen_ir::LoadOp::I32_16S => {
-            code.push(0xa7); // i32.wrap_i64
+        temen_ir::LoadOp::I32_8U
+        | temen_ir::LoadOp::I32_16U
+        | temen_ir::LoadOp::I32
+        | temen_ir::LoadOp::I64 => {}
+        temen_ir::LoadOp::I32_8S => code.push(0xc0), // i32.extend8_s
+        temen_ir::LoadOp::I32_16S => code.push(0xc1), // i32.extend16_s
+        temen_ir::LoadOp::I64_8U | temen_ir::LoadOp::I64_16U | temen_ir::LoadOp::I64_32U => {
+            code.push(0xad); // i64.extend_i32_u
+        }
+        temen_ir::LoadOp::I64_8S => {
+            code.push(0xc0); // i32.extend8_s
+            code.push(0xac); // i64.extend_i32_s
+        }
+        temen_ir::LoadOp::I64_16S => {
             code.push(0xc1); // i32.extend16_s
+            code.push(0xac); // i64.extend_i32_s
         }
-        temen_ir::LoadOp::F32 => {
-            code.push(0xa7); // i32.wrap_i64
-            code.push(0xbe); // f32.reinterpret_i32
-        }
-        temen_ir::LoadOp::F64 => code.push(0xbf), // f64.reinterpret_i64
-        _ => unreachable!("width==1 handled above"),
+        temen_ir::LoadOp::I64_32S => code.push(0xac), // i64.extend_i32_s
+        temen_ir::LoadOp::F32 => code.push(0xbe),     // f32.reinterpret_i32
+        temen_ir::LoadOp::F64 => code.push(0xbf),     // f64.reinterpret_i64
+        temen_ir::LoadOp::V128 => unreachable!(),
     }
-    code.push(OP_ELSE);
-    emit_softmmu_paddr(cx, code, helpers);
-    code.extend_from_slice(&[opcode, 0x00, 0x00]);
-    code.push(OP_END);
-    cx.depth -= 1;
     Ok(())
 }
 
@@ -449,54 +659,249 @@ pub(crate) fn emit_softmmu_store(
     val_local: u32,
     offset: u64,
     provably_aligned: bool,
-    helpers: SoftMmuHelpers,
+    helpers: &mut SoftMmuPool,
 ) -> Result<(), Error> {
-    let (opcode, width) = store_op(op)?;
-    emit_softmmu_translate_prefix(cx, code, addr_local, offset, width, false, true, helpers);
-    if width == 1 || provably_aligned || helpers.assume_aligned {
-        emit_softmmu_paddr(cx, code, helpers);
-        code.push(OP_LOCAL_GET);
-        uleb(code, val_local as u64);
-        code.extend_from_slice(&[opcode, 0x00, 0x00]);
-        return Ok(());
-    }
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.off_l as u64);
-    code.push(OP_I32_CONST);
-    sleb32(code, (helpers.page_size() - width) as i32);
-    code.push(0x4b); // i32.gt_u
-    code.push(OP_IF);
-    code.push(BLOCKTYPE_VOID);
-    cx.depth += 1;
-    // Cold arm: call $store_split(env, ea, val64, width).
-    code.push(OP_LOCAL_GET);
-    uleb(code, 1); // env
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.ea_l as u64);
+    emit_scalar_env_ea(cx, code, addr_local, offset);
     code.push(OP_LOCAL_GET);
     uleb(code, val_local as u64);
-    match op {
-        temen_ir::StoreOp::I64 | temen_ir::StoreOp::I64_16 | temen_ir::StoreOp::I64_32 => {}
-        temen_ir::StoreOp::I32 | temen_ir::StoreOp::I32_16 => code.push(0xad), // i64.extend_i32_u
+    let width = match op {
+        temen_ir::StoreOp::I32_8 => 1,
+        temen_ir::StoreOp::I32_16 => 2,
+        temen_ir::StoreOp::I32 => 4,
+        temen_ir::StoreOp::I64_8 => {
+            code.push(0xa7); // i32.wrap_i64
+            1
+        }
+        temen_ir::StoreOp::I64_16 => {
+            code.push(0xa7); // i32.wrap_i64
+            2
+        }
+        temen_ir::StoreOp::I64_32 => {
+            code.push(0xa7); // i32.wrap_i64
+            4
+        }
+        temen_ir::StoreOp::I64 => 8,
         temen_ir::StoreOp::F32 => {
             code.push(0xbc); // i32.reinterpret_f32
-            code.push(0xad); // i64.extend_i32_u
+            4
         }
-        temen_ir::StoreOp::F64 => code.push(0xbd), // i64.reinterpret_f64
-        _ => unreachable!("width==1 handled above"),
-    }
-    code.push(OP_I32_CONST);
-    sleb32(code, width as i32);
+        temen_ir::StoreOp::F64 => {
+            code.push(0xbd); // i64.reinterpret_f64
+            8
+        }
+        temen_ir::StoreOp::V128 => {
+            return Err(Error::Unsupported("v128 store in scalar softmmu helper"));
+        }
+    };
+    let helper = helpers.scalar_store(width, provably_aligned);
     code.push(OP_CALL);
-    uleb(code, helpers.store_split as u64);
-    code.push(OP_ELSE);
-    emit_softmmu_paddr(cx, code, helpers);
-    code.push(OP_LOCAL_GET);
-    uleb(code, val_local as u64);
-    code.extend_from_slice(&[opcode, 0x00, 0x00]);
-    code.push(OP_END);
-    cx.depth -= 1;
+    uleb(code, helper as u64);
     Ok(())
+}
+
+/// Emit compact scalar SoftMMU load helper `(env: i32, ea: i64) -> (i32 | i64)` (`#3534`).
+fn emit_softmmu_scalar_load_body(
+    page_log2: u8,
+    width: u64,
+    load_opcode: u8,
+    load_split_widx: u32,
+    fault_widx: u32,
+    aligned: bool,
+) -> Vec<u8> {
+    let page_size = 1u64 << page_log2;
+    let page_mask = (page_size - 1) as i32;
+    let addr_mask = softmmu_pte_addr_mask(page_log2) as i32;
+    const ENV: u32 = 0;
+    const EA: u32 = 1;
+    const VA_LIM: u32 = 2;
+    const EA32: u32 = 3;
+    const PTE: u32 = 4;
+    const OFF: u32 = 5;
+
+    let mut body = Vec::new();
+    uleb(&mut body, 2); // 2 local groups
+    uleb(&mut body, 1);
+    body.push(0x7e); // i64: va_lim
+    uleb(&mut body, 3);
+    body.push(0x7f); // i32: ea32, pte, off
+
+    body.push(OP_BLOCK);
+    body.push(BLOCKTYPE_VOID); // label 0 = $fault
+
+    body.push(OP_GLOBAL_GET);
+    uleb(&mut body, MAPPED_GLOBAL_IDX as u64);
+    push_u32_local_set(&mut body, VA_LIM);
+    push_u32_local_get(&mut body, EA);
+    push_u32_local_get(&mut body, VA_LIM);
+    body.push(0x5a); // i64.ge_u
+    body.push(OP_BR_IF);
+    uleb(&mut body, 0);
+
+    if width > 1 {
+        push_u32_local_get(&mut body, VA_LIM);
+        push_u32_local_get(&mut body, EA);
+        body.push(0x7d); // i64.sub
+        body.push(OP_I64_CONST);
+        sleb64(&mut body, width as i64);
+        body.push(0x54); // i64.lt_u
+        body.push(OP_BR_IF);
+        uleb(&mut body, 0);
+    }
+
+    push_u32_local_get(&mut body, EA);
+    body.push(0xa7); // i32.wrap_i64
+    push_u32_local_tee(&mut body, EA32);
+    push_i32_const(&mut body, page_log2 as i32);
+    body.push(0x76); // i32.shr_u
+    push_i32_const(&mut body, 2);
+    body.push(0x74); // i32.shl
+    body.push(OP_GLOBAL_GET);
+    uleb(&mut body, PAGESTATE_GLOBAL_IDX as u64);
+    body.push(0x6a); // i32.add
+    body.extend_from_slice(&[0x28, 0x02, 0x00]); // i32.load align=4 offset=0
+    push_u32_local_tee(&mut body, PTE);
+    body.push(0x45); // i32.eqz
+    body.push(OP_BR_IF);
+    uleb(&mut body, 0);
+
+    push_u32_local_get(&mut body, EA32);
+    push_i32_const(&mut body, page_mask);
+    body.push(0x71); // i32.and
+    if width > 1 && !aligned {
+        push_u32_local_tee(&mut body, OFF);
+        push_i32_const(&mut body, (page_size - width) as i32);
+        body.push(0x4b); // i32.gt_u
+        body.push(OP_IF);
+        body.push(BLOCKTYPE_VOID);
+        push_u32_local_get(&mut body, ENV);
+        push_u32_local_get(&mut body, EA);
+        push_i32_const(&mut body, width as i32);
+        body.push(OP_CALL);
+        uleb(&mut body, load_split_widx as u64);
+        if width < 8 {
+            body.push(0xa7); // i32.wrap_i64
+        }
+        body.push(0x0f); // return
+        body.push(OP_END);
+        push_u32_local_get(&mut body, OFF);
+    }
+
+    push_u32_local_get(&mut body, PTE);
+    push_i32_const(&mut body, addr_mask);
+    body.push(0x71); // i32.and
+    body.push(0x72); // i32.or
+    body.extend_from_slice(&[load_opcode, 0x00, 0x00]);
+    body.push(0x0f); // return
+
+    body.push(OP_END); // end $fault
+    emit_call_softmmu_fault(&mut body, ENV, EA, fault_widx);
+    body.push(OP_END);
+    body
+}
+
+/// Emit compact scalar SoftMMU store helper `(env: i32, ea: i64, val: i32 | i64) -> ()` (`#3534`).
+fn emit_softmmu_scalar_store_body(
+    page_log2: u8,
+    width: u64,
+    store_opcode: u8,
+    store_split_widx: u32,
+    fault_widx: u32,
+    aligned: bool,
+) -> Vec<u8> {
+    let page_size = 1u64 << page_log2;
+    let page_mask = (page_size - 1) as i32;
+    let addr_mask = softmmu_pte_addr_mask(page_log2) as i32;
+    const ENV: u32 = 0;
+    const EA: u32 = 1;
+    const VAL: u32 = 2;
+    const VA_LIM: u32 = 3;
+    const EA32: u32 = 4;
+    const PTE: u32 = 5;
+    const OFF: u32 = 6;
+
+    let mut body = Vec::new();
+    uleb(&mut body, 2); // 2 local groups
+    uleb(&mut body, 1);
+    body.push(0x7e); // i64: va_lim
+    uleb(&mut body, 3);
+    body.push(0x7f); // i32: ea32, pte, off
+
+    body.push(OP_BLOCK);
+    body.push(BLOCKTYPE_VOID); // label 0 = $fault
+
+    body.push(OP_GLOBAL_GET);
+    uleb(&mut body, MAPPED_GLOBAL_IDX as u64);
+    push_u32_local_set(&mut body, VA_LIM);
+    push_u32_local_get(&mut body, EA);
+    push_u32_local_get(&mut body, VA_LIM);
+    body.push(0x5a); // i64.ge_u
+    body.push(OP_BR_IF);
+    uleb(&mut body, 0);
+
+    if width > 1 {
+        push_u32_local_get(&mut body, VA_LIM);
+        push_u32_local_get(&mut body, EA);
+        body.push(0x7d); // i64.sub
+        body.push(OP_I64_CONST);
+        sleb64(&mut body, width as i64);
+        body.push(0x54); // i64.lt_u
+        body.push(OP_BR_IF);
+        uleb(&mut body, 0);
+    }
+
+    push_u32_local_get(&mut body, EA);
+    body.push(0xa7); // i32.wrap_i64
+    push_u32_local_tee(&mut body, EA32);
+    push_i32_const(&mut body, page_log2 as i32);
+    body.push(0x76); // i32.shr_u
+    push_i32_const(&mut body, 2);
+    body.push(0x74); // i32.shl
+    body.push(OP_GLOBAL_GET);
+    uleb(&mut body, PAGESTATE_GLOBAL_IDX as u64);
+    body.push(0x6a); // i32.add
+    body.extend_from_slice(&[0x28, 0x02, 0x00]); // i32.load align=4 offset=0
+    push_u32_local_tee(&mut body, PTE);
+    push_i32_const(&mut body, SOFTMMU_PTE_WRITE as i32);
+    body.push(0x71); // i32.and
+    body.push(0x45); // i32.eqz
+    body.push(OP_BR_IF);
+    uleb(&mut body, 0);
+
+    push_u32_local_get(&mut body, EA32);
+    push_i32_const(&mut body, page_mask);
+    body.push(0x71); // i32.and
+    if width > 1 && !aligned {
+        push_u32_local_tee(&mut body, OFF);
+        push_i32_const(&mut body, (page_size - width) as i32);
+        body.push(0x4b); // i32.gt_u
+        body.push(OP_IF);
+        body.push(BLOCKTYPE_VOID);
+        push_u32_local_get(&mut body, ENV);
+        push_u32_local_get(&mut body, EA);
+        push_u32_local_get(&mut body, VAL);
+        if width < 8 {
+            body.push(0xad); // i64.extend_i32_u
+        }
+        push_i32_const(&mut body, width as i32);
+        body.push(OP_CALL);
+        uleb(&mut body, store_split_widx as u64);
+        body.push(0x0f); // return
+        body.push(OP_END);
+        push_u32_local_get(&mut body, OFF);
+    }
+
+    push_u32_local_get(&mut body, PTE);
+    push_i32_const(&mut body, addr_mask);
+    body.push(0x71); // i32.and
+    body.push(0x72); // i32.or
+    push_u32_local_get(&mut body, VAL);
+    body.extend_from_slice(&[store_opcode, 0x00, 0x00]);
+    body.push(0x0f); // return
+
+    body.push(OP_END); // end $fault
+    emit_call_softmmu_fault(&mut body, ENV, EA, fault_widx);
+    body.push(OP_END);
+    body
 }
 
 /// Verify permission on the second page (`vpn + 1`) of a page-straddling access inside the caller's
@@ -510,7 +915,7 @@ fn emit_softmmu_check_next_page_pte(
     cx: &FnCtx,
     code: &mut Vec<u8>,
     write: bool,
-    helpers: SoftMmuHelpers,
+    helpers: &SoftMmuPool,
 ) {
     code.push(OP_LOCAL_GET);
     uleb(code, cx.ea32_l as u64);
@@ -545,7 +950,7 @@ pub(crate) fn emit_softmmu_v128_load(
     addr_local: u32,
     offset: u64,
     provably_aligned: bool,
-    helpers: SoftMmuHelpers,
+    helpers: &mut SoftMmuPool,
 ) {
     emit_softmmu_translate_prefix(cx, code, addr_local, offset, 16, false, false, helpers);
     if provably_aligned || helpers.assume_aligned {
@@ -554,6 +959,7 @@ pub(crate) fn emit_softmmu_v128_load(
         code.extend_from_slice(&[0x00, 0x00]);
         return;
     }
+    let load_split = helpers.load_split();
     code.push(OP_LOCAL_GET);
     uleb(code, cx.off_l as u64);
     code.push(OP_I32_CONST);
@@ -573,7 +979,7 @@ pub(crate) fn emit_softmmu_v128_load(
     code.push(OP_I32_CONST);
     sleb32(code, 8);
     code.push(OP_CALL);
-    uleb(code, helpers.load_split as u64);
+    uleb(code, load_split as u64);
     emit_simd(code, 18); // i64x2.splat
     code.push(OP_LOCAL_GET);
     uleb(code, 1);
@@ -585,7 +991,7 @@ pub(crate) fn emit_softmmu_v128_load(
     code.push(OP_I32_CONST);
     sleb32(code, 8);
     code.push(OP_CALL);
-    uleb(code, helpers.load_split as u64);
+    uleb(code, load_split as u64);
     emit_simd(code, 30); // i64x2.replace_lane
     code.push(1);
     code.push(OP_ELSE);
@@ -604,7 +1010,7 @@ pub(crate) fn emit_softmmu_v128_store(
     val_local: u32,
     offset: u64,
     provably_aligned: bool,
-    helpers: SoftMmuHelpers,
+    helpers: &mut SoftMmuPool,
 ) {
     emit_softmmu_translate_prefix(cx, code, addr_local, offset, 16, false, true, helpers);
     if provably_aligned || helpers.assume_aligned {
@@ -615,6 +1021,7 @@ pub(crate) fn emit_softmmu_v128_store(
         code.extend_from_slice(&[0x00, 0x00]);
         return;
     }
+    let store_split = helpers.store_split();
     code.push(OP_LOCAL_GET);
     uleb(code, cx.off_l as u64);
     code.push(OP_I32_CONST);
@@ -639,7 +1046,7 @@ pub(crate) fn emit_softmmu_v128_store(
     code.push(OP_I32_CONST);
     sleb32(code, 8);
     code.push(OP_CALL);
-    uleb(code, helpers.store_split as u64);
+    uleb(code, store_split as u64);
 
     code.push(OP_LOCAL_GET);
     uleb(code, 1);
@@ -652,7 +1059,7 @@ pub(crate) fn emit_softmmu_v128_store(
     code.push(OP_I32_CONST);
     sleb32(code, 8);
     code.push(OP_CALL);
-    uleb(code, helpers.store_split as u64);
+    uleb(code, store_split as u64);
     code.push(OP_ELSE);
     emit_softmmu_paddr(cx, code, helpers);
     code.push(OP_LOCAL_GET);
@@ -692,7 +1099,7 @@ fn push_i64_const(c: &mut Vec<u8>, v: i64) {
 ///
 /// Works for any access width `1..=8` (both page-crossing and intra-page, so `V128Load` can call
 /// it for `ea` and `ea + 8`). Traps `MemoryFault` with `ENV_FAULT_OFF = ea` on OOB or `PROT_NONE`.
-fn emit_softmmu_load_split_body(page_log2: u8) -> Vec<u8> {
+fn emit_softmmu_load_split_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
     let page_size = 1i32 << page_log2;
     let page_mask = page_size - 1;
     let addr_mask = softmmu_pte_addr_mask(page_log2) as i32;
@@ -865,18 +1272,13 @@ fn emit_softmmu_load_split_body(page_log2: u8) -> Vec<u8> {
     body.push(0x0f); // return
 
     body.push(OP_END); // end $fault
-    push_u32_local_get(&mut body, ENV);
-    push_u32_local_get(&mut body, EA);
-    body.push(0x37); // i64.store
-    uleb(&mut body, 3);
-    uleb(&mut body, ENV_FAULT_OFF as u64);
-    emit_trap(&mut body, TRAP_MEMORY_FAULT);
+    emit_call_softmmu_fault(&mut body, ENV, EA, fault_widx);
     body.push(OP_END);
     body
 }
 
 /// Emit `$softmmu_store_split(env: i32, ea: i64, val: i64, width: i32) -> ()`.
-fn emit_softmmu_store_split_body(page_log2: u8) -> Vec<u8> {
+fn emit_softmmu_store_split_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
     let page_size = 1i32 << page_log2;
     let page_mask = page_size - 1;
     let addr_mask = softmmu_pte_addr_mask(page_log2) as i32;
@@ -1043,12 +1445,7 @@ fn emit_softmmu_store_split_body(page_log2: u8) -> Vec<u8> {
     body.push(0x0f); // return
 
     body.push(OP_END); // end $fault
-    push_u32_local_get(&mut body, ENV);
-    push_u32_local_get(&mut body, EA);
-    body.push(0x37);
-    uleb(&mut body, 3);
-    uleb(&mut body, ENV_FAULT_OFF as u64);
-    emit_trap(&mut body, TRAP_MEMORY_FAULT);
+    emit_call_softmmu_fault(&mut body, ENV, EA, fault_widx);
     body.push(OP_END);
     body
 }
@@ -1057,7 +1454,7 @@ fn emit_softmmu_store_split_body(page_log2: u8) -> Vec<u8> {
 ///
 /// Validates bounds + write permission on every touched 64 KiB page before mutating any byte, then
 /// fills up to 64 KiB per iteration using native wasm `memory.fill`.
-fn emit_softmmu_memfill_body(page_log2: u8) -> Vec<u8> {
+fn emit_softmmu_memfill_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
     let page_size = 1i32 << page_log2;
     let page_mask = page_size - 1;
     let addr_mask = softmmu_pte_addr_mask(page_log2) as i32;
@@ -1231,12 +1628,7 @@ fn emit_softmmu_memfill_body(page_log2: u8) -> Vec<u8> {
     body.push(0x0f); // return
 
     body.push(OP_END); // $fault
-    push_u32_local_get(&mut body, ENV);
-    push_u32_local_get(&mut body, DST);
-    body.push(0x37);
-    uleb(&mut body, 3);
-    uleb(&mut body, ENV_FAULT_OFF as u64);
-    emit_trap(&mut body, TRAP_MEMORY_FAULT);
+    emit_call_softmmu_fault(&mut body, ENV, DST, fault_widx);
     body.push(OP_END);
     body
 }
@@ -1246,7 +1638,7 @@ fn emit_softmmu_memfill_body(page_log2: u8) -> Vec<u8> {
 /// Validates `src` (bounds + read perm) then `dst` (bounds + write perm) before mutating any byte,
 /// then copies page-chunk by page-chunk using native wasm `memory.copy` (handling backward overlap
 /// cleanly for `MemMove` too).
-fn emit_softmmu_memcopy_body(page_log2: u8) -> Vec<u8> {
+fn emit_softmmu_memcopy_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
     let page_size = 1i32 << page_log2;
     let page_mask = page_size - 1;
     let addr_mask = softmmu_pte_addr_mask(page_log2) as i32;
@@ -1609,12 +2001,7 @@ fn emit_softmmu_memcopy_body(page_log2: u8) -> Vec<u8> {
     body.push(0x0f); // return
 
     body.push(OP_END); // $fault
-    push_u32_local_get(&mut body, ENV);
-    push_u32_local_get(&mut body, FAULT_ADDR);
-    body.push(0x37);
-    uleb(&mut body, 3);
-    uleb(&mut body, ENV_FAULT_OFF as u64);
-    emit_trap(&mut body, TRAP_MEMORY_FAULT);
+    emit_call_softmmu_fault(&mut body, ENV, FAULT_ADDR, fault_widx);
     body.push(OP_END);
     body
 }

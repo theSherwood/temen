@@ -481,6 +481,7 @@ fn x2_corpus_fork_join_in_a_call_propagates_tierup_from_bounce() {
             root: ProgramEmit {
                 eligible: Arc::from([false, true, true]),
                 page_checked: false,
+                parks: false,
                 hot: temen_runtime::Hotness {
                     per_call: 0,
                     window: 0,
@@ -538,6 +539,7 @@ fn x2_corpus_tierup_and_jit_codegen_emitted_counts() {
                     Some(ProgramEmit {
                         eligible: Arc::from(eligible),
                         page_checked: want_paged,
+                        parks: false,
                         hot: temen_runtime::Hotness {
                             per_call: 0,
                             window: 0,
@@ -934,6 +936,7 @@ block 0 () {
             root: ProgramEmit {
                 eligible: Arc::from(emitted),
                 page_checked: false,
+                parks: false,
                 hot: temen_runtime::Hotness {
                     per_call: 0,
                     window: 0,
@@ -1088,6 +1091,7 @@ export 1 func "eval_run" 1
                 root: ProgramEmit {
                     eligible: Arc::from(emitted.clone()),
                     page_checked: true,
+                    parks: false,
                     hot: temen_runtime::Hotness {
                         per_call: 0,
                         window: 0,
@@ -1276,6 +1280,7 @@ block 2 (vpid: i64) {
                 emit.contains(&true).then(|| ProgramEmit {
                     eligible: emit.into(),
                     page_checked: false,
+                    parks: false,
                     hot: temen_runtime::Hotness {
                         per_call: 0,
                         window: 0,
@@ -1498,6 +1503,7 @@ block 0 () {{
                 root: ProgramEmit {
                     eligible: Arc::from([false, false, true]),
                     page_checked: true,
+                    parks: false,
                     hot: temen_runtime::Hotness::default(),
                 },
                 ..TierUpConfig::default()
@@ -1705,6 +1711,7 @@ block 0 () {
                     Some(ProgramEmit {
                         eligible: Arc::from(vec![true; offer.image.funcs.len()]),
                         page_checked: false,
+                        parks: false,
                         hot: temen_runtime::Hotness {
                             per_call: 0,
                             window: 0,
@@ -1900,6 +1907,7 @@ block 2 (vn0: i32, vt: i32) {
             root: ProgramEmit {
                 eligible: Arc::from(emitted),
                 page_checked: false,
+                parks: false,
                 hot: temen_runtime::Hotness {
                     per_call: 0,
                     window: 0,
@@ -2020,6 +2028,7 @@ block 3 (vout: i64) {
                 root: ProgramEmit {
                     eligible: eligible.clone().into(),
                     page_checked: false,
+                    parks: false,
                     hot: temen_runtime::Hotness {
                         per_call: 0,
                         window: 0,

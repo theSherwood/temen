@@ -4092,3 +4092,377 @@ fn nimonys_thread_tests_run_on_every_engine() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// #3063 — call-site aliasing size table (`gotcha(myseq, myseq[0])` across 8, 16, 24, 32, and 40
+/// bytes, plus a nested field path `f(o, o.xs[0])` and heap-owning 24-byte object):
+/// - Plain-data objects ≤ 24 bytes (8, 16, 24B) pass by value in nimony (`sizeof.typeIsBig` is
+///   `> 24`), and `temen-leng` copies by-value aggregate lvalue arguments into a caller scratch
+///   temp at the call site so growing `myseq` inside `gotcha` cannot corrupt or free `elem`
+///   (prints `42` on both Bytecode and Cranelift JIT).
+/// - Objects ≥ 32 bytes (32, 40B) and heap-owning objects (e.g. a 24B object containing a `string`)
+///   are refused at compile time by nimony's borrow checker.
+#[test]
+fn call_site_aliasing_size_table_3063() {
+    let Some(path) = toolchain_path() else {
+        eprintln!("SKIP: nimony toolchain not found (set NIMONY_BIN/NIM_BIN or install on PATH)");
+        return;
+    };
+    let Some(libc) = guest_libc() else {
+        eprintln!("SKIP: browser/web/assets/pg_libc.temeno absent");
+        return;
+    };
+
+    let by_val_cases = [
+        (
+            "8B",
+            "import std/syncio\n\
+             type T = object\n\
+             \x20 f0: uint64\n\
+             proc gotcha(s: var seq[T]; elem: T) =\n\
+             \x20 for i in 0 ..< 1000: s.add T()\n\
+             \x20 echo elem.f0\n\
+             var myseq = @[T(f0: 42)]\n\
+             gotcha(myseq, myseq[0])\n",
+        ),
+        (
+            "16B",
+            "import std/syncio\n\
+             type T = object\n\
+             \x20 f0, f1: uint64\n\
+             proc gotcha(s: var seq[T]; elem: T) =\n\
+             \x20 for i in 0 ..< 1000: s.add T()\n\
+             \x20 echo elem.f0\n\
+             var myseq = @[T(f0: 42, f1: 43)]\n\
+             gotcha(myseq, myseq[0])\n",
+        ),
+        (
+            "24B",
+            "import std/syncio\n\
+             type T = object\n\
+             \x20 f0, f1, f2: uint64\n\
+             proc gotcha(s: var seq[T]; elem: T) =\n\
+             \x20 for i in 0 ..< 1000: s.add T()\n\
+             \x20 echo elem.f0\n\
+             var myseq = @[T(f0: 42, f1: 43, f2: 44)]\n\
+             gotcha(myseq, myseq[0])\n",
+        ),
+        (
+            "24B_field_path",
+            "import std/syncio\n\
+             type\n\
+             \x20 T = object\n\
+             \x20   f0, f1, f2: uint64\n\
+             \x20 Outer = object\n\
+             \x20   xs: seq[T]\n\
+             proc f(o: var Outer; elem: T) =\n\
+             \x20 for i in 0 ..< 1000: o.xs.add T()\n\
+             \x20 echo elem.f0\n\
+             var o = Outer(xs: @[T(f0: 42, f1: 43, f2: 44)])\n\
+             f(o, o.xs[0])\n",
+        ),
+    ];
+
+    for (label, src) in by_val_cases {
+        let mods = compile_to_leng(&path, src);
+        let units: Vec<temen_leng::WholeModule> = mods
+            .iter()
+            .map(|(stem, src)| temen_leng::WholeModule { stem, src })
+            .collect();
+        let m = temen_leng::link_nim(
+            &units,
+            Edge::Caps,
+            Some(&libc),
+            &[],
+            temen_leng::Build::default(),
+        )
+        .unwrap_or_else(|e| panic!("{label}: link: {e}"));
+        temen_verify::verify_module(&m).unwrap_or_else(|e| panic!("{label}: verify: {e:?}"));
+        for engine in ENGINES {
+            let ran = run_on_edge(&m, Edge::Caps, &[], &[], engine)
+                .unwrap_or_else(|e| panic!("{label} on {engine:?}: {e}"));
+            assert_eq!(
+                String::from_utf8_lossy(&ran.stdout),
+                "42\n",
+                "{label} on {engine:?} must preserve by-value element across seq reallocation"
+            );
+        }
+    }
+
+    let refused_cases = [
+        (
+            "32B",
+            "import std/syncio\n\
+             type T = object\n\
+             \x20 f0, f1, f2, f3: uint64\n\
+             proc gotcha(s: var seq[T]; elem: T) =\n\
+             \x20 for i in 0 ..< 1000: s.add T()\n\
+             \x20 echo elem.f0\n\
+             var myseq = @[T(f0: 42, f1: 43, f2: 44, f3: 45)]\n\
+             gotcha(myseq, myseq[0])\n",
+        ),
+        (
+            "40B",
+            "import std/syncio\n\
+             type T = object\n\
+             \x20 f0, f1, f2, f3, f4: uint64\n\
+             proc gotcha(s: var seq[T]; elem: T) =\n\
+             \x20 for i in 0 ..< 1000: s.add T()\n\
+             \x20 echo elem.f0\n\
+             var myseq = @[T(f0: 42, f1: 43, f2: 44, f3: 45, f4: 46)]\n\
+             gotcha(myseq, myseq[0])\n",
+        ),
+        (
+            "24B_heap_owning",
+            "import std/syncio\n\
+             type T = object\n\
+             \x20 s: string\n\
+             \x20 f0: uint64\n\
+             proc gotcha(xs: var seq[T]; elem: T) =\n\
+             \x20 for i in 0 ..< 1000: xs.add T()\n\
+             \x20 echo elem.s\n\
+             var myseq = @[T(s: \"hello world long enough for heap\", f0: 42)]\n\
+             gotcha(myseq, myseq[0])\n",
+        ),
+    ];
+
+    for (label, src) in refused_cases {
+        let dir = std::env::temp_dir().join(format!(
+            "temen_nim_alias_refuse_{label}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mk tempdir");
+        std::fs::write(dir.join("prog.nim"), src).expect("write prog.nim");
+        let out = Command::new("nimony")
+            .args(["c", "--isMain", "prog.nim"])
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .output()
+            .expect("run nimony");
+        let _ = std::fs::remove_dir_all(&dir);
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success(),
+            "{label}: expected nimony to refuse aliasing call, but it compiled"
+        );
+        assert!(
+            combined.contains("mutable argument aliases with immutable parameter"),
+            "{label}: expected aliasing diagnostic, got:\n{combined}"
+        );
+    }
+}
+
+/// #3182 — `nimony t` forwards `{.link: "...temeno".}` libraries as trailing inputs to `temen-link`
+/// and forwards recognized `temen-link` flags from `{.passL.}` (filtering out C-linker flags like
+/// `-pthread`) plus CLI `--passL:` (after pragma flags so CLI overrides), while keeping compile-time
+/// evaluation helpers on the POSIX edge.
+#[test]
+#[cfg(unix)]
+fn nimony_t_links_temeno_and_edge_passl_3182() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(path) = toolchain_path() else {
+        eprintln!("SKIP: nimony toolchain not found (set NIMONY_BIN/NIM_BIN or install on PATH)");
+        return;
+    };
+    let Some(libc) = guest_libc() else {
+        eprintln!("SKIP: browser/web/assets/pg_libc.temeno absent");
+        return;
+    };
+
+    const LIB_IR: &str = "\
+import 0 \"stream_write\" (i64, i64) -> (i64)
+export 0 func \"lib_add42\" 0
+export 1 func \"lib_say\" 1
+
+func (i64, i64) -> (i64) {
+block 0 (v0: i64, v1: i64) {
+  v2 = i64.const 42
+  v3 = i64.add v1 v2
+  return v3
+  }
+}
+
+func (i64, i64, i64) -> (i64) {
+block 0 (v0: i64, v1: i64, v2: i64) {
+  v3 = call.import 0 (v1, v2)
+  return v3
+  }
+}";
+
+    let dir = std::env::temp_dir().join(format!("temen_nim_3182_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mk tempdir");
+
+    let lib_path = dir.join("mylib.temeno");
+    let lib_bytes =
+        temen_encode::encode_unit(&temen_text::parse_module(LIB_IR).expect("parse lib"));
+    std::fs::write(&lib_path, &lib_bytes).expect("write mylib.temeno");
+
+    // Stage a logging `temen-link` stub first on PATH: records every invocation's argv and touches
+    // the `-o:<path>` output so `nimony t` succeeds without needing an external `temen_link` binary.
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("mk bin_dir");
+    let log_path = dir.join("temen_link_args.log");
+    let stub = bin_dir.join("temen-link");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\n\
+             set -e\n\
+             printf '===CALL===\\n' >> '{}'\n\
+             out=''\n\
+             for a in \"$@\"; do\n\
+               printf '%s\\n' \"$a\" >> '{}'\n\
+               case \"$a\" in -o:*) out=\"${{a#-o:}}\" ;; esac\n\
+             done\n\
+             [ -n \"$out\" ] && : > \"$out\"\n",
+            log_path.display(),
+            log_path.display(),
+        ),
+    )
+    .expect("write stub temen-link");
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+
+    let src = format!(
+        "import std/syncio\n\
+         {{.link: \"{}\".}}\n\
+         {{.passL: \"--edge:caps -pthread\".}}\n\
+         const C = (block:\n\
+         \x20 var s = 0\n\
+         \x20 for i in 1..5: s += i\n\
+         \x20 s)\n\
+         proc lib_add42(x: int): int {{.importc: \"lib_add42\".}}\n\
+         proc lib_say(s: cstring; n: int): int {{.importc: \"lib_say\".}}\n\
+         discard lib_say(cstring(\"hi\\n\"), 3)\n\
+         echo lib_add42(C)\n",
+        lib_path.display()
+    );
+    std::fs::write(dir.join("app.nim"), src).expect("write app.nim");
+
+    let test_path = format!("{}:{path}", bin_dir.display());
+
+    // 1) Bare `nimony t --isMain app.nim`: picks up `{.link: "...temeno".}` and `{.passL: "--edge:caps".}`
+    //    while dropping `-pthread`.
+    let out = Command::new("nimony")
+        .args(["t", "--isMain", "app.nim"])
+        .current_dir(&dir)
+        .env("PATH", &test_path)
+        .output()
+        .expect("run nimony t");
+    assert!(
+        out.status.success(),
+        "nimony t failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = std::fs::read_to_string(&log_path).expect("read args log");
+    let calls: Vec<Vec<&str>> = logged
+        .split("===CALL===\n")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.lines().collect())
+        .collect();
+    assert_eq!(calls.len(), 1, "expected 1 temen-link call, got {calls:?}");
+    let args1 = &calls[0];
+    assert!(
+        args1.contains(&"--edge:caps"),
+        "expected --edge:caps in temen-link argv: {args1:?}"
+    );
+    assert!(
+        !args1.contains(&"-pthread"),
+        "C-linker flag -pthread must not be forwarded to temen-link: {args1:?}"
+    );
+    let lib_str = lib_path.to_string_lossy().into_owned();
+    assert!(
+        args1.iter().any(|a| *a == lib_str),
+        "expected linked .temeno `{lib_str}` in temen-link argv: {args1:?}"
+    );
+
+    // Run the real `temen_leng::link_command` with the EXACT argv `nimony t` emitted (+ `--libc:`)!
+    let libc_path = dir.join("libc.temeno");
+    std::fs::write(&libc_path, &libc).expect("write libc");
+    let libc_flag = format!("--libc:{}", libc_path.display());
+    let mut link_args: Vec<&str> = args1.clone();
+    link_args.push(&libc_flag);
+    let (pnames, psigs) = temen_posix::cap_vtable();
+    let mut linked_bytes: Option<Vec<u8>> = None;
+    let rc = temen_leng::link_command(
+        &link_args,
+        (&pnames, &psigs),
+        &mut |p| {
+            let full = if std::path::Path::new(p).is_absolute() {
+                std::path::PathBuf::from(p)
+            } else {
+                dir.join(p)
+            };
+            std::fs::read(full).ok()
+        },
+        &mut |_out, bytes| {
+            linked_bytes = Some(bytes.to_vec());
+            true
+        },
+    );
+    assert_eq!(
+        rc, 0,
+        "link_command failed on nimony t's argv: {link_args:?}"
+    );
+    let m =
+        temen_encode::decode_module(&linked_bytes.expect("linked output")).expect("decode .temen");
+    temen_verify::verify_module(&m).expect("verify .temen");
+    let mut manifest: Vec<&str> = m.imports.iter().map(|i| i.name.as_str()).collect();
+    manifest.sort();
+    assert_eq!(
+        manifest,
+        CAPS_MANIFEST.to_vec(),
+        "linked module must use the capability edge, not POSIX"
+    );
+    for engine in ENGINES {
+        let ran = run_on_edge(&m, Edge::Caps, &[], &[], engine)
+            .unwrap_or_else(|e| panic!("run on {engine:?}: {e}"));
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            "hi\n57\n",
+            "CTFE 15 + lib_add42 = 57 on {engine:?}"
+        );
+    }
+
+    // 2) CLI `--passL:--edge:posix` invalidates the backend memo and overrides `{.passL: "--edge:caps".}`.
+    let out2 = Command::new("nimony")
+        .args(["t", "--isMain", "--passL:--edge:posix", "app.nim"])
+        .current_dir(&dir)
+        .env("PATH", &test_path)
+        .output()
+        .expect("run nimony t with --passL");
+    assert!(
+        out2.status.success(),
+        "nimony t --passL failed:\n{}\n{}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let logged2 = std::fs::read_to_string(&log_path).expect("read args log 2");
+    let calls2: Vec<Vec<&str>> = logged2
+        .split("===CALL===\n")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.lines().collect())
+        .collect();
+    assert_eq!(
+        calls2.len(),
+        2,
+        "changing --passL must invalidate the backend memo and re-run temen-link"
+    );
+    let args2 = &calls2[1];
+    let pos_caps = args2.iter().position(|a| *a == "--edge:caps");
+    let pos_posix = args2.iter().position(|a| *a == "--edge:posix");
+    assert!(
+        pos_caps.is_some() && pos_posix.is_some() && pos_posix > pos_caps,
+        "CLI --passL:--edge:posix must come after module {{.passL: \"--edge:caps\".}}: {args2:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

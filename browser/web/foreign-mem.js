@@ -69,7 +69,9 @@ export const SPARE_MEMORIES = 8, SPARE_BYTES = 32 << 20;
 /** This agent's registry for `engineMemory`. */
 function registry(engineMemory) {
   let reg = registries.get(engineMemory);
-  if (reg === undefined) registries.set(engineMemory, (reg = { mems: [], engines: [], spares: [] }));
+  if (reg === undefined) {
+    registries.set(engineMemory, (reg = { mems: [], engines: [], spares: [], freeIds: [] }));
+  }
   return reg;
 }
 
@@ -328,7 +330,7 @@ export function registerForeign(engineMemory, memory, base = 0, id = undefined, 
   if (id === undefined) {
     const [, ex] = liveEngines(reg).next().value ?? [];
     if (ex === undefined) throw new Error('foreign memory: no engine adopted over this memory gives ids');
-    id = ex.temen_foreign_next_id();
+    id = reg.freeIds.length > 0 ? reg.freeIds.pop() : ex.temen_foreign_next_id();
   }
   if (reg.mems[id] !== undefined) throw new Error(`foreign memory ${id} is already registered`);
   accessor ??= new WebAssembly.Module(ACCESSOR_WASM);
@@ -345,6 +347,19 @@ export function registerForeign(engineMemory, memory, base = 0, id = undefined, 
 }
 
 /**
+ * Return a fully retired owned memory id to the cross-agent free list (`#2651` Part 2) so later
+ * mints reuse its indirect function-table slots instead of growing every engine table monotonically.
+ */
+function recycleId(reg, id) {
+  const [, ex] = liveEngines(reg).next().value ?? [];
+  if (typeof ex?.temen_foreign_recycle_id === 'function') {
+    ex.temen_foreign_recycle_id(id);
+  } else if (reg.freeIds.length < 4096) {
+    reg.freeIds.push(id);
+  }
+}
+
+/**
  * Metadata (`{ maximum, desc }`) for a memory minted by this agent, so a `handOff` transfer
  * (`x2_spawn`) can pass ownership of recycling eligibility to the receiving Worker (`#3310`).
  */
@@ -357,7 +372,8 @@ export function foreignMeta(engineMemory, id) {
 
 /**
  * Let go of the memory registered for `engineMemory` as `id`: its slots in every adopted engine empty.
- * Its id is not reused.
+ * Does not recycle `id` on its own (callers that handed off ownership to another Worker keep `id`
+ * live there); full retirement in `retireForeign` / spare eviction recycles owned ids.
  */
 export function releaseForeign(engineMemory, id) {
   const reg = registry(engineMemory);
@@ -372,13 +388,16 @@ export function releaseForeign(engineMemory, id) {
 
 /**
  * Release every spare memory this agent holds for `engineMemory` back to the collector, freeing
- * their virtual address space reservations (e.g. when a pooled Worker finishes a task and goes
- * idle, `#2651`).
+ * their virtual address space reservations and recycling their ids/table slots (`#2651`).
  */
 export function drainSpares(engineMemory) {
   const reg = registries.get(engineMemory);
   if (!reg) return;
-  while (reg.spares.length > 0) releaseForeign(engineMemory, reg.spares.pop());
+  while (reg.spares.length > 0) {
+    const id = reg.spares.pop();
+    releaseForeign(engineMemory, id);
+    recycleId(reg, id);
+  }
 }
 
 /**
@@ -390,7 +409,11 @@ export function drainSpares(engineMemory) {
 export function releaseAllForeign(engineMemory, keepSpares = 0) {
   const reg = registries.get(engineMemory);
   if (!reg) return;
-  while (reg.spares.length > keepSpares) releaseForeign(engineMemory, reg.spares.shift());
+  while (reg.spares.length > keepSpares) {
+    const id = reg.spares.shift();
+    releaseForeign(engineMemory, id);
+    recycleId(reg, id);
+  }
   const kept = keepSpares > 0 ? new Set(reg.spares) : null;
   for (let id = 0; id < reg.mems.length; id++) {
     if (reg.mems[id] !== undefined && !(kept && kept.has(id))) releaseForeign(engineMemory, id);
@@ -401,12 +424,15 @@ export function releaseAllForeign(engineMemory, keepSpares = 0) {
 /**
  * The engine's region over memory `id` is gone (`foreign_release`). A memory this agent minted is kept
  * as a spare, zeroing only the `[base, base + dirtyLen)` prefix the region could have touched (#2651),
- * while that prefix fits within `SPARE_BYTES` and there is room; any other is let go (`releaseForeign`).
+ * while that prefix fits within `SPARE_BYTES` and there is room; any other owned memory is let go
+ * (`releaseForeign`) and its id/table slots are recycled for future mints (`#2651` Part 2).
  */
 function retireForeign(engineMemory, id, dirtyLen = undefined) {
   const reg = registry(engineMemory), r = reg.mems[id];
-  if (r?.maximum === undefined || reg.spares.length >= SPARE_MEMORIES) {
+  const owned = r?.maximum !== undefined;
+  if (!owned || reg.spares.length >= SPARE_MEMORIES) {
     releaseForeign(engineMemory, id);
+    if (owned) recycleId(reg, id);
     return;
   }
   // Refresh `r.m.buffer.byteLength` in case another Worker grew the shared memory (#1996) so
@@ -416,6 +442,7 @@ function retireForeign(engineMemory, id, dirtyLen = undefined) {
   const zeroLen = dirtyLen === undefined ? avail : Math.min(Number(dirtyLen), avail);
   if (zeroLen > SPARE_BYTES) {
     releaseForeign(engineMemory, id);
+    recycleId(reg, id);
     return;
   }
   // The header stays: a mint whose descriptor matches reuses it as it is. Any tail past `zeroLen`

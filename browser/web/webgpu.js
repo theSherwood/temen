@@ -97,7 +97,7 @@ function resolve(s, v, data) {
 }
 
 // The executor's own steps: what WebGPU in a page does differently from WebGPU natively.
-function helpers(s) {
+function helpers(s, id) {
   return {
     // A copy of a buffer's range, mapped once it has arrived, for the guest's `read`.
     readback(src, offset, size) {
@@ -114,9 +114,13 @@ function helpers(s) {
         () => {
           entry.bytes = new Uint8Array(staging.getMappedRange()).slice();
           staging.destroy();
+          if (s.reads.get(src) === entry) globalThis.__temen_webgpu_wake?.(id, src);
         },
         (e) => {
-          if (s.reads.get(src) === entry) s.reads.delete(src);
+          if (s.reads.get(src) === entry) {
+            s.reads.delete(src);
+            globalThis.__temen_webgpu_wake?.(id, src);
+          }
           note(s, e);
           staging.destroy();
         },
@@ -127,20 +131,20 @@ function helpers(s) {
       s.objs.delete(texture);
       s.objs.delete(view);
     },
-    destroy(id) {
-      s.objs.get(id)?.destroy?.();
-      s.objs.delete(id);
-      s.reads.delete(id);
+    destroy(objId) {
+      s.objs.get(objId)?.destroy?.();
+      s.objs.delete(objId);
+      if (s.reads.delete(objId)) globalThis.__temen_webgpu_wake?.(id, objId);
     },
   };
 }
 
-function target(s, t) {
+function target(s, t, id) {
   if (typeof t === 'number') return s.objs.get(t);
   if (t === 'device') return G.device;
   if (t === 'queue') return G.device.queue;
   if (t === 'ctx') return G.ctx;
-  if (t === 'js') return helpers(s);
+  if (t === 'js') return helpers(s, id);
   return s.regs[t];
 }
 
@@ -152,7 +156,7 @@ function submit(id, memory, json, jsonLen, blob, blobLen) {
   G.device.pushErrorScope('validation');
   try {
     for (const [t, method, args, into] of steps) {
-      const r = target(s, t)[method](...resolve(s, args, data));
+      const r = target(s, t, id)[method](...resolve(s, args, data));
       if (typeof into === 'number') s.objs.set(into, r);
       else if (into !== undefined) s.regs[into] = r;
     }
@@ -169,7 +173,7 @@ function read(id, memory, buffer, dst, cap) {
   const e = s?.reads.get(buffer);
   if (!e) return -2;
   if (!e.bytes) return -11;
-  if (Number(cap) >= e.bytes.length) {
+  if (Number(dst) !== 0 && Number(cap) >= e.bytes.length) {
     new Uint8Array(memory.buffer, Number(dst), e.bytes.length).set(e.bytes);
     s.reads.delete(buffer);
   }
@@ -199,6 +203,7 @@ function surface(memory, dims, name, cap) {
 function drop(id) {
   const s = G?.sessions.get(id);
   if (!s) return;
+  for (const buf of s.reads.keys()) globalThis.__temen_webgpu_wake?.(id, buf);
   for (const o of s.objs.values()) o?.destroy?.();
   G.sessions.delete(id);
 }

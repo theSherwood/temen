@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{
-    F32, F32X4, F64, F64X2, I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16,
+    F32, F32X4, F64, F64X2, I128, I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16,
 };
 use cranelift_codegen::ir::{
     AbiParam, AtomicRmwOp as ClifRmwOp, Block as ClifBlock, BlockArg, ConstantData, Endianness,
@@ -42,9 +42,9 @@ use temen_ir::{
     CAP_DYN_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID, CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
 };
 use temen_kernel::{
-    find_free_va_range, va_reservation_insert, va_reservation_overlaps, va_reservation_remove,
-    BackedRun, FuelCell, GuestMem, MemSpaceId, PageProt, PageRun, SharedBacking, Trap, TypeId,
-    VaReservation, MAX_CAP_ARGS, MAX_VA_RESERVATIONS,
+    va_reservation_insert, va_reservation_overlaps, va_reservation_remove, BackedRun, FuelCell,
+    GuestMem, MemSpaceId, PageProt, PageRun, ProtTable, SharedBacking, Trap, TypeId, VaReservation,
+    MAX_CAP_ARGS, MAX_VA_RESERVATIONS,
 };
 use temen_snapshot::runtime::{ContextFramesKind, ContextFramesSnap, FrameSnap, FrameVal};
 
@@ -1203,6 +1203,10 @@ pub trait KernelBridge: Send + Sync {
     /// info, §5 W3). Default no-op.
     fn record_trap_backtrace(&self, _frames: Vec<crate::JitFrameLoc>) {}
 
+    /// Record the trapping guest fiber handle when a trap originated inside a resumed fiber
+    /// (`#3161`). Not called for traps originating in the root or a thread outside any fiber.
+    fn record_trap_fiber(&self, _fiber: i64) {}
+
     /// Refill `fuel` from the domain's `BudgetTree` and charge 1 unit for the current safepoint.
     fn on_fuel_refill(&self, fuel: &mut FuelCell) -> Result<(), Trap>;
 
@@ -1473,7 +1477,7 @@ impl Drop for KernelBackedPage {
 }
 
 struct KernelMemState {
-    prots: Vec<PageProt>,
+    prots: ProtTable,
     backed: BTreeMap<u64, KernelBackedPage>,
     /// Sorted, disjoint uncommitted `PROT_NONE` VA reservations (`#3443`).
     reservations: Vec<VaReservation>,
@@ -1563,7 +1567,7 @@ impl KernelMemory {
             }
         }
         let npages = (initial_bytes as u64).div_ceil(p_u64) as usize;
-        let mut prots = vec![PageProt::Rw; npages];
+        let mut prots = ProtTable::from_fill(npages, PageProt::Rw);
         // Apply read-only protections on read-only data segments (page-aligned spans).
         for d in initial_data {
             if d.readonly && !d.bytes.is_empty() {
@@ -1573,11 +1577,9 @@ impl KernelMemory {
                 if !window.protect(aligned_off, aligned_len, Prot::Ro) {
                     return None;
                 }
-                let first_pg = (aligned_off / p_u64) as usize;
-                let last_pg = ((aligned_off + aligned_len) / p_u64) as usize;
-                for p in prots.iter_mut().take(last_pg.min(npages)).skip(first_pg) {
-                    *p = PageProt::Ro;
-                }
+                let first_pg = aligned_off / p_u64;
+                let last_pg = ((aligned_off + aligned_len) / p_u64).min(npages as u64);
+                prots.set_range(first_pg, last_pg, PageProt::Ro);
             }
         }
         // Invariant 13 (#1094): unconditionally unmap [0, POWERBOX_NULL_GUARD) when the window is
@@ -1587,10 +1589,8 @@ impl KernelMemory {
             if !window.seed_null_guard(guard) {
                 return None;
             }
-            let guard_pages = (guard / p_u64) as usize;
-            for p in prots.iter_mut().take(guard_pages.min(npages)) {
-                *p = PageProt::None;
-            }
+            let guard_pages = (guard / p_u64).min(npages as u64);
+            prots.set_range(0, guard_pages, PageProt::None);
             guard
         } else {
             0
@@ -1629,7 +1629,7 @@ impl KernelMemory {
             demand_limit: AtomicU64::new(0),
             access_table: std::sync::OnceLock::new(),
             state: Mutex::new(KernelMemState {
-                prots: Vec::new(),
+                prots: ProtTable::new(),
                 backed: BTreeMap::new(),
                 reservations: Vec::new(),
             }),
@@ -1647,18 +1647,17 @@ impl KernelMemory {
     ) -> bool {
         let page = self.page_size();
         let first_pg = (self.null_guard / page) as usize;
-        let max_pg = (limit_bytes.div_ceil(page) as usize).min(st.prots.len());
+        let prots = st.prots.as_slice();
+        let max_pg = (limit_bytes.div_ceil(page) as usize).min(prots.len());
         let mut ok = true;
         let mut pg = first_pg;
         while pg < max_pg {
-            if st.prots[pg] != PageProt::Rw || st.backed.contains_key(&(pg as u64)) {
+            if prots[pg] != PageProt::Rw || st.backed.contains_key(&(pg as u64)) {
                 pg += 1;
                 continue;
             }
             let run_start = pg;
-            while pg < max_pg
-                && st.prots[pg] == PageProt::Rw
-                && !st.backed.contains_key(&(pg as u64))
+            while pg < max_pg && prots[pg] == PageProt::Rw && !st.backed.contains_key(&(pg as u64))
             {
                 pg += 1;
             }
@@ -1748,7 +1747,7 @@ impl KernelMemory {
     /// Atomic snapshot of `(mapped_bytes, map_version, per_host_page_prots)` for `PageImage`.
     pub fn snapshot_state_meta(&self) -> (u64, u64, Vec<PageProt>) {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (self.mapped(), self.map_version(), st.prots.clone())
+        (self.mapped(), self.map_version(), st.prots.to_vec())
     }
 
     /// `#3004` — check that every host page spanned by `offset..offset+len` permits `write`
@@ -1766,10 +1765,11 @@ impl KernelMemory {
         let first = (offset / page) as usize;
         let last = ((end - 1) / page) as usize;
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if last >= st.prots.len() {
+        let prots = st.prots.as_slice();
+        if last >= prots.len() {
             return Err(Trap::MemoryFault);
         }
-        for &prot in &st.prots[first..=last] {
+        for &prot in &prots[first..=last] {
             let ok = if write {
                 prot == PageProt::Rw
             } else {
@@ -1824,8 +1824,7 @@ impl KernelMemory {
                     continue;
                 }
                 let hp = (off / page) as usize;
-                if hp < st.prots.len()
-                    && st.prots[hp] == PageProt::Rw
+                if st.prots.get(hp) == Some(PageProt::Rw)
                     && !st.backed.contains_key(&(hp as u64))
                     && dirty_hps.last().copied() != Some(hp)
                 {
@@ -1880,15 +1879,39 @@ impl KernelMemory {
             return false;
         }
         st.prots.resize(npages, PageProt::None);
-        for p in &mut st.prots {
-            *p = PageProt::None;
-        }
+        st.prots.fill(PageProt::None);
         let mut tbl: Vec<AtomicU8> = Vec::with_capacity(npages + 1);
         for _ in 0..npages {
             tbl.push(AtomicU8::new(0));
         }
         tbl.push(AtomicU8::new(temen_ir::PAGE_READ | temen_ir::PAGE_WRITE));
         self.demand_limit.store(initial_bytes, Ordering::Release);
+        let _ = self.access_table.set(tbl.into());
+        self.map_version.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// §2.2 / #2489: re-enable demand paging on a thawed child window after `PageImage` restore,
+    /// preserving every already-supplied `Ro`/`Rw` page while keeping unsupplied `PageProt::None`
+    /// pages faulting through `access_table` and hardware `PROT_NONE`.
+    pub fn restore_demand_paging(&self, demand_limit: u64) -> bool {
+        if demand_limit == 0 || demand_limit > self.mapped() {
+            return false;
+        }
+        let page = self.page_size();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let npages = demand_limit.div_ceil(page) as usize;
+        let mut tbl: Vec<AtomicU8> = Vec::with_capacity(npages + 1);
+        for pg in 0..npages {
+            let bits = match st.prots.prot_or_none(pg as u64) {
+                PageProt::None => 0,
+                PageProt::Ro => temen_ir::PAGE_READ,
+                PageProt::Rw => temen_ir::PAGE_READ | temen_ir::PAGE_WRITE,
+            };
+            tbl.push(AtomicU8::new(bits));
+        }
+        tbl.push(AtomicU8::new(temen_ir::PAGE_READ | temen_ir::PAGE_WRITE));
+        self.demand_limit.store(demand_limit, Ordering::Release);
         let _ = self.access_table.set(tbl.into());
         self.map_version.fetch_add(1, Ordering::AcqRel);
         true
@@ -1911,10 +1934,7 @@ impl KernelMemory {
     /// Current page protection of page `page_idx` (`PageProt::None` if out of range).
     pub fn page_prot(&self, page_idx: u64) -> PageProt {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.prots
-            .get(page_idx as usize)
-            .copied()
-            .unwrap_or(PageProt::None)
+        st.prots.prot_or_none(page_idx)
     }
 
     /// Invariant 13 NULL-guard extent for this window.
@@ -1964,7 +1984,7 @@ impl KernelMemory {
         }
         let pg = (page_base / page) as usize;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.prots.get(pg).copied() != Some(PageProt::None) {
+        if st.prots.get(pg) != Some(PageProt::None) {
             return true;
         }
         if !self
@@ -1982,7 +2002,7 @@ impl KernelMemory {
                 expected_len,
             );
         }
-        st.prots[pg] = PageProt::Rw;
+        st.prots.set_one(pg as u64, PageProt::Rw);
         self.sync_access_table(pg as u64, pg as u64, PageProt::Rw);
         self.wp_note_rw_range(&st, pg, pg + 1, page_base, expected_len as u64);
         self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2088,12 +2108,7 @@ impl KernelMemory {
             if st.backed.contains_key(&pg) {
                 return Err(errno::EEXIST);
             }
-            if excl
-                && st
-                    .prots
-                    .get(pg as usize)
-                    .is_some_and(|&p| p != PageProt::None)
-            {
+            if excl && st.prots.prot_or_none(pg) != PageProt::None {
                 return Err(errno::EEXIST);
             }
         }
@@ -2105,8 +2120,8 @@ impl KernelMemory {
                 self.window.unmap_to_none(offset, unmap_end - offset)?;
             }
             let lim = (st.prots.len() as u64).min(last + 1);
-            for pg in first..lim {
-                st.prots[pg as usize] = PageProt::None;
+            if first < lim {
+                st.prots.set_range(first, lim, PageProt::None);
             }
             self.sync_access_table(first, last, PageProt::None);
             self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2121,13 +2136,7 @@ impl KernelMemory {
             self.wp_clear_range(first as usize, (last + 1) as usize);
         }
         self.window.map_anon_zeroed(offset, span_len, hw)?;
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
-        for pg in first..=last {
-            st.prots[pg as usize] = prot;
-        }
+        st.prots.set_range(first, last + 1, prot);
         if prot == PageProt::Rw {
             self.wp_note_rw_range(&st, first as usize, (last + 1) as usize, offset, span_len);
         }
@@ -2258,7 +2267,7 @@ impl KernelMemory {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .prots
-            .clone();
+            .to_vec();
         let mapped = self.mapped();
         let size_log2 = self.reserved.trailing_zeros() as u8;
         let win = temen_mask::Window::with_mapped(size_log2, mapped);
@@ -2295,9 +2304,10 @@ impl KernelMemory {
         self.window.unmap_to_none(offset, span_len)?;
         for pg in first..=last {
             st.backed.remove(&pg);
-            if (pg as usize) < st.prots.len() {
-                st.prots[pg as usize] = PageProt::None;
-            }
+        }
+        let lim = (st.prots.len() as u64).min(last + 1);
+        if first < lim {
+            st.prots.set_range(first, lim, PageProt::None);
         }
         self.sync_access_table(first, last, PageProt::None);
         self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2422,10 +2432,11 @@ impl GuestMem for KernelMemory {
         } else if !self.window.protect(offset, len, hw) {
             return Err(Trap::MemoryFault);
         }
+        let lim = st.prots.len().min(last);
+        if first < lim {
+            st.prots.set_range(first as u64, lim as u64, prot);
+        }
         for pg in first..last {
-            if let Some(p) = st.prots.get_mut(pg) {
-                *p = prot;
-            }
             let pg_u64 = pg as u64;
             match prot {
                 PageProt::None => {
@@ -2492,24 +2503,24 @@ impl GuestMem for KernelMemory {
     }
 
     fn page_runs(&self) -> Vec<PageRun> {
-        let page = self.page_size();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut runs: Vec<PageRun> = Vec::new();
-        for (i, &prot) in st.prots.iter().enumerate() {
-            let start = (i as u64) * page;
-            if let Some(last) = runs.last_mut() {
-                if last.prot == prot {
-                    last.len += page;
-                    continue;
-                }
-            }
-            runs.push(PageRun {
-                start,
-                len: page,
-                prot,
-            });
-        }
-        runs
+        st.prots.page_runs(self.page_size())
+    }
+
+    fn page_run_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prots
+            .run_count()
+    }
+
+    fn projected_page_run_count(&self, at: u64, len: u64, prot: PageProt) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prots
+            .projected_run_count(at, len, prot, self.page_size())
     }
 
     fn futex_key(&self, addr: u64, default_space: MemSpaceId) -> (MemSpaceId, u64) {
@@ -2537,9 +2548,8 @@ impl GuestMem for KernelMemory {
         let lo = search_lo.max(self.null_guard).max(demand);
         let hi = search_hi.min(self.reserved);
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        find_free_va_range(
-            &st.prots,
-            |pg| st.backed.contains_key(&pg),
+        st.prots.find_free_va_range(
+            |pg_lo, pg_hi| st.backed.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
             st.backed.keys().next_back().copied(),
             &st.reservations,
             lo,
@@ -2574,18 +2584,19 @@ impl GuestMem for KernelMemory {
         let lo = search_lo.max(self.null_guard).max(demand);
         let hi = search_hi.min(self.reserved);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let addr = find_free_va_range(
-            &st.prots,
-            |pg| st.backed.contains_key(&pg),
-            st.backed.keys().next_back().copied(),
-            &st.reservations,
-            lo,
-            hi,
-            span_len,
-            eff_align,
-            page,
-        )
-        .ok_or(errno::ENOMEM)?;
+        let addr = st
+            .prots
+            .find_free_va_range(
+                |pg_lo, pg_hi| st.backed.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
+                st.backed.keys().next_back().copied(),
+                &st.reservations,
+                lo,
+                hi,
+                span_len,
+                eff_align,
+                page,
+            )
+            .ok_or(errno::ENOMEM)?;
         if prot == PageProt::None {
             va_reservation_insert(&mut st.reservations, addr, span_len, MAX_VA_RESERVATIONS)?;
             self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2603,13 +2614,7 @@ impl GuestMem for KernelMemory {
             self.wp_clear_range(first as usize, (last + 1) as usize);
         }
         self.window.map_anon_zeroed(addr, span_len, hw)?;
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
-        for pg in first..=last {
-            st.prots[pg as usize] = prot;
-        }
+        st.prots.set_range(first, last + 1, prot);
         if prot == PageProt::Rw {
             self.wp_note_rw_range(&st, first as usize, (last + 1) as usize, addr, span_len);
         }
@@ -2633,17 +2638,17 @@ impl GuestMem for KernelMemory {
     fn tail_anon_bytes(&self, declared: u64) -> u64 {
         let page = self.page_size();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let first_tail = declared.div_ceil(page) as usize;
-        if first_tail >= st.prots.len() {
+        let first_tail = declared.div_ceil(page);
+        let non_none = st.prots.non_none_pages_from(first_tail);
+        if non_none == 0 {
             return 0;
         }
-        let mut pages = 0u64;
-        for (pg, &prot) in st.prots.iter().enumerate().skip(first_tail) {
-            if prot != PageProt::None && !st.backed.contains_key(&(pg as u64)) {
-                pages += 1;
-            }
-        }
-        pages * page
+        let backed_non_none = st
+            .backed
+            .range(first_tail..)
+            .filter(|(&pg, _)| st.prots.prot_or_none(pg) != PageProt::None)
+            .count() as u64;
+        non_none.saturating_sub(backed_non_none) * page
     }
 
     fn tail_unheld_bytes(&self, declared: u64, offset: u64, len: u64) -> u64 {
@@ -2667,8 +2672,7 @@ impl GuestMem for KernelMemory {
             if st.backed.contains_key(&pg) {
                 continue;
             }
-            let prot = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None);
-            if prot == PageProt::None {
+            if st.prots.prot_or_none(pg) == PageProt::None {
                 pages += 1;
             }
         }
@@ -2698,9 +2702,10 @@ impl GuestMem for KernelMemory {
                 } else if pg_off < cur_mapped && !self.window.protect(pg_off, page, Prot::None) {
                     return Err(errno::ENOMEM);
                 }
-                if (pg as usize) < st.prots.len() {
-                    st.prots[pg as usize] = PageProt::None;
-                }
+            }
+            let lim = (st.prots.len() as u64).min(last + 1);
+            if first < lim {
+                st.prots.set_range(first, lim, PageProt::None);
             }
             self.sync_access_table(first, last, PageProt::None);
             self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2721,16 +2726,15 @@ impl GuestMem for KernelMemory {
         let old = self.mapped();
         let mut pg = first;
         while pg <= last {
-            let uncommitted = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None)
-                == PageProt::None
-                && !st.backed.contains_key(&pg);
+            let uncommitted =
+                st.prots.prot_or_none(pg) == PageProt::None && !st.backed.contains_key(&pg);
             if !uncommitted {
                 pg += 1;
                 continue;
             }
             let run_start = pg;
             while pg <= last
-                && st.prots.get(pg as usize).copied().unwrap_or(PageProt::None) == PageProt::None
+                && st.prots.prot_or_none(pg) == PageProt::None
                 && !st.backed.contains_key(&pg)
             {
                 pg += 1;
@@ -2745,12 +2749,8 @@ impl GuestMem for KernelMemory {
         if !self.window.protect(offset, span_len, hw) {
             return Err(errno::ENOMEM);
         }
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
+        st.prots.set_range(first, last + 1, prot);
         for pg in first..=last {
-            st.prots[pg as usize] = prot;
             if let Some(bp) = st.backed.get_mut(&pg) {
                 bp.writable = prot == PageProt::Rw;
             }
@@ -2813,10 +2813,6 @@ impl GuestMem for KernelMemory {
             }
             return Err(e);
         }
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
         let prot = if writable { PageProt::Rw } else { PageProt::Ro };
         for pg in first..=last {
             let rel = (pg - first) * page;
@@ -2829,8 +2825,8 @@ impl GuestMem for KernelMemory {
                     max_writable: writable,
                 },
             );
-            st.prots[pg as usize] = prot;
         }
+        st.prots.set_range(first, last + 1, prot);
         self.sync_access_table(first, last, prot);
         let old = self.mapped();
         if rounded_end > old {
@@ -2868,18 +2864,19 @@ impl GuestMem for KernelMemory {
         let lo = search_lo.max(self.null_guard).max(demand);
         let hi = search_hi.min(self.reserved);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let addr = find_free_va_range(
-            &st.prots,
-            |pg| st.backed.contains_key(&pg),
-            st.backed.keys().next_back().copied(),
-            &st.reservations,
-            lo,
-            hi,
-            total_len,
-            gran,
-            page,
-        )
-        .ok_or(errno::ENOMEM)?;
+        let addr = st
+            .prots
+            .find_free_va_range(
+                |pg_lo, pg_hi| st.backed.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
+                st.backed.keys().next_back().copied(),
+                &st.reservations,
+                lo,
+                hi,
+                total_len,
+                gran,
+                page,
+            )
+            .ok_or(errno::ENOMEM)?;
         let rounded_end = addr.checked_add(total_len).ok_or(errno::EINVAL)?;
         let first = addr / page;
         let last = rounded_end / page - 1;
@@ -2907,10 +2904,6 @@ impl GuestMem for KernelMemory {
                 return Err(e);
             }
         }
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
         let prot = if writable { PageProt::Rw } else { PageProt::Ro };
         let pages_per_copy = len / page;
         for copy in 0..u64::from(repeat) {
@@ -2926,9 +2919,9 @@ impl GuestMem for KernelMemory {
                         max_writable: writable,
                     },
                 );
-                st.prots[pg as usize] = prot;
             }
         }
+        st.prots.set_range(first, last + 1, prot);
         self.sync_access_table(first, last, prot);
         let old = self.mapped();
         if rounded_end > old {
@@ -3024,7 +3017,7 @@ impl GuestMem for KernelMemory {
                 continue;
             }
             let chunk = ((mapped - off) as usize).min(page as usize);
-            let prot = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None);
+            let prot = st.prots.prot_or_none(pg);
             let temp_ro = prot == PageProt::None && self.window.protect(off, page, Prot::Ro);
             // SAFETY: `off + chunk <= mapped <= reserved`; `try_access` catches any unmapped page
             // fault cleanly without panicking.
@@ -4157,6 +4150,10 @@ impl CompiledKernelModule {
         holder.clamp_fuel(fuel, poll_pending);
         let saved_fiber_depth = active_fiber_depth();
         let saved_running_depth = running_kfiber_depth();
+        let saved_trap_fiber = mem::current_fiber();
+        if saved_fiber_depth == 0 {
+            let _ = mem::take_trap_frame();
+        }
         let entry_sp_anchor: usize = 0;
         let _entry_sp_guard = EntrySpGuard::enter((&entry_sp_anchor as *const usize) as usize);
         // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
@@ -4173,38 +4170,48 @@ impl CompiledKernelModule {
         };
         drop(_entry_sp_guard);
         // If a hardware `SIGSEGV`/VEH unwound across a nested `KernelFiber::resume_owned`, trim any
-        // orphaned thread-local active-fiber frames and drop the orphaned `KernelFiber`s (freeing
-        // their native stacks and releasing their `Arc<dyn KernelBridge>`).
+        // orphaned thread-local active-fiber frames, drop the orphaned `KernelFiber`s, and restore
+        // the trap-capture fiber TLS.
         truncate_active_fibers(saved_fiber_depth);
         truncate_running_kfibers(saved_running_depth);
-        let captured_frame = mem::take_trap_frame();
+        let _ = mem::set_current_fiber(saved_trap_fiber);
         if faulted {
+            let captured_frame = mem::take_trap_frame();
             // Fail-closed Invariant 3: hardware trap bypassed `emit_fuel_flush`; forfeit the
             // un-flushed slice rather than refunding stale fuel back to the budget tree.
             if fuel.metered {
                 fuel.remaining = 0;
             }
             holder.unbank_fuel(fuel);
-            if let Some((pc, rets, _)) = captured_frame {
+            if let Some((pc, rets, fiber)) = captured_frame {
                 let bt = self.trap_backtrace(pc, &rets);
                 if !bt.is_empty() {
                     holder.bridge.record_trap_backtrace(bt);
+                }
+                if fiber >= 0 {
+                    holder.bridge.record_trap_fiber(fiber);
                 }
             }
             return KernelRunOutcome::Trapped(Trap::MemoryFault);
         }
         holder.unbank_fuel(fuel);
         if vmctx.is_freeze() {
+            let _ = mem::take_trap_frame();
             return KernelRunOutcome::Frozen(holder.take_captured_frames());
         }
         if vmctx.is_host_unwind() {
+            let _ = mem::take_trap_frame();
             return KernelRunOutcome::HostUnwind;
         }
         if let Some(trap) = vmctx.take_trap() {
-            if let Some((pc, rets, _)) = captured_frame {
+            let captured_frame = mem::take_trap_frame();
+            if let Some((pc, rets, fiber)) = captured_frame {
                 let bt = self.trap_backtrace(pc, &rets);
                 if !bt.is_empty() {
                     holder.bridge.record_trap_backtrace(bt);
+                }
+                if fiber >= 0 {
+                    holder.bridge.record_trap_fiber(fiber);
                 }
             }
             return KernelRunOutcome::Trapped(trap);
@@ -4814,6 +4821,7 @@ struct KernelFiberInner {
     _module: Option<Arc<CompiledKernelModule>>,
     _fn_table: Option<Arc<KernelFnTable>>,
     started: bool,
+    guest_handle: i64,
 }
 
 #[cfg(fiber_rt)]
@@ -4855,6 +4863,7 @@ impl KernelFiberInner {
             _module: None,
             _fn_table: None,
             started: false,
+            guest_handle: -1,
         }
     }
 }
@@ -4900,6 +4909,7 @@ unsafe fn release_fiber_inner(raw: *mut KernelFiberInner) {
     (*raw).serve_results.clear();
     (*raw).is_serve = false;
     (*raw).started = false;
+    (*raw).guest_handle = -1;
     (*raw).vmctx.domain_poll = core::ptr::null();
     (*raw).vmctx.fuel = core::ptr::null_mut();
     (*raw).vmctx.runtime_ctx = core::ptr::null_mut();
@@ -5237,6 +5247,16 @@ impl KernelFiber {
         Ok(KernelFiber { inner: raw })
     }
 
+    /// Bind the guest fiber handle (`>= 0`) for per-fiber trap attribution (`#3161`).
+    pub fn set_guest_handle(&mut self, handle: i64) {
+        if !self.inner.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive access while parked/unstarted.
+            unsafe {
+                (*self.inner).guest_handle = handle;
+            }
+        }
+    }
+
     /// Take the multi-result vector produced by a completed [`Self::try_new_serve`] fiber.
     pub fn take_serve_results(&mut self) -> Vec<i64> {
         if self.inner.is_null() {
@@ -5271,10 +5291,14 @@ impl KernelFiber {
         (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
 
         // Push onto the *resuming* OS thread's `ACTIVE_FIBERS` stack so migrated fibers always
-        // resolve their own `Yielder` on whichever Carrier runs their next slice (D57).
-        struct ActiveGuard;
+        // resolve their own `Yielder` on whichever Carrier runs their next slice (D57), and
+        // publish `guest_handle` into trap-capture TLS with stack discipline (#3161).
+        struct ActiveGuard {
+            prev_fiber: i64,
+        }
         impl Drop for ActiveGuard {
             fn drop(&mut self) {
+                let _ = mem::set_current_fiber(self.prev_fiber);
                 ACTIVE_FIBERS.with(|s| {
                     let _ = s.borrow_mut().pop();
                 });
@@ -5297,7 +5321,8 @@ impl KernelFiber {
                 caller_sp,
             });
         });
-        let _active_guard = ActiveGuard;
+        let prev_fiber = mem::set_current_fiber((*raw).guest_handle);
+        let _active_guard = ActiveGuard { prev_fiber };
 
         let st = fiber.resume(val as u64);
         drop(_active_guard);
@@ -5453,6 +5478,8 @@ impl KernelFiber {
     ) -> Result<KernelFiber, Trap> {
         Err(Trap::FiberFault)
     }
+
+    pub fn set_guest_handle(&mut self, _handle: i64) {}
 
     pub fn take_serve_results(&mut self) -> Vec<i64> {
         Vec::new()
@@ -6779,6 +6806,7 @@ fn clif_ty(t: ValType) -> Result<Type, KernelCompileError> {
 fn mem_flags() -> MemFlags {
     let mut mf = MemFlags::new();
     mf.set_endianness(Endianness::Little);
+    mf.set_alias_region(Some(cranelift_codegen::ir::AliasRegion::Heap));
     mf
 }
 
@@ -9977,6 +10005,8 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 | Inst::FToITrap { .. }
                 | Inst::IToFConv { .. }
                 | Inst::Cast { .. }
+                | Inst::WideMul { .. }
+                | Inst::WideAddSub { .. }
                 | Inst::Load { .. }
                 | Inst::Store { .. }
                 | Inst::AtomicLoad { .. }
@@ -10088,11 +10118,14 @@ fn collect_max_sret_bytes(m: &IrModule, f: &Func, is_pic: bool) -> u32 {
 /// Compute CFG reachability from block `0` and check whether all reachable blocks satisfy D74
 /// dominance-certificate order (`parent < bi`, cross-block operands from strict ancestors, edges
 /// targeting blocks whose parent dominates the source). Linear O(N + E) via Euler-tour intervals.
-fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) {
+fn compute_reachable_and_dom_ok(
+    f: &Func,
+    def_blk: &[u32],
+) -> (Vec<bool>, bool, Vec<u32>, Vec<u32>) {
     let n = f.blocks.len();
     let mut reachable = vec![false; n];
     if n == 0 {
-        return (reachable, true);
+        return (reachable, true, Vec::new(), Vec::new());
     }
     let mut stack = vec![0usize];
     reachable[0] = true;
@@ -10134,7 +10167,7 @@ fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) 
         }
         let p = blk.parent as usize;
         if p >= bi || !reachable[p] {
-            return (reachable, false);
+            return (reachable, false, Vec::new(), Vec::new());
         }
     }
 
@@ -10179,7 +10212,7 @@ fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) 
         }
         blk.term.for_each_operand(&f.vals, &f.edges, &mut check_op);
         if !ops_ok {
-            return (reachable, false);
+            return (reachable, false, Vec::new(), Vec::new());
         }
         let check_edge = |t: u32| -> bool {
             let ti = t as usize;
@@ -10207,10 +10240,146 @@ fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) 
             | Terminator::Unreachable => true,
         };
         if !edges_ok {
-            return (reachable, false);
+            return (reachable, false, Vec::new(), Vec::new());
         }
     }
-    (reachable, true)
+    (reachable, true, pre, size)
+}
+
+/// Resolve trivial / loop-invariant block parameters in direct-SSA mode (`#3540`): when every
+/// reachable incoming edge to a non-entry block parameter `p` passes either `p` itself (possibly
+/// around a cycle of invariant parameters) or the exact same strictly dominating SSA value `src`,
+/// `p` is replaced by `src` directly. This drops redundant loop-header block params (eliminating
+/// per-iteration spill reloads/restores for invariant loop bounds) and preserves `in_window` /
+/// `CheckedBases` provenance across loops and joins.
+fn compute_invariant_params<'a>(
+    f: &'a Func,
+    def_blk: &[u32],
+    block_val_starts: &[u32],
+    reachable: &[bool],
+    pre: &[u32],
+    size: &[u32],
+    total_vals: usize,
+) -> Vec<Option<ValIdx>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ParamLat {
+        Top,
+        Same(ValIdx),
+        Varying,
+    }
+
+    let n = f.blocks.len();
+    let mut in_edges: Vec<Vec<&'a [ValIdx]>> = vec![Vec::new(); n];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if !reachable[bi] {
+            continue;
+        }
+        let mut push_edge = |target: u32, args: &'a [ValIdx]| {
+            let ti = target as usize;
+            if ti > 0 && ti < n && reachable[ti] {
+                in_edges[ti].push(args);
+            }
+        };
+        match &blk.term {
+            Terminator::Br { target, args } => push_edge(*target, f.vals(*args)),
+            Terminator::BrIf {
+                then_blk,
+                then_args,
+                else_blk,
+                else_args,
+                ..
+            } => {
+                push_edge(*then_blk, f.vals(*then_args));
+                push_edge(*else_blk, f.vals(*else_args));
+            }
+            Terminator::BrTable {
+                targets, default, ..
+            } => {
+                for &(t, a) in f.edges(*targets) {
+                    push_edge(t, f.vals(a));
+                }
+                push_edge(default.0, f.vals(default.1));
+            }
+            Terminator::Return(_)
+            | Terminator::ReturnCall { .. }
+            | Terminator::ReturnCallIndirect { .. }
+            | Terminator::LongJmp { .. }
+            | Terminator::Unreachable => {}
+        }
+    }
+
+    let mut lat: Vec<ParamLat> = (0..total_vals)
+        .map(|v| ParamLat::Same(v as ValIdx))
+        .collect();
+    for (bi, blk) in f.blocks.iter().enumerate().skip(1) {
+        if !reachable[bi] {
+            continue;
+        }
+        let base = block_val_starts[bi] as usize;
+        for j in 0..f.params_of(blk).len() {
+            lat[base + j] = ParamLat::Top;
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (bi, blk) in f.blocks.iter().enumerate().skip(1) {
+            if !reachable[bi] {
+                continue;
+            }
+            let base = block_val_starts[bi] as usize;
+            let nparams = f.params_of(blk).len();
+            let edges = &in_edges[bi];
+            for j in 0..nparams {
+                let p = base + j;
+                if lat[p] == ParamLat::Varying {
+                    continue;
+                }
+                let mut acc = ParamLat::Top;
+                for args in edges {
+                    let l = args
+                        .get(j)
+                        .map(|&a| lat[a as usize])
+                        .unwrap_or(ParamLat::Varying);
+                    acc = match (acc, l) {
+                        (ParamLat::Top, x) | (x, ParamLat::Top) => x,
+                        (ParamLat::Same(a), ParamLat::Same(b)) if a == b => ParamLat::Same(a),
+                        _ => ParamLat::Varying,
+                    };
+                    if acc == ParamLat::Varying {
+                        break;
+                    }
+                }
+                if acc != lat[p] {
+                    lat[p] = acc;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut alias = vec![None; total_vals];
+    for (bi, blk) in f.blocks.iter().enumerate().skip(1) {
+        if !reachable[bi] {
+            continue;
+        }
+        let base = block_val_starts[bi] as usize;
+        for j in 0..f.params_of(blk).len() {
+            let p = base + j;
+            if let ParamLat::Same(src) = lat[p] {
+                let db = def_blk[src as usize] as usize;
+                // Strictly dominates `bi` (and `db < bi`, so `vals[src]` / `ubs[src]` are already
+                // populated when lowering block `bi`).
+                if db < bi && pre[db] <= pre[bi] && pre[bi] < pre[db] + size[db] {
+                    alias[p] = Some(src);
+                }
+            }
+        }
+    }
+    alias
 }
 
 type SrcLocsMap = std::collections::HashMap<(u32, u32, u32), u32>;
@@ -10250,7 +10419,7 @@ fn lower_func(
 
     let fn_results: Vec<usize> = m.funcs.iter().map(|ff| ff.results.len()).collect();
     let (def_blk, block_val_starts) = f.def_blocks(&fn_results, &m.imports, &m.types);
-    let (reachable, dom_ok) = compute_reachable_and_dom_ok(f, &def_blk);
+    let (reachable, dom_ok, dom_pre, dom_size) = compute_reachable_and_dom_ok(f, &def_blk);
     let use_direct_ssa = !uses_setjmp && dom_ok;
 
     let sret = uses_sret(&f.results);
@@ -10263,6 +10432,19 @@ fn lower_func(
     }
     let val_types = temen_verify::func_value_types(f, &m.funcs, &m.imports, &m.types);
     let total_vals = val_types.len();
+    let param_alias = if use_direct_ssa {
+        compute_invariant_params(
+            f,
+            &def_blk,
+            &block_val_starts,
+            &reachable,
+            &dom_pre,
+            &dom_size,
+            total_vals,
+        )
+    } else {
+        vec![None; total_vals]
+    };
     let (has_mem, raw_mem_needs) = collect_mem_needs(f);
     let (has_dyn_mem, mem_needs) = if bound_mode == BoundMode::DynamicVmCtx && has_mem {
         (true, raw_mem_needs)
@@ -10297,8 +10479,11 @@ fn lower_func(
             continue;
         }
         let cb = b.create_block();
-        for &pt in f.params_of(blk) {
-            b.append_block_param(cb, clif_ty(pt)?);
+        let base = block_val_starts[bi] as usize;
+        for (j, &pt) in f.params_of(blk).iter().enumerate() {
+            if param_alias[base + j].is_none() {
+                b.append_block_param(cb, clif_ty(pt)?);
+            }
         }
         clif_blocks.push(Some(cb));
     }
@@ -10361,7 +10546,12 @@ fn lower_func(
         b.def_var(fv, fp);
     }
     let demand_page = (demand_pages > 0 && has_mem).then(|| {
-        let tbl = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_PAGES);
+        let tbl = b.ins().load(
+            I64,
+            MemFlags::trusted().with_readonly(),
+            vmctx_val,
+            OFF_PAGES,
+        );
         let pv = bind_entry(&mut b, tbl);
         let shift = (mem::page_size() as u64).trailing_zeros();
         (demand_pages, shift, pv)
@@ -10449,22 +10639,21 @@ fn lower_func(
     };
 
     let param_start = if sret_ssa.is_some() { 3 } else { 2 };
-    // Charge function-entry IR safepoint (Invariant 9).
-    emit_safepoint(
-        &mut b,
-        &lctx,
-        Some(FreezeSite::Entry {
-            params: &entry_params[param_start..],
-        }),
-    );
-
     let init_args: Vec<BlockArg> = entry_params[param_start..]
         .iter()
         .copied()
         .map(BlockArg::Value)
         .collect();
-    b.ins()
-        .jump(clif_blocks[0].expect("entry block 0 reachable"), &init_args);
+    // Charge function-entry IR safepoint (Invariant 9) and jump straight to block 0.
+    emit_safepoint_jump(
+        &mut b,
+        &lctx,
+        Some(FreezeSite::Entry {
+            params: &entry_params[param_start..],
+        }),
+        clif_blocks[0].expect("entry block 0 reachable"),
+        &init_args,
+    );
 
     // Function-flat SSA value table (`0..total_vals`): direct CLIF `Value`s when `!uses_setjmp`
     // and D74 dominance holds, falling back to Cranelift `Variable`s only when `setjmp`
@@ -10481,6 +10670,11 @@ fn lower_func(
         BlockVals::Vars(vars)
     };
 
+    let aligns: Vec<u8> = if lctx.demand_page.is_some() {
+        compute_demand_page_aligns(f, m, &fn_results, &block_val_starts, &reachable, total_vals)
+    } else {
+        Vec::new()
+    };
     let mut checked = CheckedBases::new(&lctx, uses_setjmp, f.blocks.len());
     for (bi, blk) in f.blocks.iter().enumerate() {
         let Some(cb) = clif_blocks[bi] else {
@@ -10490,12 +10684,22 @@ fn lower_func(
         checked.enter(bi, blk.parent as usize);
         let mut next_slot = block_val_starts[bi] as usize;
         let params: Vec<Value> = b.block_params(cb).to_vec();
-        for &pv in &params {
+        let mut param_cursor = 0usize;
+        for _ in 0..f.params_of(blk).len() {
+            let (pv, ub) = if let Some(src) = param_alias[next_slot] {
+                let s = src as usize;
+                (vals[s], ubs[s])
+            } else {
+                let pv = params[param_cursor];
+                param_cursor += 1;
+                (pv, temen_ir::bounds::UB_TOP)
+            };
             block_vals.define(next_slot, pv, &mut b);
             vals[next_slot] = pv;
-            ubs[next_slot] = temen_ir::bounds::UB_TOP;
+            ubs[next_slot] = ub;
             next_slot += 1;
         }
+        debug_assert_eq!(param_cursor, params.len());
         // In `setjmp` / `!dom_ok` mode (`BlockVals::Vars`), refresh any cross-block operands read
         // by this block from their Cranelift `Variable` so values laundered across `_setjmp` stay
         // fresh in `vals`.
@@ -10548,20 +10752,22 @@ fn lower_func(
                 inst,
                 &vals,
                 &ubs,
+                &aligns,
                 &block_vals,
                 &mut checked,
             )?;
             if produced.len() == 1 {
                 let v = produced[0];
-                // Keep elision strictly within the bounds `validate::x86` can re-prove from
-                // emitted machine code: 32-bit x86 ALU writes zero-extend to `Bounded(2^32)`
-                // (`Eff::Wr32`), and bitwise `or`/`xor` are unmodeled for upper bounds.
+                // Keep elision strictly within the bounds `validate::x86` / `validate::aarch64`
+                // can re-prove from emitted machine code: `ConstI32` and `ExtendI32U` preserve
+                // exact constant bounds (which Cranelift folds into `Const` / disp32), while
+                // 32-bit ALU writes zero-extend to `Bounded(2^32)` (`Eff::Wr32`), and bitwise
+                // `or`/`xor` are unmodeled for upper bounds.
                 let ub = match inst {
-                    Inst::ConstI32(_)
-                    | Inst::IntBin { ty: IntTy::I32, .. }
+                    Inst::IntBin { ty: IntTy::I32, .. }
                     | Inst::IntBinImm { ty: IntTy::I32, .. }
                     | Inst::Convert {
-                        op: ConvOp::ExtendI32U | ConvOp::WrapI64,
+                        op: ConvOp::WrapI64,
                         ..
                     } => u64::from(u32::MAX),
                     Inst::IntBin {
@@ -10597,6 +10803,8 @@ fn lower_func(
             &vals,
             &block_vals,
             &clif_blocks,
+            &block_val_starts,
+            &param_alias,
         )?;
         checked.leave(bi);
     }
@@ -11084,21 +11292,41 @@ fn emit_check_trap_inner(
     if cold_cont {
         b.set_cold_block(cont);
     }
-    if let (Some(fctx), Some(site)) = (lctx.freeze.as_ref(), site) {
+    let freeze_pair = lctx.freeze.as_ref().zip(site);
+    let cap_fn = lctx.thunks.trap_capture;
+    if freeze_pair.is_some() || cap_fn.is_some() {
         let on_trap = b.create_block();
         b.set_cold_block(on_trap);
         b.ins().brif(code, on_trap, &[], cont, &[]);
         b.switch_to_block(on_trap);
-        let is_freeze = b
-            .ins()
-            .icmp_imm(IntCC::Equal, code, temen_ir::trap_code::FREEZE);
-        let freeze_blk = b.create_block();
-        b.set_cold_block(freeze_blk);
-        b.ins()
-            .brif(is_freeze, freeze_blk, &[], lctx.unwind_blk, &[]);
-        b.switch_to_block(freeze_blk);
-        emit_freeze_stub(b, lctx, fctx, site);
-        b.ins().jump(lctx.unwind_blk, &[]);
+        if let Some((fctx, site)) = freeze_pair {
+            let is_freeze = b
+                .ins()
+                .icmp_imm(IntCC::Equal, code, temen_ir::trap_code::FREEZE);
+            let freeze_blk = b.create_block();
+            b.set_cold_block(freeze_blk);
+            let real_trap_blk = if cap_fn.is_some() {
+                let blk = b.create_block();
+                b.set_cold_block(blk);
+                blk
+            } else {
+                lctx.unwind_blk
+            };
+            b.ins().brif(is_freeze, freeze_blk, &[], real_trap_blk, &[]);
+            b.switch_to_block(freeze_blk);
+            emit_freeze_stub(b, lctx, fctx, site);
+            b.ins().jump(lctx.unwind_blk, &[]);
+            if let Some(cap_fn) = cap_fn {
+                b.switch_to_block(real_trap_blk);
+                let fp = b.ins().get_frame_pointer(I64);
+                b.ins().call(cap_fn, &[fp]);
+                b.ins().jump(lctx.unwind_blk, &[]);
+            }
+        } else if let Some(cap_fn) = cap_fn {
+            let fp = b.ins().get_frame_pointer(I64);
+            b.ins().call(cap_fn, &[fp]);
+            b.ins().jump(lctx.unwind_blk, &[]);
+        }
     } else {
         b.ins().brif(code, lctx.unwind_blk, &[], cont, &[]);
     }
@@ -11171,18 +11399,51 @@ fn emit_fuel_reload(b: &mut FunctionBuilder, lctx: &LowerCtx) {
 }
 
 fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<FreezeSite<'_>>) {
+    emit_safepoint_inner(b, lctx, site, None);
+}
+
+fn emit_safepoint_jump(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    site: Option<FreezeSite<'_>>,
+    target: ClifBlock,
+    args: &[BlockArg],
+) {
+    emit_safepoint_inner(b, lctx, site, Some((target, args)));
+}
+
+fn emit_safepoint_inner(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    site: Option<FreezeSite<'_>>,
+    jump_target: Option<(ClifBlock, &[BlockArg])>,
+) {
     // Fuel-strided safepoint (#3285): `add r, -1; js slow` (2 instructions, 1 branch, zero memory
     // loads/stores on the hot path). Because `fuel_rem <= SAFEPOINT_POLL_STRIDE` (`<< i64::MAX`),
     // `rem - 1 < 0` (signed) iff `rem == 0`. On underflow, the cold `PreserveAll`
     // `krt_safepoint_slow` trampoline checks `Domain.poll` and refills fuel.
+    //
+    // When `jump_target` is `Some((target, args))`, both the fast path and the cold refill path
+    // branch directly to `target(args)` instead of merging through an intermediate `done` block,
+    // avoiding an extra critical-edge split block and redundant `fuel_rem` phi on every loop
+    // back-edge (#3540).
     let rem = b.use_var(lctx.fuel_rem);
     let rem1 = b.ins().iadd_imm(rem, -1);
     b.def_var(lctx.fuel_rem, rem1);
     let exhausted = b.ins().icmp_imm(IntCC::SignedLessThan, rem1, 0);
     let slow = b.create_block();
-    let done = b.create_block();
     b.set_cold_block(slow);
-    b.ins().brif(exhausted, slow, &[], done, &[]);
+    let done = match jump_target {
+        Some((target, args)) => {
+            b.ins().brif(exhausted, slow, &[], target, args);
+            None
+        }
+        None => {
+            let d = b.create_block();
+            b.ins().brif(exhausted, slow, &[], d, &[]);
+            Some(d)
+        }
+    };
 
     b.switch_to_block(slow);
     // `rem == 0`; store `0` so `krt_safepoint_slow` sees the exhausted cell.
@@ -11193,9 +11454,16 @@ fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<FreezeS
     b.ins().call(lctx.thunks.fuel_refill, &[vm]);
     emit_check_trap_cold(b, lctx, site);
     emit_fuel_reload(b, lctx);
-    b.ins().jump(done, &[]);
-
-    b.switch_to_block(done);
+    match jump_target {
+        Some((target, args)) => {
+            b.ins().jump(target, args);
+        }
+        None => {
+            let d = done.unwrap();
+            b.ins().jump(d, &[]);
+            b.switch_to_block(d);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11526,16 +11794,160 @@ fn emit_confine(
     }
 }
 
-/// §2.2 demand-paged inline access-table check (`KernelVmCtx.pages`, Invariant 2):
-/// checks `table[off >> shift]` (and `table[(off + len - 1) >> shift]` when `len > 1`) with
-/// acquire ordering when `off < (pages << shift)`, calling `krt_page_miss` on the cold miss path.
-/// Emits zero instructions when `lctx.demand_page` is `None`.
+/// Proven trailing-zero count (`0..=64`) of each flat SSA value, used to elide the second
+/// page-table probe in [`emit_kernel_page_check`] when `(addr + offset)` is proven aligned to the
+/// access width (`#2494`). Sound greatest fixed point over the finite lattice `[0, 64]`.
+fn compute_demand_page_aligns(
+    f: &Func,
+    m: &IrModule,
+    fn_results: &[usize],
+    block_val_starts: &[ValIdx],
+    reachable: &[bool],
+    total_vals: usize,
+) -> Vec<u8> {
+    let mut aligns = vec![0u8; total_vals];
+    // Start reachable non-entry block parameters at lattice top (64) so loop induction variables
+    // (e.g. `off = 0; off += 8`) converge to their true alignment instead of staying at 0.
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if bi == 0 || !reachable[bi] {
+            continue;
+        }
+        let start = block_val_starts[bi] as usize;
+        for pi in 0..blk.params.len() {
+            aligns[start + pi] = 64;
+        }
+    }
+    let align_of = |inst: &Inst, aligns: &[u8]| -> u8 {
+        let at = |v: ValIdx| aligns.get(v as usize).copied().unwrap_or(0);
+        match inst {
+            Inst::ConstI32(c) => (*c as u32).trailing_zeros().min(32) as u8,
+            Inst::ConstI64(c) => (*c as u64).trailing_zeros() as u8,
+            Inst::IntBin { ty, op, a, b } => {
+                let cap = if *ty == IntTy::I32 { 32 } else { 64 };
+                let aa = at(*a).min(cap);
+                let ab = at(*b).min(cap);
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor => aa.min(ab),
+                    BinOp::And => aa.max(ab),
+                    BinOp::Mul => aa.saturating_add(ab).min(cap),
+                    _ => 0,
+                }
+            }
+            Inst::IntBinImm { ty, op, a, imm } => {
+                let cap = if *ty == IntTy::I32 { 32 } else { 64 };
+                let aa = at(*a).min(cap);
+                let k = if *ty == IntTy::I32 {
+                    (*imm as u32).trailing_zeros().min(32) as u8
+                } else {
+                    (*imm as u64).trailing_zeros() as u8
+                };
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor => aa.min(k),
+                    BinOp::And => aa.max(k),
+                    BinOp::Mul => aa.saturating_add(k).min(cap),
+                    BinOp::Shl => {
+                        let sh = (*imm as u32) & if *ty == IntTy::I32 { 31 } else { 63 };
+                        aa.saturating_add(sh as u8).min(cap)
+                    }
+                    _ => 0,
+                }
+            }
+            Inst::Convert { op, a } => match op {
+                ConvOp::ExtendI32U | ConvOp::ExtendI32S | ConvOp::WrapI64 => at(*a).min(32),
+            },
+            Inst::Select { a, b, .. } => at(*a).min(at(*b)),
+            _ => 0,
+        }
+    };
+    let apply_edge = |target: u32, args: &[ValIdx], aligns: &mut [u8], changed: &mut bool| {
+        let t = target as usize;
+        if t == 0 || !reachable[t] {
+            return;
+        }
+        let dst_start = block_val_starts[t] as usize;
+        for (i, &arg) in args.iter().enumerate() {
+            let incoming = aligns.get(arg as usize).copied().unwrap_or(0);
+            let slot = dst_start + i;
+            if incoming < aligns[slot] {
+                aligns[slot] = incoming;
+                *changed = true;
+            }
+        }
+    };
+    for _ in 0..=64 {
+        let mut changed = false;
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if !reachable[bi] {
+                continue;
+            }
+            let mut slot = block_val_starts[bi] as usize + blk.params.len();
+            for inst in f.insts_of(blk) {
+                let n = inst.result_count(fn_results, &m.imports, &m.types);
+                if n == 1 {
+                    let a = align_of(inst, &aligns);
+                    if aligns[slot] != a {
+                        aligns[slot] = a;
+                        changed = true;
+                    }
+                }
+                slot += n;
+            }
+            match &blk.term {
+                Terminator::Br { target, args } => {
+                    apply_edge(*target, f.vals(*args), &mut aligns, &mut changed);
+                }
+                Terminator::BrIf {
+                    then_blk,
+                    then_args,
+                    else_blk,
+                    else_args,
+                    ..
+                } => {
+                    apply_edge(*then_blk, f.vals(*then_args), &mut aligns, &mut changed);
+                    apply_edge(*else_blk, f.vals(*else_args), &mut aligns, &mut changed);
+                }
+                Terminator::BrTable {
+                    targets, default, ..
+                } => {
+                    for &(t_blk, t_args) in f.edges(*targets) {
+                        apply_edge(t_blk, f.vals(t_args), &mut aligns, &mut changed);
+                    }
+                    apply_edge(default.0, f.vals(default.1), &mut aligns, &mut changed);
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    aligns
+}
+
+#[inline]
+fn is_aligned_access(aligns: &[u8], addr: ValIdx, offset: u64, width: u32) -> bool {
+    if width <= 1 {
+        return true;
+    }
+    if !width.is_power_of_two() || (offset & (u64::from(width) - 1)) != 0 {
+        return false;
+    }
+    let need = width.trailing_zeros() as u8;
+    aligns.get(addr as usize).copied().unwrap_or(0) >= need
+}
+
+/// §2.2 demand-paged inline access-table check (`KernelVmCtx.pages`, Invariant 2, `#2494`):
+/// branchlessly clamps `off >> shift` against `pages` into the trailing sentinel byte
+/// `table[pages] == PAGE_READ | PAGE_WRITE` (eliminating the `in_window` branch), checks
+/// `table[(off + len - 1) >> shift]` only when `len > 1 && !single_page`, and calls
+/// `krt_page_miss` on the cold miss path. Emits zero instructions when `lctx.demand_page` is `None`.
 fn emit_kernel_page_check(
     b: &mut FunctionBuilder,
     lctx: &LowerCtx,
     phys: Value,
     len: u32,
     write: bool,
+    single_page: bool,
     site: Option<FreezeSite<'_>>,
 ) {
     let Some((pages, shift, table_var)) = lctx.demand_page else {
@@ -11546,24 +11958,32 @@ fn emit_kernel_page_check(
         .expect("mem_base declared when has_mem")
         .read(b);
     let off = b.ins().isub(phys, base);
-    let check = b.create_block();
-    let miss = b.create_block();
-    let done = b.create_block();
-    let declared = (pages << shift) as i64;
-    let in_window = b.ins().icmp_imm(IntCC::UnsignedLessThan, off, declared);
-    b.ins().brif(in_window, check, &[], done, &[]);
-
-    b.switch_to_block(check);
     let t = table_var.read(b);
-    let state = |b: &mut FunctionBuilder, at: Value| {
+    let sentinel = b.ins().iconst(I64, pages as i64);
+    let load_state = |b: &mut FunctionBuilder, at: Value| {
         let index = b.ins().ushr_imm(at, i64::from(shift));
-        let byte = b.ins().iadd(t, index);
-        b.ins().atomic_load(I8, MemFlags::trusted(), byte)
+        let in_win = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, index, pages as i64);
+        let clamped = b.ins().select(in_win, index, sentinel);
+        let byte = b.ins().iadd(t, clamped);
+        #[cfg(target_arch = "x86_64")]
+        {
+            // x86-64 TSO gives every byte load acquire ordering; using a plain `load` instead of
+            // `atomic_load` lets Cranelift fuse `[table + clamped]` with `test` and schedule freely.
+            b.ins().load(I8, MemFlags::trusted(), byte, 0)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            // Weakly-ordered targets (e.g. AArch64) need `ldarb` so page bytes written by
+            // `supply_page` before its Release store to `table[index]` are visible after this check.
+            b.ins().atomic_load(I8, MemFlags::trusted(), byte)
+        }
     };
-    let mut admits = state(b, off);
-    if len > 1 {
+    let mut admits = load_state(b, off);
+    if len > 1 && !single_page {
         let last = b.ins().iadd_imm(off, i64::from(len - 1));
-        let last = state(b, last);
+        let last = load_state(b, last);
         admits = b.ins().band(admits, last);
     }
     let need = if write {
@@ -11572,6 +11992,8 @@ fn emit_kernel_page_check(
         temen_ir::PAGE_READ
     };
     let ok = b.ins().band_imm(admits, i64::from(need));
+    let miss = b.create_block();
+    let done = b.create_block();
     b.ins().brif(ok, done, &[], miss, &[]);
 
     b.set_cold_block(miss);
@@ -11745,6 +12167,7 @@ fn lower_inst(
     inst: &Inst,
     vals: &[Value],
     ubs: &[u64],
+    aligns: &[u8],
     block_vals: &BlockVals,
     checked: &mut CheckedBases,
 ) -> Result<Vec<Value>, KernelCompileError> {
@@ -11945,6 +12368,38 @@ fn lower_inst(
         Inst::Fma { ty: _, a, b: bv, c } => {
             vec![b.ins().fma(v(*a), v(*bv), v(*c))]
         }
+        Inst::WideMul { signed, a, b: bv } => {
+            let x = if *signed {
+                b.ins().sextend(I128, v(*a))
+            } else {
+                b.ins().uextend(I128, v(*a))
+            };
+            let y = if *signed {
+                b.ins().sextend(I128, v(*bv))
+            } else {
+                b.ins().uextend(I128, v(*bv))
+            };
+            let prod = b.ins().imul(x, y);
+            let (lo, hi) = b.ins().isplit(prod);
+            vec![lo, hi]
+        }
+        Inst::WideAddSub {
+            sub,
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        } => {
+            let x = b.ins().iconcat(v(*a_lo), v(*a_hi));
+            let y = b.ins().iconcat(v(*b_lo), v(*b_hi));
+            let r = if *sub {
+                b.ins().isub(x, y)
+            } else {
+                b.ins().iadd(x, y)
+            };
+            let (lo, hi) = b.ins().isplit(r);
+            vec![lo, hi]
+        }
         Inst::FCmp {
             ty: _,
             op,
@@ -12049,7 +12504,8 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideOrShare,
             );
-            emit_kernel_page_check(b, lctx, phys, width, false, Some(site_reexec));
+            let single_page = is_aligned_access(aligns, *addr, *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, false, single_page, Some(site_reexec));
             let res = if matches!(rty, ValType::F32 | ValType::F64 | ValType::V128) {
                 b.ins().load(clif_ty(rty)?, mem_flags(), phys, 0)
             } else {
@@ -12084,7 +12540,8 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideOrShare,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
+            let single_page = is_aligned_access(aligns, *addr, *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, true, single_page, Some(site_reexec));
             if matches!(vty, ValType::F32 | ValType::F64 | ValType::V128) {
                 b.ins().store(mem_flags(), v(*value), phys, 0);
             } else {
@@ -12142,7 +12599,9 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, false, Some(site_reexec));
+            // `emit_align_check` proved `(addr + offset) & (width - 1) == 0`, so the access
+            // cannot cross a page boundary.
+            emit_kernel_page_check(b, lctx, phys, width, false, true, Some(site_reexec));
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             let r = if matches!(order, IrOrdering::Relaxed) {
                 b.ins().load(clif, mem_flags(), phys, 0)
@@ -12171,7 +12630,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
+            emit_kernel_page_check(b, lctx, phys, width, true, true, Some(site_reexec));
             if matches!(order, IrOrdering::Relaxed) {
                 b.ins().store(mem_flags(), v(*value), phys, 0);
             } else {
@@ -12200,7 +12659,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
+            emit_kernel_page_check(b, lctx, phys, width, true, true, Some(site_reexec));
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             vec![b
                 .ins()
@@ -12227,7 +12686,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
+            emit_kernel_page_check(b, lctx, phys, width, true, true, Some(site_reexec));
             vec![b
                 .ins()
                 .atomic_cas(mem_flags(), phys, v(*expected), v(*replacement))]
@@ -13714,17 +14173,25 @@ fn lower_term(
     vals: &[Value],
     block_vals: &BlockVals,
     clif_blocks: &[Option<ClifBlock>],
+    block_val_starts: &[u32],
+    param_alias: &[Option<ValIdx>],
 ) -> Result<(), KernelCompileError> {
     let v = |idx: ValIdx| vals[idx as usize];
     let cb = |idx: u32| clif_blocks[idx as usize].expect("branch target reachable");
-    let edge_args = |args: &[ValIdx]| -> Vec<BlockArg> {
-        args.iter().map(|&a| BlockArg::Value(v(a))).collect()
+    let edge_args = |target: u32, args: &[ValIdx]| -> Vec<BlockArg> {
+        let base = block_val_starts[target as usize] as usize;
+        args.iter()
+            .enumerate()
+            .filter(|&(k, _)| param_alias[base + k].is_none())
+            .map(|(_, &a)| BlockArg::Value(v(a)))
+            .collect()
     };
     match term {
         Terminator::Br { target, args } => {
             let args = lctx.f.vals(*args);
+            let ea = edge_args(*target, args);
             if *target <= cur_blk {
-                emit_safepoint(
+                emit_safepoint_jump(
                     b,
                     lctx,
                     Some(FreezeSite::BackEdge {
@@ -13733,9 +14200,12 @@ fn lower_term(
                         vals,
                         block_vals,
                     }),
+                    cb(*target),
+                    &ea,
                 );
+            } else {
+                b.ins().jump(cb(*target), &ea);
             }
-            b.ins().jump(cb(*target), &edge_args(args));
         }
         Terminator::BrIf {
             cond,
@@ -13748,22 +14218,27 @@ fn lower_term(
             let else_args = lctx.f.vals(*else_args);
             let then_back = *then_blk <= cur_blk;
             let else_back = *else_blk <= cur_blk;
+            let then_ea = edge_args(*then_blk, then_args);
+            let else_ea = edge_args(*else_blk, else_args);
             if !then_back && !else_back {
-                b.ins().brif(
-                    v(*cond),
-                    cb(*then_blk),
-                    &edge_args(then_args),
-                    cb(*else_blk),
-                    &edge_args(else_args),
-                );
+                b.ins()
+                    .brif(v(*cond), cb(*then_blk), &then_ea, cb(*else_blk), &else_ea);
             } else {
-                let t_tramp = b.create_block();
-                let e_tramp = b.create_block();
-                b.ins().brif(v(*cond), t_tramp, &[], e_tramp, &[]);
+                let t_tramp = then_back.then(|| b.create_block());
+                let e_tramp = else_back.then(|| b.create_block());
+                let (t_dst, t_args): (ClifBlock, &[BlockArg]) = match t_tramp {
+                    Some(tb) => (tb, &[]),
+                    None => (cb(*then_blk), &then_ea),
+                };
+                let (e_dst, e_args): (ClifBlock, &[BlockArg]) = match e_tramp {
+                    Some(eb) => (eb, &[]),
+                    None => (cb(*else_blk), &else_ea),
+                };
+                b.ins().brif(v(*cond), t_dst, t_args, e_dst, e_args);
 
-                b.switch_to_block(t_tramp);
-                if then_back {
-                    emit_safepoint(
+                if let Some(tb) = t_tramp {
+                    b.switch_to_block(tb);
+                    emit_safepoint_jump(
                         b,
                         lctx,
                         Some(FreezeSite::BackEdge {
@@ -13772,13 +14247,13 @@ fn lower_term(
                             vals,
                             block_vals,
                         }),
+                        cb(*then_blk),
+                        &then_ea,
                     );
                 }
-                b.ins().jump(cb(*then_blk), &edge_args(then_args));
-
-                b.switch_to_block(e_tramp);
-                if else_back {
-                    emit_safepoint(
+                if let Some(eb) = e_tramp {
+                    b.switch_to_block(eb);
+                    emit_safepoint_jump(
                         b,
                         lctx,
                         Some(FreezeSite::BackEdge {
@@ -13787,9 +14262,10 @@ fn lower_term(
                             vals,
                             block_vals,
                         }),
+                        cb(*else_blk),
+                        &else_ea,
                     );
                 }
-                b.ins().jump(cb(*else_blk), &edge_args(else_args));
             }
         }
         Terminator::BrTable {
@@ -13815,8 +14291,9 @@ fn lower_term(
 
             for (tb, t_blk, t_args) in tramps {
                 b.switch_to_block(tb);
+                let ea = edge_args(t_blk, t_args);
                 if t_blk <= cur_blk {
-                    emit_safepoint(
+                    emit_safepoint_jump(
                         b,
                         lctx,
                         Some(FreezeSite::BackEdge {
@@ -13825,14 +14302,18 @@ fn lower_term(
                             vals,
                             block_vals,
                         }),
+                        cb(t_blk),
+                        &ea,
                     );
+                } else {
+                    b.ins().jump(cb(t_blk), &ea);
                 }
-                b.ins().jump(cb(t_blk), &edge_args(t_args));
             }
             let def_args = lctx.f.vals(default.1);
             b.switch_to_block(def_b);
+            let def_ea = edge_args(default.0, def_args);
             if default.0 <= cur_blk {
-                emit_safepoint(
+                emit_safepoint_jump(
                     b,
                     lctx,
                     Some(FreezeSite::BackEdge {
@@ -13841,9 +14322,12 @@ fn lower_term(
                         vals,
                         block_vals,
                     }),
+                    cb(default.0),
+                    &def_ea,
                 );
+            } else {
+                b.ins().jump(cb(default.0), &def_ea);
             }
-            b.ins().jump(cb(default.0), &edge_args(def_args));
         }
         Terminator::Return(rvals) => {
             let rvals = lctx.f.vals(*rvals);
@@ -14978,6 +15462,221 @@ block 0 (vp32: i32) {
                 ),
                 Err(Trap::MemoryFault)
             );
+        }
+    }
+
+    #[test]
+    fn invariant_block_param_elision_and_const_i32_bounds_3540() {
+        // Exercises `compute_invariant_params` + `ConstI32`/`ExtendI32U` exact constant bounds:
+        // - `vp64 = i64.const 16384` threaded around a loop elides via `in_window`.
+        // - `vp32 = i32.const 16400` threaded around a loop + `i64.extend_i32_u` elides via `in_window`.
+        // - `vdyn` (dynamic param) threaded around the same loop still checks bounds & traps OOB.
+        // - `ConstI32(-1)` -> `ExtendI32U` (`0xFFFF_FFFF`) is fail-closed and traps `MemoryFault`.
+        let src = r#"
+memory 16
+func (i64, i64) -> (i64) {
+block 0 (vn: i64, vdyn: i64) {
+  vp64 = i64.const 16384
+  vp32 = i32.const 16400
+  v0 = i64.const 0
+  i64.store vp64 v0 offset=0
+  vp32_64 = i64.extend_i32_u vp32
+  i64.store vp32_64 v0 offset=0
+  i64.store vdyn v0 offset=0
+  br 1 (vn, v0, vp64, vp32, vdyn)
+}
+block 1 (vn: i64, vi: i64, vp64: i64, vp32: i32, vdyn: i64) {
+  done = i64.ge_s vi vn
+  br_if done 3 (vp64, vp32, vdyn) 2 (vn, vi, vp64, vp32, vdyn)
+}
+block 2 (vn: i64, vi: i64, vp64: i64, vp32: i32, vdyn: i64) {
+  a = i64.load vp64 offset=0
+  a1 = i64.add a vi
+  i64.store vp64 a1 offset=0
+  p32e = i64.extend_i32_u vp32
+  b = i64.load p32e offset=0
+  b1 = i64.add b a1
+  i64.store p32e b1 offset=0
+  c = i64.load vdyn offset=0
+  v1 = i64.const 1
+  c1 = i64.add c v1
+  i64.store vdyn c1 offset=0
+  vi2 = i64.add vi v1
+  br 1 (vn, vi2, vp64, vp32, vdyn)
+}
+block 3 (vp64: i64, vp32: i32, vdyn: i64) {
+  a = i64.load vp64 offset=0
+  p32e = i64.extend_i32_u vp32
+  b = i64.load p32e offset=0
+  c = i64.load vdyn offset=0
+  s1 = i64.add a b
+  s2 = i64.add s1 c
+  return s2
+}
+}
+func () -> (i64) {
+block 0 () {
+  vneg = i32.const -1
+  vbig = i64.extend_i32_u vneg
+  vx = i64.load vbig offset=0
+  return vx
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        for mode in [BoundMode::BakedImmediate, BoundMode::DynamicVmCtx] {
+            let compiled = compile_kernel_module(&m, mode).expect("compile");
+            let mem = KernelMemory::try_new(16, &[]).expect("mem");
+            let poll = AtomicU64::new(0);
+            let mut tls = 0i64;
+            let n = 10i64;
+            // a = sum(0..10) = 45, b = sum_{i=0..9} sum(0..=i) = 165, c = 10 -> 220.
+            let mut fuel = FuelCell::metered(1_000);
+            let out = compiled
+                .run_entry(
+                    0,
+                    &[n, 16416],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                )
+                .expect("in-bounds run");
+            assert_eq!(out, vec![220]);
+            // Exact fuel parity (Invariant 9): 1 entry + n back-edges.
+            assert_eq!(fuel.remaining, 1_000 - (n as u64 + 1));
+            // OOB dynamic invariant param traps MemoryFault.
+            let mut ufuel = FuelCell::unlimited();
+            assert_eq!(
+                compiled.run_entry(
+                    0,
+                    &[1, 65536],
+                    &mem,
+                    &poll,
+                    &mut ufuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                ),
+                Err(Trap::MemoryFault)
+            );
+            // `ConstI32(-1) -> ExtendI32U` (`0xFFFF_FFFF`) is fail-closed and traps MemoryFault.
+            assert_eq!(
+                compiled.run_entry(
+                    1,
+                    &[],
+                    &mem,
+                    &poll,
+                    &mut ufuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                ),
+                Err(Trap::MemoryFault)
+            );
+        }
+        // Freezable compilation with invariant block params must also validate and run clean.
+        let compiled_f = compile_kernel_module_freezable(&m, BoundMode::DynamicVmCtx, true)
+            .expect("compile freezable");
+        let mem = KernelMemory::try_new(16, &[]).expect("mem");
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::metered(1_000);
+        let mut tls = 0i64;
+        assert_eq!(
+            compiled_f.run_entry(
+                0,
+                &[10, 16416],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            ),
+            Ok(vec![220])
+        );
+    }
+
+    #[test]
+    fn backedge_safepoint_jump_br_brif_brtable_fuel_parity_3540() {
+        // Exercises direct-target `emit_safepoint_jump` across all three back-edge terminators
+        // (`Br`, `BrIf` with single back-edge arm, and `BrTable` with back-edge + forward exit),
+        // crossing `SAFEPOINT_POLL_STRIDE` refills and verifying exact fuel accounting + OutOfFuel.
+        let src = r#"
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  br 1 (vn, vz, vz)
+}
+block 1 (vn: i64, vi: i64, vacc: i64) {
+  v1 = i64.const 1
+  vi1 = i64.add vi v1
+  vacc1 = i64.add vacc vi1
+  vmore = i64.lt_s vi1 vn
+  br_if vmore 1 (vn, vi1, vacc1) 2 (vacc1)
+}
+block 2 (vacc: i64) {
+  return vacc
+}
+}
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  br 1 (vn, vz, vz)
+}
+block 1 (vn: i64, vi: i64, vacc: i64) {
+  v1 = i64.const 1
+  vi1 = i64.add vi v1
+  vacc1 = i64.add vacc vi1
+  vdone = i64.ge_s vi1 vn
+  br_table vdone [1 (vn, vi1, vacc1)] 2 (vacc1)
+}
+block 2 (vacc: i64) {
+  return vacc
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        let mem = KernelMemory::try_new(16, &[]).expect("mem");
+        let poll = AtomicU64::new(0);
+        let mut tls = 0i64;
+        // Cross multiple `SAFEPOINT_POLL_STRIDE` refills (`40_000` iterations).
+        let n = 40_000i64;
+        let expected = n * (n + 1) / 2;
+        for entry in [0u32, 1u32] {
+            let budget = 100_000u64;
+            let mut fuel = FuelCell::metered(budget);
+            let out = compiled
+                .run_entry(
+                    entry,
+                    &[n],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                )
+                .expect("metered run");
+            assert_eq!(out, vec![expected]);
+            // 1 entry safepoint + (n - 1) back-edges taken.
+            assert_eq!(fuel.remaining, budget - n as u64);
+
+            // Exhaust fuel mid-loop -> exact `Trap::OutOfFuel`.
+            let mut tight = FuelCell::metered(50);
+            assert_eq!(
+                compiled.run_entry(
+                    entry,
+                    &[100],
+                    &mem,
+                    &poll,
+                    &mut tight,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                ),
+                Err(Trap::OutOfFuel)
+            );
+            assert_eq!(tight.remaining, 0);
         }
     }
 

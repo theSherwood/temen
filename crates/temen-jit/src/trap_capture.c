@@ -187,6 +187,10 @@ void temen_store_trap_frame(uintptr_t pc, uintptr_t fp) {
  * Unlike the memory-fault path this runs in ordinary context, not a signal handler — but it walks the
  * same guest-controlled stack, so it takes the same guarded walk. */
 void temen_capture_explicit_trap(uintptr_t guest_fp) {
+    /* Preserve an already-captured inner trap (e.g. a guest fiber trapped inside `cont.resume`
+     * and the resumer's post-thunk trap check unwinds next). */
+    if (g_trap_valid)
+        return;
     g_trap_pc = 0;
     g_trap_rets[0] = (uintptr_t)TEMEN_RETURN_ADDRESS();
     g_trap_nrets = 1;

@@ -8145,6 +8145,7 @@ block 0 (vx: i64) {
             root: ProgramEmit {
                 eligible: eligible.clone().into(),
                 page_checked: true,
+                parks: false,
                 hot: Hotness {
                     per_call: 0,
                     window: 0,

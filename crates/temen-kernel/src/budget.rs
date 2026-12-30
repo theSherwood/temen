@@ -12,13 +12,40 @@
 //!   `RLIMIT_NOFILE`) live outside the guest-visible budget tree in `temen-mem` / fd wrappers.
 
 use crate::sync::{lock_unpoisoned, wait_unpoisoned, Arc, Condvar, Mutex};
+use std::collections::{HashMap, VecDeque};
 
-/// Opaque index of a node in a [`BudgetTree`]. Node `0` is always the run's root grant.
+/// Opaque generational handle to a node in a [`BudgetTree`]. Node `0` (generation `0`) is always
+/// the run's root grant.
+///
+/// Layout: low 20 bits = slot index (`0..1_048_575`), high 12 bits = slot reuse generation
+/// (`0..4095`). Dense snapshot IDs (`0..K`) have `generation == 0`, preserving wire compatibility
+/// with `temen-snapshot`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct BudgetId(pub u32);
 
 impl BudgetId {
     pub const ROOT: BudgetId = BudgetId(0);
+    const INDEX_BITS: u32 = 20;
+    const INDEX_MASK: u32 = (1 << Self::INDEX_BITS) - 1;
+    const GEN_MASK: u16 = 0x0FFF;
+
+    #[inline]
+    fn from_parts(index: u32, generation: u16) -> BudgetId {
+        BudgetId(
+            ((u32::from(generation & Self::GEN_MASK)) << Self::INDEX_BITS)
+                | (index & Self::INDEX_MASK),
+        )
+    }
+
+    #[inline]
+    pub fn index(self) -> usize {
+        (self.0 & Self::INDEX_MASK) as usize
+    }
+
+    #[inline]
+    pub fn generation(self) -> u16 {
+        ((self.0 >> Self::INDEX_BITS) as u16) & Self::GEN_MASK
+    }
 }
 
 /// Ceilings for a budget node (all 3 guest-visible dimensions + D66 lane cap).
@@ -68,11 +95,137 @@ struct Node {
     used_tasks: u64,
     used_lanes: u32,
     closed: bool,
+    /// Number of live [`BudgetRef`] strong holders pointing at this node.
+    refcount: u32,
+    /// True once at least one [`BudgetRef`] has owned this node (so dropping all refs reclaims
+    /// it even if `Budget.close` was never called explicitly).
+    had_ref: bool,
+    /// Number of live direct child nodes currently attached to this node.
+    live_children: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Slot {
+    generation: u16,
+    node: Option<Node>,
+}
+
+struct TreeInner {
+    slots: Vec<Slot>,
+    free_list: Vec<u32>,
+    live_count: usize,
+}
+
+impl TreeInner {
+    #[inline]
+    fn get(&self, id: BudgetId) -> Option<&Node> {
+        let slot = self.slots.get(id.index())?;
+        if slot.generation != id.generation() {
+            return None;
+        }
+        slot.node.as_ref()
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: BudgetId) -> Option<&mut Node> {
+        let slot = self.slots.get_mut(id.index())?;
+        if slot.generation != id.generation() {
+            return None;
+        }
+        slot.node.as_mut()
+    }
+
+    /// Reclaim `start` and cascade up its parent chain while each node is non-root, has zero
+    /// live refs, zero live children, zero live charges (`mem`, `tasks`, `lanes`), and is either
+    /// explicitly `closed` or was ref-tracked (`had_ref`).
+    fn try_reclaim(&mut self, start: BudgetId) {
+        let mut cur = Some(start);
+        while let Some(id) = cur {
+            if id == BudgetId::ROOT {
+                break;
+            }
+            let idx = id.index();
+            let Some(slot) = self.slots.get(idx) else {
+                break;
+            };
+            if slot.generation != id.generation() {
+                break;
+            }
+            let Some(ref n) = slot.node else {
+                break;
+            };
+            let reclaimable = n.refcount == 0
+                && n.live_children == 0
+                && n.used_mem == 0
+                && n.used_tasks == 0
+                && n.used_lanes == 0
+                && (n.closed || n.had_ref);
+            if !reclaimable {
+                break;
+            }
+            let parent = n.parent;
+            self.slots[idx].node = None;
+            self.slots[idx].generation =
+                self.slots[idx].generation.wrapping_add(1) & BudgetId::GEN_MASK;
+            self.free_list.push(idx as u32);
+            self.live_count = self.live_count.saturating_sub(1);
+            if let Some(pid) = parent {
+                if let Some(pnode) = self.get_mut(pid) {
+                    pnode.live_children = pnode.live_children.saturating_sub(1);
+                }
+            }
+            cur = parent;
+        }
+    }
+}
+
+/// RAII strong reference to a node in a [`BudgetTree`] (`#2391`).
+///
+/// Cloning increments the node's refcount; dropping decrements it and cascades reclamation up the
+/// parent chain once `refcount == 0 && live_children == 0 && used_mem == 0 && used_tasks == 0 &&
+/// used_lanes == 0`.
+pub struct BudgetRef {
+    budgets: Arc<BudgetTree>,
+    id: BudgetId,
+}
+
+impl BudgetRef {
+    #[inline]
+    pub fn id(&self) -> BudgetId {
+        self.id
+    }
+
+    #[inline]
+    pub fn budgets(&self) -> &Arc<BudgetTree> {
+        &self.budgets
+    }
+}
+
+impl Clone for BudgetRef {
+    fn clone(&self) -> Self {
+        let _ = self.budgets.retain(self.id);
+        BudgetRef {
+            budgets: Arc::clone(&self.budgets),
+            id: self.id,
+        }
+    }
+}
+
+impl Drop for BudgetRef {
+    fn drop(&mut self) {
+        self.budgets.release(self.id);
+    }
+}
+
+impl std::fmt::Debug for BudgetRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BudgetRef").field(&self.id).finish()
+    }
 }
 
 /// Thread-safe tree of budget nodes shared by a runtime instance and all its domains.
 pub struct BudgetTree {
-    nodes: Mutex<Vec<Node>>,
+    inner: Mutex<TreeInner>,
     lane_cv: Condvar,
 }
 
@@ -80,26 +233,91 @@ impl BudgetTree {
     /// Create a new budget tree with root node `BudgetId::ROOT` holding `root_limits`.
     pub fn new(root_limits: Limits) -> BudgetTree {
         BudgetTree {
-            nodes: Mutex::new(vec![Node {
-                parent: None,
-                limits: root_limits,
-                requested_lanes: root_limits.lanes,
-                used_mem: 0,
-                used_fuel: 0,
-                used_tasks: 0,
-                used_lanes: 0,
-                closed: false,
-            }]),
+            inner: Mutex::new(TreeInner {
+                slots: vec![Slot {
+                    generation: 0,
+                    node: Some(Node {
+                        parent: None,
+                        limits: root_limits,
+                        requested_lanes: root_limits.lanes,
+                        used_mem: 0,
+                        used_fuel: 0,
+                        used_tasks: 0,
+                        used_lanes: 0,
+                        closed: false,
+                        refcount: 0,
+                        had_ref: false,
+                        live_children: 0,
+                    }),
+                }],
+                free_list: Vec::new(),
+                live_count: 1,
+            }),
             lane_cv: Condvar::new(),
         }
+    }
+
+    /// Number of currently live (non-reclaimed) nodes in this `BudgetTree` (`>= 1` for root).
+    pub fn live_node_count(&self) -> usize {
+        lock_unpoisoned(&self.inner).live_count
+    }
+
+    /// Total allocated slot backing capacity (including recycled free slots).
+    pub fn slot_capacity(&self) -> usize {
+        lock_unpoisoned(&self.inner).slots.len()
+    }
+
+    /// Increment the strong refcount on `id`. Returns `false` if `id` is stale or missing.
+    pub fn retain(&self, id: BudgetId) -> bool {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let Some(n) = inner.get_mut(id) else {
+            return false;
+        };
+        n.refcount = n.refcount.saturating_add(1);
+        n.had_ref = true;
+        true
+    }
+
+    /// Decrement the strong refcount on `id` and cascade-reclaim if now dead and uncharged.
+    pub fn release(&self, id: BudgetId) {
+        let mut inner = lock_unpoisoned(&self.inner);
+        if let Some(n) = inner.get_mut(id) {
+            n.refcount = n.refcount.saturating_sub(1);
+        }
+        inner.try_reclaim(id);
+    }
+
+    /// Acquire a strong RAII [`BudgetRef`] for an existing live node `id`.
+    pub fn hold(tree: &Arc<Self>, id: BudgetId) -> Option<BudgetRef> {
+        if !tree.retain(id) {
+            return None;
+        }
+        Some(BudgetRef {
+            budgets: Arc::clone(tree),
+            id,
+        })
+    }
+
+    /// Mint a child budget node under `parent` and return an RAII [`BudgetRef`] owning the
+    /// initial reference (`refcount = 1`, `#2391`).
+    pub fn split_ref(tree: &Arc<Self>, parent: BudgetId, requested: Limits) -> Option<BudgetRef> {
+        let id = tree.split_inner(parent, requested, true)?;
+        Some(BudgetRef {
+            budgets: Arc::clone(tree),
+            id,
+        })
     }
 
     /// Mint a child budget node under `parent`, clamping `requested` ceilings to `parent`'s
     /// ceilings. Deducts nothing (Invariant 3: ceilings may overcommit; actual charges & D66
     /// lane acquisitions enforce every ancestor's ceiling all-or-nothing).
     pub fn split(&self, parent: BudgetId, requested: Limits) -> Option<BudgetId> {
-        let mut nodes = lock_unpoisoned(&self.nodes);
-        let p = nodes.get(parent.0 as usize)?;
+        self.split_inner(parent, requested, false)
+    }
+
+    fn split_inner(&self, parent: BudgetId, requested: Limits, tracked: bool) -> Option<BudgetId> {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let p = inner.get(parent)?;
         if p.closed {
             return None;
         }
@@ -116,8 +334,7 @@ impl BudgetTree {
             tasks: requested.tasks.min(p.limits.tasks),
             lanes: requested.lanes.min(p.limits.lanes),
         };
-        let id = BudgetId(nodes.len() as u32);
-        nodes.push(Node {
+        let node = Node {
             parent: Some(parent),
             limits: clamped,
             requested_lanes: requested.lanes,
@@ -126,14 +343,37 @@ impl BudgetTree {
             used_tasks: 0,
             used_lanes: 0,
             closed: false,
-        });
+            refcount: u32::from(tracked),
+            had_ref: tracked,
+            live_children: 0,
+        };
+        let id = if let Some(free_idx) = inner.free_list.pop() {
+            let slot = &mut inner.slots[free_idx as usize];
+            debug_assert!(slot.node.is_none());
+            slot.node = Some(node);
+            BudgetId::from_parts(free_idx, slot.generation)
+        } else {
+            let idx = inner.slots.len() as u32;
+            if idx > BudgetId::INDEX_MASK {
+                return None;
+            }
+            inner.slots.push(Slot {
+                generation: 0,
+                node: Some(node),
+            });
+            BudgetId::from_parts(idx, 0)
+        };
+        inner.live_count += 1;
+        if let Some(p_mut) = inner.get_mut(parent) {
+            p_mut.live_children = p_mut.live_children.saturating_add(1);
+        }
         Some(id)
     }
 
     /// The lane ceiling originally requested for `id` (before clamping to `BudgetId::ROOT`).
     pub fn requested_lanes(&self, id: BudgetId) -> u32 {
-        let nodes = lock_unpoisoned(&self.nodes);
-        nodes.get(id.0 as usize).map_or(0, |n| n.requested_lanes)
+        let inner = lock_unpoisoned(&self.inner);
+        inner.get(id).map_or(0, |n| n.requested_lanes)
     }
 
     /// Raise `target`'s ceilings toward `new_limits` using `holder`'s authority (Invariant 3).
@@ -145,15 +385,15 @@ impl BudgetTree {
         if holder == target {
             return false;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
-        let Some(h) = nodes.get(holder.0 as usize) else {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let Some(h) = inner.get(holder) else {
             return false;
         };
         if h.closed {
             return false;
         }
         let holder_limits = h.limits;
-        let Some(t) = nodes.get(target.0 as usize) else {
+        let Some(t) = inner.get(target) else {
             return false;
         };
         if t.closed {
@@ -162,17 +402,20 @@ impl BudgetTree {
         // Verify `holder` is a strict ancestor of `target`.
         let mut cur = t.parent;
         let mut is_descendant = false;
+        let bound = inner.slots.len();
+        let mut steps = 0usize;
         while let Some(anc) = cur {
             if anc == holder {
                 is_descendant = true;
                 break;
             }
-            cur = nodes.get(anc.0 as usize).and_then(|n| n.parent);
+            let next = inner.get(anc).and_then(|n| n.parent);
+            cur = step_ancestor(anc, next, &mut steps, bound);
         }
         if !is_descendant {
             return false;
         }
-        let t_mut = &mut nodes[target.0 as usize];
+        let t_mut = inner.get_mut(target).unwrap();
         t_mut.limits.mem = t_mut.limits.mem.max(new_limits.mem.min(holder_limits.mem));
         t_mut.limits.fuel = t_mut
             .limits
@@ -196,15 +439,15 @@ impl BudgetTree {
         if holder == target {
             return false;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
-        let Some(h) = nodes.get(holder.0 as usize) else {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let Some(h) = inner.get(holder) else {
             return false;
         };
         if h.closed {
             return false;
         }
         let holder_limits = h.limits;
-        let Some(t) = nodes.get(target.0 as usize) else {
+        let Some(t) = inner.get(target) else {
             return false;
         };
         if t.closed {
@@ -212,12 +455,15 @@ impl BudgetTree {
         }
         let mut cur = t.parent;
         let mut is_descendant = false;
+        let bound = inner.slots.len();
+        let mut steps = 0usize;
         while let Some(anc) = cur {
             if anc == holder {
                 is_descendant = true;
                 break;
             }
-            cur = nodes.get(anc.0 as usize).and_then(|n| n.parent);
+            let next = inner.get(anc).and_then(|n| n.parent);
+            cur = step_ancestor(anc, next, &mut steps, bound);
         }
         if !is_descendant {
             return false;
@@ -236,7 +482,7 @@ impl BudgetTree {
                 cur.saturating_add(d).min(cap)
             }
         };
-        let t_mut = &mut nodes[target.0 as usize];
+        let t_mut = inner.get_mut(target).unwrap();
         t_mut.limits.mem =
             t_mut
                 .limits
@@ -262,27 +508,28 @@ impl BudgetTree {
 
     /// Close a non-root budget handle (`Budget.close`). Refuses to close `BudgetId::ROOT`.
     /// Existing live charges stay charged until the owning window/task/lane ends; no new child
-    /// nodes can be split from a closed node.
+    /// nodes can be split from a closed node. Reclaims immediately if unreferenced & uncharged.
     pub fn close(&self, id: BudgetId) -> bool {
         if id == BudgetId::ROOT {
             return false;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
-        let Some(n) = nodes.get_mut(id.0 as usize) else {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let Some(n) = inner.get_mut(id) else {
             return false;
         };
         if n.closed {
             return false;
         }
         n.closed = true;
+        inner.try_reclaim(id);
         true
     }
 
     /// Lower a node's ceilings (e.g., on durable thaw re-hosting — Invariant 3 never raises
     /// ceilings through a thaw hook).
     pub fn lower_limits(&self, id: BudgetId, cap: Limits) -> bool {
-        let mut nodes = lock_unpoisoned(&self.nodes);
-        let Some(n) = nodes.get_mut(id.0 as usize) else {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let Some(n) = inner.get_mut(id) else {
             return false;
         };
         n.limits.mem = n.limits.mem.min(cap.mem);
@@ -295,8 +542,8 @@ impl BudgetTree {
     /// Re-arm `BudgetId::ROOT`'s fuel ceiling for a fresh quiescent prompt activation
     /// (e.g. a compile-once `JitSession` prompt; `#2113`).
     pub fn reset_root_fuel(&self, fuel: u64) {
-        let mut nodes = lock_unpoisoned(&self.nodes);
-        if let Some(root) = nodes.get_mut(BudgetId::ROOT.0 as usize) {
+        let mut inner = lock_unpoisoned(&self.inner);
+        if let Some(root) = inner.get_mut(BudgetId::ROOT) {
             root.limits.fuel = fuel;
             root.used_fuel = 0;
         }
@@ -305,8 +552,8 @@ impl BudgetTree {
     /// Restore `BudgetId::ROOT`'s `used_fuel` counter when rewinding an in-memory checkpoint
     /// (`Moment` / `CheckpointLadder`, `#3361`).
     pub fn set_root_used_fuel(&self, used_fuel: u64) {
-        let mut nodes = lock_unpoisoned(&self.nodes);
-        if let Some(root) = nodes.get_mut(BudgetId::ROOT.0 as usize) {
+        let mut inner = lock_unpoisoned(&self.inner);
+        if let Some(root) = inner.get_mut(BudgetId::ROOT) {
             root.used_fuel = used_fuel;
         }
     }
@@ -327,8 +574,8 @@ impl BudgetTree {
     /// Return `(limits, used)` for a single budget node (for opt-in telemetry / domain inspection,
     /// `#3407`).
     pub fn node_snapshot(&self, id: BudgetId) -> Option<(Limits, Limits)> {
-        let nodes = lock_unpoisoned(&self.nodes);
-        let n = nodes.get(id.0 as usize)?;
+        let inner = lock_unpoisoned(&self.inner);
+        let n = inner.get(id)?;
         let used = Limits {
             mem: n.used_mem,
             fuel: n.used_fuel,
@@ -338,9 +585,27 @@ impl BudgetTree {
         Some((n.limits, used))
     }
 
+    /// O(1) snapshot of a single live budget node (without allocating a full-tree snapshot).
+    pub fn node_snapshot_entry(&self, id: BudgetId) -> Option<BudgetSnapshot> {
+        let inner = lock_unpoisoned(&self.inner);
+        let n = inner.get(id)?;
+        Some(BudgetSnapshot {
+            id,
+            parent: n.parent,
+            limits: n.limits,
+            used_mem: n.used_mem,
+            used_fuel: n.used_fuel,
+            used_tasks: n.used_tasks,
+            used_lanes: n.used_lanes,
+            closed: n.closed,
+        })
+    }
+
     fn remaining_inner(&self, id: BudgetId, include_root_fuel: bool) -> Option<Limits> {
-        let nodes = lock_unpoisoned(&self.nodes);
+        let inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut cur = Some(id);
+        let mut steps = 0usize;
         let mut room = Limits {
             mem: u64::MAX,
             fuel: u64::MAX,
@@ -349,7 +614,7 @@ impl BudgetTree {
         };
         let mut visited = false;
         while let Some(nid) = cur {
-            let n = nodes.get(nid.0 as usize)?;
+            let n = inner.get(nid)?;
             visited = true;
             room.mem = room.mem.min(n.limits.mem.saturating_sub(n.used_mem));
             if include_root_fuel || nid != BudgetId::ROOT {
@@ -357,7 +622,7 @@ impl BudgetTree {
             }
             room.tasks = room.tasks.min(n.limits.tasks.saturating_sub(n.used_tasks));
             room.lanes = room.lanes.min(n.limits.lanes.saturating_sub(n.used_lanes));
-            cur = n.parent;
+            cur = step_ancestor(nid, n.parent, &mut steps, bound);
         }
         visited.then_some(room)
     }
@@ -367,11 +632,13 @@ impl BudgetTree {
         if bytes == 0 {
             return true;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut cur = Some(id);
+        let mut steps = 0usize;
         let mut visited = false;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get(nid.0 as usize) else {
+            let Some(n) = inner.get(nid) else {
                 return false;
             };
             visited = true;
@@ -381,34 +648,41 @@ impl BudgetTree {
             {
                 return false;
             }
-            cur = n.parent;
+            cur = step_ancestor(nid, n.parent, &mut steps, bound);
         }
         if !visited {
             return false;
         }
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let n = &mut nodes[nid.0 as usize];
+            let n = inner.get_mut(nid).unwrap();
             n.used_mem += bytes;
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
         true
     }
 
-    /// Refund `bytes` of `mem` up the ancestry chain from `id`.
+    /// Refund `bytes` of `mem` up the ancestry chain from `id`, cascading reclamation if `id`
+    /// now has zero live refs, children, and charges.
     pub fn refund_mem(&self, id: BudgetId, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get_mut(nid.0 as usize) else {
+            let Some(n) = inner.get_mut(nid) else {
                 break;
             };
             n.used_mem = n.used_mem.saturating_sub(bytes);
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
+        inner.try_reclaim(id);
     }
 
     /// Unconditionally charge `bytes` of `mem` up the ancestry chain from `id` (past ceilings),
@@ -417,22 +691,25 @@ impl BudgetTree {
         if bytes == 0 {
             return;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get_mut(nid.0 as usize) else {
+            let Some(n) = inner.get_mut(nid) else {
                 break;
             };
             n.used_mem = n.used_mem.saturating_add(bytes);
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
     }
 
     /// Current `mem` usage recorded on budget node `id` (for deterministic debugger checkpoint
     /// accounting restore).
     pub fn used_mem(&self, id: BudgetId) -> u64 {
-        let nodes = lock_unpoisoned(&self.nodes);
-        nodes.get(id.0 as usize).map_or(0, |n| n.used_mem)
+        let inner = lock_unpoisoned(&self.inner);
+        inner.get(id).map_or(0, |n| n.used_mem)
     }
 
     /// All-or-nothing charge of `count` live tasks up the ancestry chain from `id`.
@@ -440,11 +717,13 @@ impl BudgetTree {
         if count == 0 {
             return true;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut cur = Some(id);
+        let mut steps = 0usize;
         let mut visited = false;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get(nid.0 as usize) else {
+            let Some(n) = inner.get(nid) else {
                 return false;
             };
             visited = true;
@@ -454,34 +733,40 @@ impl BudgetTree {
             {
                 return false;
             }
-            cur = n.parent;
+            cur = step_ancestor(nid, n.parent, &mut steps, bound);
         }
         if !visited {
             return false;
         }
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let n = &mut nodes[nid.0 as usize];
+            let n = inner.get_mut(nid).unwrap();
             n.used_tasks += count;
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
         true
     }
 
-    /// Refund `count` tasks up the ancestry chain from `id`.
+    /// Refund `count` tasks up the ancestry chain from `id`, cascading reclamation if dead.
     pub fn refund_tasks(&self, id: BudgetId, count: u64) {
         if count == 0 {
             return;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get_mut(nid.0 as usize) else {
+            let Some(n) = inner.get_mut(nid) else {
                 break;
             };
             n.used_tasks = n.used_tasks.saturating_sub(count);
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
+        inner.try_reclaim(id);
     }
 
     /// Draw up to `want` fuel units from `id` and every ancestor (Decision 30).
@@ -490,30 +775,34 @@ impl BudgetTree {
         if want == 0 {
             return 0;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut avail = want;
         let mut cur = Some(id);
+        let mut steps = 0usize;
         let mut visited = false;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get(nid.0 as usize) else {
+            let Some(n) = inner.get(nid) else {
                 return 0;
             };
             visited = true;
             if n.limits.fuel != u64::MAX {
                 avail = avail.min(n.limits.fuel.saturating_sub(n.used_fuel));
             }
-            cur = n.parent;
+            cur = step_ancestor(nid, n.parent, &mut steps, bound);
         }
         if !visited || avail == 0 {
             return 0;
         }
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let n = &mut nodes[nid.0 as usize];
+            let n = inner.get_mut(nid).unwrap();
             if n.limits.fuel != u64::MAX {
                 n.used_fuel = n.used_fuel.saturating_add(avail);
             }
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
         avail
     }
@@ -525,19 +814,21 @@ impl BudgetTree {
         if max_chunk == 0 {
             return 0;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut min_room = u64::MAX;
         let mut cur = Some(id);
+        let mut steps = 0usize;
         let mut visited = false;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get(nid.0 as usize) else {
+            let Some(n) = inner.get(nid) else {
                 return 0;
             };
             visited = true;
             if n.limits.fuel != u64::MAX {
                 min_room = min_room.min(n.limits.fuel.saturating_sub(n.used_fuel));
             }
-            cur = n.parent;
+            cur = step_ancestor(nid, n.parent, &mut steps, bound);
         }
         if !visited || min_room == 0 {
             return 0;
@@ -551,12 +842,14 @@ impl BudgetTree {
             return 0;
         }
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let n = &mut nodes[nid.0 as usize];
+            let n = inner.get_mut(nid).unwrap();
             if n.limits.fuel != u64::MAX {
                 n.used_fuel = n.used_fuel.saturating_add(take);
             }
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
         take
     }
@@ -567,29 +860,33 @@ impl BudgetTree {
         if amount == 0 {
             return true;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut cur = Some(id);
+        let mut steps = 0usize;
         let mut visited = false;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get(nid.0 as usize) else {
+            let Some(n) = inner.get(nid) else {
                 return false;
             };
             visited = true;
             if n.limits.fuel != u64::MAX && n.limits.fuel.saturating_sub(n.used_fuel) < amount {
                 return false;
             }
-            cur = n.parent;
+            cur = step_ancestor(nid, n.parent, &mut steps, bound);
         }
         if !visited {
             return false;
         }
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let n = &mut nodes[nid.0 as usize];
+            let n = inner.get_mut(nid).unwrap();
             if n.limits.fuel != u64::MAX {
                 n.used_fuel = n.used_fuel.saturating_add(amount);
             }
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
         true
     }
@@ -599,16 +896,19 @@ impl BudgetTree {
         if unused == 0 {
             return;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get_mut(nid.0 as usize) else {
+            let Some(n) = inner.get_mut(nid) else {
                 break;
             };
             if n.limits.fuel != u64::MAX {
                 n.used_fuel = n.used_fuel.saturating_sub(unused);
             }
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
     }
 
@@ -617,8 +917,8 @@ impl BudgetTree {
         if count == 0 {
             return true;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
-        try_acquire_lanes_locked(&mut nodes, id, count)
+        let mut inner = lock_unpoisoned(&self.inner);
+        try_acquire_lanes_locked(&mut inner, id, count)
     }
 
     /// Acquire one D66 execution lane along the ancestry chain from `id` to root.
@@ -633,41 +933,45 @@ impl BudgetTree {
         id: BudgetId,
         mut is_aborted: impl FnMut() -> bool,
     ) -> bool {
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
         loop {
             if is_aborted() {
                 return false;
             }
-            if try_acquire_lanes_locked(&mut nodes, id, 1) {
+            if try_acquire_lanes_locked(&mut inner, id, 1) {
                 return true;
             }
-            if lanes_cap_locked(&nodes, id) == 0 {
+            if lanes_cap_locked(&inner, id) == 0 {
                 return false;
             }
-            nodes = wait_unpoisoned(&self.lane_cv, nodes);
+            inner = wait_unpoisoned(&self.lane_cv, inner);
         }
     }
 
     /// Wake all carriers waiting in [`Self::acquire_lane_blocking`] (e.g. when a domain ends).
     pub fn notify_lane_waiters(&self) {
-        let _nodes = lock_unpoisoned(&self.nodes);
+        let _inner = lock_unpoisoned(&self.inner);
         self.lane_cv.notify_all();
     }
 
-    /// Release `count` D66 execution lanes back up the ancestry chain.
+    /// Release `count` D66 execution lanes back up the ancestry chain, cascading reclamation if dead.
     pub fn release_lanes(&self, id: BudgetId, count: u32) {
         if count == 0 {
             return;
         }
-        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut inner = lock_unpoisoned(&self.inner);
+        let bound = inner.slots.len();
         let mut cur = Some(id);
+        let mut steps = 0usize;
         while let Some(nid) = cur {
-            let Some(n) = nodes.get_mut(nid.0 as usize) else {
+            let Some(n) = inner.get_mut(nid) else {
                 break;
             };
             n.used_lanes = n.used_lanes.saturating_sub(count);
-            cur = n.parent;
+            let parent = n.parent;
+            cur = step_ancestor(nid, parent, &mut steps, bound);
         }
+        inner.try_reclaim(id);
         self.lane_cv.notify_all();
     }
 
@@ -679,27 +983,59 @@ impl BudgetTree {
     /// Effective D66 parallelism ceiling along the ancestry chain from `id` to root
     /// (`min(n.limits.lanes)` — reported to guests via `self.parallelism` op 19).
     pub fn lanes_cap(&self, id: BudgetId) -> u32 {
-        let nodes = lock_unpoisoned(&self.nodes);
-        lanes_cap_locked(&nodes, id)
+        let inner = lock_unpoisoned(&self.inner);
+        lanes_cap_locked(&inner, id)
     }
 
-    /// Snapshot all nodes (for durability / inspection).
-    pub fn snapshot(&self) -> Vec<BudgetSnapshot> {
-        let nodes = lock_unpoisoned(&self.nodes);
-        nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| BudgetSnapshot {
-                id: BudgetId(i as u32),
-                parent: n.parent,
+    /// Compact all live nodes into topological order with dense `BudgetId(0..K)` (every parent
+    /// strictly precedes its children, `generation == 0`) and return `(snaps, old_to_dense)`.
+    pub fn snapshot_compacted(&self) -> (Vec<BudgetSnapshot>, HashMap<BudgetId, BudgetId>) {
+        let inner = lock_unpoisoned(&self.inner);
+        // Build parent -> live children adjacency list for deterministic BFS topological order.
+        let mut children_of: HashMap<BudgetId, Vec<BudgetId>> = HashMap::new();
+        for (idx, slot) in inner.slots.iter().enumerate() {
+            if let Some(ref n) = slot.node {
+                let id = BudgetId::from_parts(idx as u32, slot.generation);
+                if let Some(p) = n.parent {
+                    children_of.entry(p).or_default().push(id);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(inner.live_count);
+        let mut remap = HashMap::with_capacity(inner.live_count);
+        let mut q = VecDeque::new();
+        if inner.get(BudgetId::ROOT).is_some() {
+            q.push_back(BudgetId::ROOT);
+        }
+        while let Some(old_id) = q.pop_front() {
+            let Some(n) = inner.get(old_id) else {
+                continue;
+            };
+            let new_id = BudgetId(out.len() as u32);
+            remap.insert(old_id, new_id);
+            let new_parent = n.parent.and_then(|p| remap.get(&p).copied());
+            out.push(BudgetSnapshot {
+                id: new_id,
+                parent: new_parent,
                 limits: n.limits,
                 used_mem: n.used_mem,
                 used_fuel: n.used_fuel,
                 used_tasks: n.used_tasks,
                 used_lanes: n.used_lanes,
                 closed: n.closed,
-            })
-            .collect()
+            });
+            if let Some(kids) = children_of.get(&old_id) {
+                for &k in kids {
+                    q.push_back(k);
+                }
+            }
+        }
+        (out, remap)
+    }
+
+    /// Snapshot all live nodes compacted to dense `0..K` (for durability / inspection).
+    pub fn snapshot(&self) -> Vec<BudgetSnapshot> {
+        self.snapshot_compacted().0
     }
 
     /// Restore a [`BudgetTree`] from durable snapshots, failing closed if any untrusted node
@@ -711,6 +1047,9 @@ impl BudgetTree {
     ) -> Result<BudgetTree, &'static str> {
         if snaps.is_empty() {
             return Ok(BudgetTree::new(host_root_limits));
+        }
+        if snaps.len() > BudgetId::INDEX_MASK as usize {
+            return Err("budget tree exceeds maximum node capacity");
         }
         let mut nodes: Vec<Node> = Vec::with_capacity(snaps.len());
         for (idx, s) in snaps.iter().enumerate() {
@@ -754,6 +1093,10 @@ impl BudgetTree {
             if s.used_fuel > s.limits.fuel {
                 return Err("restored fuel usage exceeds ceiling");
             }
+            if let Some(p) = s.parent {
+                nodes[p.0 as usize].live_children =
+                    nodes[p.0 as usize].live_children.saturating_add(1);
+            }
             nodes.push(Node {
                 parent: s.parent,
                 limits: s.limits,
@@ -763,6 +1106,9 @@ impl BudgetTree {
                 used_tasks: s.used_tasks,
                 used_lanes: 0, // lanes are re-acquired live by restored Carriers
                 closed: s.closed,
+                refcount: 0,
+                had_ref: false,
+                live_children: 0,
             });
         }
         // Invariant 3 (#3149): every charge walks up to the root, so no parent's reported usage
@@ -794,16 +1140,28 @@ impl BudgetTree {
                     .ok_or("restored subtree fuel usage overflow")?;
             }
         }
+        let live_count = nodes.len();
+        let slots = nodes
+            .into_iter()
+            .map(|n| Slot {
+                generation: 0,
+                node: Some(n),
+            })
+            .collect();
         Ok(BudgetTree {
-            nodes: Mutex::new(nodes),
+            inner: Mutex::new(TreeInner {
+                slots,
+                free_list: Vec::new(),
+                live_count,
+            }),
             lane_cv: Condvar::new(),
         })
     }
 
-    /// True if `id` names an existing node in this `BudgetTree`.
+    /// True if `id` names a currently live node in this `BudgetTree`.
     pub fn has_node(&self, id: BudgetId) -> bool {
-        let nodes = lock_unpoisoned(&self.nodes);
-        (id.0 as usize) < nodes.len()
+        let inner = lock_unpoisoned(&self.inner);
+        inner.get(id).is_some()
     }
 
     /// Invariant 3 (`#3149` / `#3160`): reconcile the root node's usage against the actual
@@ -811,8 +1169,8 @@ impl BudgetTree {
     /// Never allows a forged `used_mem = 0` or `used_tasks = 0` to hide live cut resources or
     /// exceed the restoring host's ceiling.
     pub fn ensure_min_root_usage(&self, min_mem: u64, min_tasks: u64) -> Result<(), &'static str> {
-        let mut nodes = lock_unpoisoned(&self.nodes);
-        let Some(root) = nodes.first_mut() else {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let Some(root) = inner.get_mut(BudgetId::ROOT) else {
             return Err("budget tree missing root node");
         };
         let eff_mem = root.used_mem.max(min_mem);
@@ -829,45 +1187,40 @@ impl BudgetTree {
     }
 }
 
-/// Advance one step up the `BudgetTree` ancestry chain while asserting strict topological parent
-/// ordering (`parent < nid`) and bounding total steps to `node_count` so a malformed tree can
-/// never infinite-loop (`#3315`).
+/// Advance one step up the `BudgetTree` ancestry chain while guarding against self-loops and
+/// bounding total steps to `slot_count` so a malformed tree can never infinite-loop (`#3315`,
+/// `#2391`).
 #[inline]
 fn step_ancestor(
     nid: BudgetId,
     parent: Option<BudgetId>,
     steps: &mut usize,
-    node_count: usize,
+    slot_count: usize,
 ) -> Option<BudgetId> {
     *steps += 1;
     debug_assert!(
-        *steps <= node_count,
-        "BudgetTree ancestor walk exceeded node_count ({node_count})"
+        *steps <= slot_count,
+        "BudgetTree ancestor walk exceeded slot_count ({slot_count})"
     );
-    if *steps > node_count {
+    if *steps > slot_count {
         return None;
     }
     if let Some(p) = parent {
-        debug_assert!(
-            p.0 < nid.0,
-            "BudgetTree parent id {} must be strictly less than child id {}",
-            p.0,
-            nid.0
-        );
-        if p.0 >= nid.0 {
+        debug_assert!(p != nid, "BudgetTree self-cycle on id {:?}", nid);
+        if p == nid {
             return None;
         }
     }
     parent
 }
 
-fn try_acquire_lanes_locked(nodes: &mut [Node], id: BudgetId, count: u32) -> bool {
-    let bound = nodes.len();
+fn try_acquire_lanes_locked(inner: &mut TreeInner, id: BudgetId, count: u32) -> bool {
+    let bound = inner.slots.len();
     let mut cur = Some(id);
     let mut steps = 0usize;
     let mut visited = false;
     while let Some(nid) = cur {
-        let Some(n) = nodes.get(nid.0 as usize) else {
+        let Some(n) = inner.get(nid) else {
             return false;
         };
         visited = true;
@@ -885,7 +1238,7 @@ fn try_acquire_lanes_locked(nodes: &mut [Node], id: BudgetId, count: u32) -> boo
     let mut cur = Some(id);
     let mut steps = 0usize;
     while let Some(nid) = cur {
-        let n = &mut nodes[nid.0 as usize];
+        let n = inner.get_mut(nid).unwrap();
         n.used_lanes += count;
         let parent = n.parent;
         cur = step_ancestor(nid, parent, &mut steps, bound);
@@ -893,14 +1246,14 @@ fn try_acquire_lanes_locked(nodes: &mut [Node], id: BudgetId, count: u32) -> boo
     true
 }
 
-fn lanes_cap_locked(nodes: &[Node], id: BudgetId) -> u32 {
-    let bound = nodes.len();
+fn lanes_cap_locked(inner: &TreeInner, id: BudgetId) -> u32 {
+    let bound = inner.slots.len();
     let mut cur = Some(id);
     let mut steps = 0usize;
     let mut cap = u32::MAX;
     let mut visited = false;
     while let Some(nid) = cur {
-        let Some(n) = nodes.get(nid.0 as usize) else {
+        let Some(n) = inner.get(nid) else {
             return 0;
         };
         visited = true;
@@ -918,30 +1271,39 @@ fn lanes_cap_locked(nodes: &[Node], id: BudgetId) -> u32 {
 ///
 /// Every capability host buffer (pipes, stdout/stderr, memfs, sockets, offer queues) allocates
 /// its byte charge through `CapPool`; dropping a [`CapAlloc`] automatically refunds `Budget.mem`.
+/// Holds a strong [`BudgetRef`] so the paying budget node stays alive while any `CapPool` exists
+/// (`#2391`).
 #[derive(Clone)]
 pub struct CapPool {
-    budgets: Arc<BudgetTree>,
-    budget: BudgetId,
+    budget_ref: BudgetRef,
 }
 
 impl CapPool {
     pub fn new(budgets: Arc<BudgetTree>, budget: BudgetId) -> CapPool {
-        CapPool { budgets, budget }
+        let _ = budgets.retain(budget);
+        CapPool {
+            budget_ref: BudgetRef {
+                budgets,
+                id: budget,
+            },
+        }
     }
 
     #[inline]
     pub fn budget(&self) -> BudgetId {
-        self.budget
+        self.budget_ref.id()
     }
 
     /// Reserve `bytes` of host-buffer memory against `self.budget`, returning an RAII [`CapAlloc`].
     pub fn try_alloc(&self, bytes: u64) -> Option<CapAlloc> {
-        if !self.budgets.charge_mem(self.budget, bytes) {
+        let budgets = self.budget_ref.budgets();
+        let budget = self.budget_ref.id();
+        if !budgets.charge_mem(budget, bytes) {
             return None;
         }
         Some(CapAlloc {
-            budgets: Arc::clone(&self.budgets),
-            budget: self.budget,
+            budgets: Arc::clone(budgets),
+            budget,
             bytes,
         })
     }
@@ -1103,13 +1465,15 @@ impl HostCharge {
     #[inline]
     fn set(&mut self, bytes: u64, forced: bool) -> bool {
         if let Some(p) = self.payer.as_ref() {
+            let budgets = p.budget_ref.budgets();
+            let budget = p.budget_ref.id();
             if bytes < self.bytes {
-                p.budgets.refund_mem(p.budget, self.bytes - bytes);
+                budgets.refund_mem(budget, self.bytes - bytes);
             } else if bytes > self.bytes {
                 let delta = bytes - self.bytes;
                 if forced {
-                    p.budgets.force_charge_mem(p.budget, delta);
-                } else if !p.budgets.charge_mem(p.budget, delta) {
+                    budgets.force_charge_mem(budget, delta);
+                } else if !budgets.charge_mem(budget, delta) {
                     return false;
                 }
             }
@@ -1603,5 +1967,94 @@ mod tests {
         assert!(!tree.acquire_lane(BudgetId::ROOT)); // root capped at 2
         tree.release_lane(child);
         assert!(tree.acquire_lane(child));
+    }
+
+    #[test]
+    fn budget_tree_reclaims_and_compacts_2391() {
+        let root_lim = Limits {
+            mem: 1024 * 1024,
+            fuel: 1_000_000,
+            tasks: 64,
+            lanes: 4,
+        };
+        let tree = Arc::new(BudgetTree::new(root_lim));
+        let child_lim = Limits {
+            mem: 4096,
+            fuel: 100,
+            tasks: 4,
+            lanes: 2,
+        };
+
+        // 1. 5,000 sequential split/charge/fuel/refund/drop cycles reuse slot 1 with zero growth.
+        let mut prev_id = None;
+        for _ in 0..5000 {
+            let bref = BudgetTree::split_ref(&tree, BudgetId::ROOT, child_lim).unwrap();
+            let id = bref.id();
+            assert_eq!(id.index(), 1);
+            if let Some(old) = prev_id {
+                assert_ne!(id, old, "reused slot must advance generation");
+                assert!(!tree.has_node(old), "stale generation must be rejected");
+                assert!(tree.remaining(old).is_none());
+                assert!(!tree.charge_mem(old, 16));
+            }
+            assert!(tree.charge_mem(id, 1024));
+            assert_eq!(tree.draw_fuel(id, 10), 10);
+            tree.refund_mem(id, 1024);
+            drop(bref);
+            assert_eq!(tree.live_node_count(), 1);
+            prev_id = Some(id);
+        }
+        assert_eq!(tree.slot_capacity(), 2);
+        assert_eq!(tree.snapshot().len(), 1);
+        assert_eq!(tree.snapshot()[0].used_fuel, 50_000);
+
+        // 2. Cascade reclamation: parent closed & dropped while grandchild holds live charge;
+        //    both stay alive until grandchild's charge refunds, then both cascade-reclaim.
+        let p = BudgetTree::split_ref(&tree, BudgetId::ROOT, child_lim).unwrap();
+        let pid = p.id();
+        let g = BudgetTree::split_ref(&tree, pid, child_lim).unwrap();
+        let gid = g.id();
+        let pool = CapPool::new(Arc::clone(&tree), gid);
+        let alloc = pool.try_alloc(512).unwrap();
+        assert!(tree.close(pid));
+        drop(p);
+        drop(g);
+        assert_eq!(tree.live_node_count(), 3, "CapPool + charge pin ancestry");
+        drop(pool);
+        assert_eq!(tree.live_node_count(), 3, "live charge still pins ancestry");
+        drop(alloc);
+        assert_eq!(
+            tree.live_node_count(),
+            1,
+            "final refund cascades reclamation through closed parent"
+        );
+
+        // 3. Reused slot with child.index() < parent.index() still compacts topologically and
+        //    restores cleanly via `restore_from_snapshots`.
+        let a = BudgetTree::split_ref(&tree, BudgetId::ROOT, child_lim).unwrap(); // slot 1 or 2
+        let b = BudgetTree::split_ref(&tree, BudgetId::ROOT, child_lim).unwrap();
+        let bid = b.id();
+        let aid_idx = a.id().index();
+        drop(a); // frees aid_idx
+        let c = BudgetTree::split_ref(&tree, bid, child_lim).unwrap(); // reuses aid_idx as child of b
+        assert_eq!(c.id().index(), aid_idx);
+        assert!(tree.charge_mem(c.id(), 256));
+        let (snaps, remap) = tree.snapshot_compacted();
+        assert_eq!(snaps.len(), 3);
+        let new_b = remap[&bid];
+        let new_c = remap[&c.id()];
+        assert!(
+            new_b.0 < new_c.0,
+            "parent must precede child in compact snap"
+        );
+        let restored = BudgetTree::restore_from_snapshots(&snaps, root_lim).unwrap();
+        assert_eq!(restored.live_node_count(), 3);
+        assert_eq!(restored.used_mem(new_c), 256);
+        assert_eq!(restored.used_mem(new_b), 256);
+        assert_eq!(restored.used_mem(BudgetId::ROOT), 256);
+        tree.refund_mem(c.id(), 256);
+        drop(c);
+        drop(b);
+        assert_eq!(tree.live_node_count(), 1);
     }
 }

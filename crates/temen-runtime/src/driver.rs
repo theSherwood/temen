@@ -27,11 +27,12 @@ use temen_bytecode::{
 };
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
-    BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, Domain,
-    DomainControl, EpochLock, FiberResumeClaim, FuelCell, GuestMem, LaneGuard, LifecycleHooks,
-    MemSpaceId, ParkDecision, PollAction, PollFlags, ServeQueue, Step, Trap, TypeId, WaitIndex,
-    WaitKey, WaitSlot, WaitableId, WaiterSpec, WakeReason, YieldReason, ERRNO_EBADF, FIBER_PARKED,
-    FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_OK, WAIT_TIMED_OUT,
+    BudgetId, BudgetRef, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind,
+    Domain, DomainControl, EpochLock, FiberResumeClaim, FuelCell, GuestMem, LaneGuard,
+    LifecycleHooks, MemSpaceId, ParkDecision, PollAction, PollFlags, ServeQueue, Step, Trap,
+    TypeId, WaitIndex, WaitKey, WaitSlot, WaitableId, WaiterSpec, WakeReason, YieldReason,
+    ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_OK,
+    WAIT_TIMED_OUT,
 };
 
 /// One symbolized source frame captured at a guest trap (`-g` debug info, §5 W3).
@@ -122,6 +123,9 @@ pub struct RunOutput {
     /// Symbolized guest source backtrace (innermost frame first) when the domain trapped and
     /// carried `-g` debug info (§5 W3). Empty on normal return/exit or without `-g`.
     pub trap_backtrace: Vec<TrapFrameLoc>,
+    /// Guest fiber handle (`Some(handle)`) when the domain trapped inside a resumed guest fiber,
+    /// or `None` when the trap originated in the root / a thread outside any fiber (`#3161`).
+    pub trap_fiber: Option<i64>,
     /// Window-relative faulting guest address when the run (or a detached child) trapped with
     /// `Trap::MemoryFault`.
     pub fault_addr: Option<u64>,
@@ -228,6 +232,188 @@ pub(crate) struct FiberParkInfo {
     pub(crate) deadline: Option<Deadline>,
     pub(crate) ctx: ContextId,
     pub(crate) reexec_on_wake: bool,
+}
+
+const FIBER_RECORD_CHUNK: usize = 64;
+const FIBER_RECORD_CHUNKS: usize = 1024; // 65,536 fibers max (matches MAX_FIBER_SLOTS)
+
+#[repr(align(64))]
+pub(crate) struct FiberRecordSlot(Mutex<Option<(ContextId, FiberRecord)>>);
+
+/// Cache-line-isolated per-slot [`FiberRecord`] slab (`#3126`).
+///
+/// Replaces the domain-wide `Mutex<FastIdMap<ContextId, FiberRecord>>` so concurrent vCPUs
+/// resuming distinct fibers contend on zero shared locks or cache lines.
+type FiberRecordChunkDir = std::sync::OnceLock<Box<[std::sync::OnceLock<Box<[FiberRecordSlot]>>]>>;
+
+pub(crate) struct FiberRecordSlab {
+    first: std::sync::OnceLock<Box<[FiberRecordSlot]>>,
+    chunks: FiberRecordChunkDir,
+    high_water: AtomicU32,
+}
+
+impl FiberRecordSlab {
+    pub(crate) fn new() -> Self {
+        Self {
+            first: std::sync::OnceLock::new(),
+            chunks: std::sync::OnceLock::new(),
+            high_water: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn slot_ref(&self, slot: u32) -> Option<&FiberRecordSlot> {
+        let idx = slot as usize;
+        if idx < FIBER_RECORD_CHUNK {
+            return Some(&self.first.get()?[idx]);
+        }
+        let ci = idx / FIBER_RECORD_CHUNK;
+        if ci >= FIBER_RECORD_CHUNKS {
+            return None;
+        }
+        let dir = self.chunks.get()?;
+        let chunk = dir[ci].get()?;
+        Some(&chunk[idx % FIBER_RECORD_CHUNK])
+    }
+
+    fn slot_or_alloc(&self, slot: u32) -> &FiberRecordSlot {
+        let idx = slot as usize;
+        if idx < FIBER_RECORD_CHUNK {
+            let chunk = self.first.get_or_init(|| {
+                (0..FIBER_RECORD_CHUNK)
+                    .map(|_| FiberRecordSlot(Mutex::new(None)))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+            return &chunk[idx];
+        }
+        let ci = idx / FIBER_RECORD_CHUNK;
+        assert!(ci < FIBER_RECORD_CHUNKS, "fiber slot out of slab range");
+        let dir = self.chunks.get_or_init(|| {
+            (0..FIBER_RECORD_CHUNKS)
+                .map(|_| std::sync::OnceLock::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let chunk = dir[ci].get_or_init(|| {
+            (0..FIBER_RECORD_CHUNK)
+                .map(|_| FiberRecordSlot(Mutex::new(None)))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        &chunk[idx % FIBER_RECORD_CHUNK]
+    }
+
+    pub(crate) fn insert(&self, handle: i64, ctx: ContextId, rec: FiberRecord) {
+        let (slot, _) = temen_kernel::unpack_fiber_handle(handle);
+        let cell = self.slot_or_alloc(slot);
+        *cell.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((ctx, rec));
+        self.high_water.fetch_max(slot + 1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn with_slot_ctx_mut<R>(
+        &self,
+        slot: u32,
+        ctx: ContextId,
+        f: impl FnOnce(&mut FiberRecord) -> R,
+    ) -> Option<R> {
+        let cell = self.slot_ref(slot)?;
+        let mut g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (c, rec) = g.as_mut()?;
+        if *c != ctx {
+            return None;
+        }
+        Some(f(rec))
+    }
+
+    #[inline]
+    pub(crate) fn with_handle_ctx_mut<R>(
+        &self,
+        handle: i64,
+        ctx: ContextId,
+        f: impl FnOnce(&mut FiberRecord) -> R,
+    ) -> Option<R> {
+        let (slot, _) = temen_kernel::unpack_fiber_handle(handle);
+        self.with_slot_ctx_mut(slot, ctx, f)
+    }
+
+    #[inline]
+    pub(crate) fn with_handle_mut<R>(
+        &self,
+        handle: i64,
+        f: impl FnOnce(&mut FiberRecord) -> R,
+    ) -> Option<R> {
+        let target = temen_kernel::unpack_fiber_handle(handle);
+        let cell = self.slot_ref(target.0)?;
+        let mut g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, rec) = g.as_mut()?;
+        if temen_kernel::unpack_fiber_handle(rec.handle) != target {
+            return None;
+        }
+        Some(f(rec))
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[inline]
+    pub(crate) fn with_ctx_mut<R>(
+        &self,
+        domain: &Domain,
+        ctx: ContextId,
+        f: impl FnOnce(&mut FiberRecord) -> R,
+    ) -> Option<R> {
+        let slot = domain.fiber_slot_for_ctx(ctx)?;
+        self.with_slot_ctx_mut(slot, ctx, f)
+    }
+
+    #[inline]
+    pub(crate) fn remove_by_handle_ctx(&self, handle: i64, ctx: ContextId) -> Option<FiberRecord> {
+        let (slot, _) = temen_kernel::unpack_fiber_handle(handle);
+        let cell = self.slot_ref(slot)?;
+        let mut g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(c, _)| *c == ctx) {
+            g.take().map(|(_, rec)| rec)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn for_each_mut(&self, mut f: impl FnMut(ContextId, &mut FiberRecord)) {
+        let len = self.high_water.load(Ordering::Acquire);
+        for slot in 0..len {
+            let Some(cell) = self.slot_ref(slot) else {
+                continue;
+            };
+            let mut g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ctx, ref mut rec)) = *g {
+                f(ctx, rec);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn with_all_slots<R>(
+        &self,
+        f: impl FnOnce(&[std::sync::MutexGuard<'_, Option<(ContextId, FiberRecord)>>]) -> R,
+    ) -> R {
+        let len = self.high_water.load(Ordering::Acquire);
+        let mut guards = Vec::new();
+        for slot in 0..len {
+            if let Some(cell) = self.slot_ref(slot) {
+                guards.push(cell.0.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+        f(&guards)
+    }
+
+    pub(crate) fn clear(&self) {
+        let len = self.high_water.load(Ordering::Acquire);
+        for slot in 0..len {
+            if let Some(cell) = self.slot_ref(slot) {
+                *cell.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -569,6 +755,8 @@ impl DomainImage {
                         null_guard,
                         page_size,
                         backed_pages: None,
+                        backed_base_page: 0,
+                        backed_flat: &[],
                         demand_limit,
                     },
                     None => MemView::NONE,
@@ -656,6 +844,13 @@ pub(crate) struct HeldGate {
     /// `OfferPolicy::Single` admission flag (`false` = idle / parked, `true` = running).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) busy: Arc<AtomicBool>,
+    /// Number of threads currently waiting on `wait_cv` (in `acquire_busy` or
+    /// `wait_for_zero_active`), so uncontended `release_busy` / `HeldActiveGuard::drop` skips
+    /// both `wait_lock` and `wait_cv.notify_all()` (`#2933`).
+    pub(crate) waiters: AtomicUsize,
+    /// Reusable pre-registered `ContextId` (`0` = empty, `ctx.0 + 1` = available) so uncontended
+    /// `call_held` avoids locking `Domain::table` twice per call (`#2933`).
+    pub(crate) cached_ctx: std::sync::atomic::AtomicU32,
     /// Condition variable notified whenever `rested` becomes `true`, `busy` becomes `false`,
     /// `active_calls` reaches 0, or the held domain (or a calling child domain) ends.
     wait_lock: Mutex<()>,
@@ -667,6 +862,14 @@ pub(crate) struct HeldGate {
     pub(crate) root_tls: AtomicI64,
 }
 
+struct HeldWaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for HeldWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl HeldGate {
     pub(crate) fn new() -> HeldGate {
         HeldGate {
@@ -674,6 +877,8 @@ impl HeldGate {
             rested: AtomicBool::new(false),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             busy: Arc::new(AtomicBool::new(false)),
+            waiters: AtomicUsize::new(0),
+            cached_ctx: std::sync::atomic::AtomicU32::new(0),
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
             active_calls: AtomicUsize::new(0),
@@ -688,6 +893,15 @@ impl HeldGate {
     }
 
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[inline]
+    pub(crate) fn notify_if_waiters(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Acquire) > 0 {
+            self.notify_all();
+        }
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) fn mark_rested(&self, tls: i64) {
         self.root_tls.store(tls, Ordering::Release);
         let _g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -696,17 +910,37 @@ impl HeldGate {
     }
 
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[inline]
     pub(crate) fn release_busy(&self) {
-        let _g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.busy.store(false, Ordering::Release);
-        self.wait_cv.notify_all();
+        self.notify_if_waiters();
     }
 
     /// Block until this held domain is rested and `busy` transitions `false -> true`, or return
     /// `false` if `world` (or `caller`, if present) has already ended.
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[inline]
     pub(crate) fn acquire_busy(&self, world: &DomainWorld, caller: Option<&DomainWorld>) -> bool {
+        // Uncontended fast path (`#2933`): zero mutex locks when rested, live, and idle.
+        if self.rested.load(Ordering::Acquire)
+            && !world.domain.poll_flags().contains(PollFlags::ENDED)
+            && caller.is_none_or(|c| !c.domain.poll_flags().contains(PollFlags::ENDED))
+            && self
+                .busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return true;
+        }
+        self.acquire_busy_slow(world, caller)
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[cold]
+    fn acquire_busy_slow(&self, world: &DomainWorld, caller: Option<&DomainWorld>) -> bool {
         let mut g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _wg = HeldWaiterGuard(&self.waiters);
         loop {
             if world.domain.terminal_exit().is_some()
                 || caller.is_some_and(|c| c.domain.terminal_exit().is_some())
@@ -727,43 +961,17 @@ impl HeldGate {
 
     /// Wait until all in-flight held activations have unwound after domain end.
     pub(crate) fn wait_for_zero_active(&self) {
+        if self.active_calls.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _wg = HeldWaiterGuard(&self.waiters);
         while self.active_calls.load(Ordering::Acquire) > 0 {
             g = self.wait_cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
-
-/// Fast multiplicative hasher for dense integer IDs (`ContextId`, etc.) on the hot fiber-switch
-/// path, avoiding per-lookup SipHash overhead.
-#[derive(Default)]
-pub(crate) struct FastIdHasher(u64);
-
-impl std::hash::Hasher for FastIdHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
-    }
-}
-
-pub(crate) type FastIdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastIdHasher>>;
 
 /// Staged `self.clone_caller` plan on `Engine::Cranelift` while the caller unwinds (`#2855`, `#3319`).
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -801,6 +1009,8 @@ pub struct DomainWorld {
     pub domain: Arc<Domain>,
     pub waits: Arc<WaitIndex>,
     pub budgets: Arc<BudgetTree>,
+    /// Strong RAII ref pinning `domain.budget` until `finish_domain` completes (`#2391`).
+    budget_ref: Mutex<Option<BudgetRef>>,
     pub ctl: DomainControl,
     pub serve: Arc<ServeQueue>,
     pub(crate) image: RwLock<Arc<DomainImage>>,
@@ -885,7 +1095,7 @@ pub struct DomainWorld {
     /// Latched once a host-captured `FrameSnap` freeze is active on this domain (`#3318`).
     frame_freezing: AtomicBool,
     pub(crate) next_carrier: AtomicU32,
-    pub(crate) fibers: Mutex<FastIdMap<ContextId, FiberRecord>>,
+    pub(crate) fibers: FiberRecordSlab,
     /// Count of fibers currently parked with a finite deadline (`rec.parked.deadline.is_some()`),
     /// letting `expire_fiber_if_timed_out` skip locking and scanning `fibers` when zero.
     pub(crate) timed_parked_fibers: AtomicUsize,
@@ -898,6 +1108,8 @@ pub struct DomainWorld {
     pub(crate) durable_handlers: Mutex<Vec<FrozenServeHandler>>,
     /// Cut-internal `self.svc_notify` doorbell currently armed on `self.serve`, if any (`#3374`).
     pub(crate) svc_notify_post: Mutex<Option<Arc<crate::powerbox::RegionPostNotifier>>>,
+    /// Cut-internal `self.fiber_notify` doorbell currently armed on `self.domain`, if any (`#2497`).
+    pub(crate) fiber_notify_post: Mutex<Option<Arc<crate::powerbox::RegionPostNotifier>>>,
     /// Thawed `ServeHandler` bytecode continuations awaiting service by any carrier's `svc.wait`
     /// loop (shared across Bytecode Cooperative, Bytecode Parallel, and Cranelift, `#3374`).
     pub(crate) restored_serves: Mutex<Vec<ParkedBytecodeServe>>,
@@ -920,6 +1132,7 @@ pub struct DomainWorld {
     /// (`#3034`: parent freeze must see them as unreached and refuse the cut).
     orphan_children_at_freeze: Mutex<Vec<Arc<DomainWorld>>>,
     pub(crate) trap_backtrace: Mutex<Vec<TrapFrameLoc>>,
+    pub(crate) trap_fiber: Mutex<Option<i64>>,
     pub(crate) fault_addr: Mutex<Option<u64>>,
     /// Bytes of private anonymous pages currently charged to `Budget.mem` above `initial_mem_bytes`
     /// (serialized with `AddressSpace` `map`/`unmap`/`protect` ops).
@@ -1920,11 +2133,13 @@ impl DomainWorld {
             .observer()
             .map(|_| Arc::new(crate::observe::DomainStats::default()));
         let child_freeze_waitable = runtime.alloc_waitable();
+        let budget_ref = BudgetTree::hold(&budgets, domain.budget);
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
             waits,
             budgets,
+            budget_ref: Mutex::new(budget_ref),
             ctl,
             serve,
             image: RwLock::new(Arc::new(image)),
@@ -1969,7 +2184,7 @@ impl DomainWorld {
             freeze_authorized: AtomicBool::new(false),
             frame_freezing: AtomicBool::new(false),
             next_carrier: AtomicU32::new(1),
-            fibers: Mutex::new(FastIdMap::default()),
+            fibers: FiberRecordSlab::new(),
             timed_parked_fibers: AtomicUsize::new(0),
             fiber_exec_pool: Mutex::new(Vec::new()),
             threads: Mutex::new(ThreadTable::new()),
@@ -1979,6 +2194,7 @@ impl DomainWorld {
             durable_threads: Mutex::new(Vec::new()),
             durable_handlers: Mutex::new(Vec::new()),
             svc_notify_post: Mutex::new(None),
+            fiber_notify_post: Mutex::new(None),
             restored_serves: Mutex::new(Vec::new()),
             captured_frames: Mutex::new(Vec::new()),
             frozen_root_tls: Mutex::new(None),
@@ -1990,6 +2206,7 @@ impl DomainWorld {
             pre_finish_powerbox: Mutex::new(None),
             orphan_children_at_freeze: Mutex::new(Vec::new()),
             trap_backtrace: Mutex::new(Vec::new()),
+            trap_fiber: Mutex::new(None),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
             os_threads: OsThreadPool::new(),
@@ -2061,11 +2278,13 @@ impl DomainWorld {
             .observer()
             .map(|_| Arc::new(crate::observe::DomainStats::default()));
         let child_freeze_waitable = runtime.alloc_waitable();
+        let budget_ref = BudgetTree::hold(&budgets, domain.budget);
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
             waits,
             budgets,
+            budget_ref: Mutex::new(budget_ref),
             ctl,
             serve,
             image: RwLock::new(Arc::new(image)),
@@ -2110,7 +2329,7 @@ impl DomainWorld {
             freeze_authorized: AtomicBool::new(false),
             frame_freezing: AtomicBool::new(false),
             next_carrier: AtomicU32::new(1),
-            fibers: Mutex::new(FastIdMap::default()),
+            fibers: FiberRecordSlab::new(),
             timed_parked_fibers: AtomicUsize::new(0),
             fiber_exec_pool: Mutex::new(Vec::new()),
             threads: Mutex::new(ThreadTable::new()),
@@ -2120,6 +2339,7 @@ impl DomainWorld {
             durable_threads: Mutex::new(Vec::new()),
             durable_handlers: Mutex::new(Vec::new()),
             svc_notify_post: Mutex::new(None),
+            fiber_notify_post: Mutex::new(None),
             restored_serves: Mutex::new(Vec::new()),
             captured_frames: Mutex::new(Vec::new()),
             frozen_root_tls: Mutex::new(None),
@@ -2131,6 +2351,7 @@ impl DomainWorld {
             pre_finish_powerbox: Mutex::new(None),
             orphan_children_at_freeze: Mutex::new(Vec::new()),
             trap_backtrace: Mutex::new(Vec::new()),
+            trap_fiber: Mutex::new(None),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
             os_threads: OsThreadPool::new(),
@@ -2263,6 +2484,22 @@ impl DomainWorld {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         )
+    }
+
+    /// Record the first trapping guest fiber handle (`#3161`).
+    pub(crate) fn record_trap_fiber(&self, fiber: i64) {
+        let mut guard = self.trap_fiber.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(fiber);
+        }
+    }
+
+    /// Take any recorded trapping guest fiber handle for [`RunOutput`].
+    pub(crate) fn take_trap_fiber(&self) -> Option<i64> {
+        self.trap_fiber
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Capture the root domain's §22 guest-JIT unit tables and installed slots for [`RunOutput`].
@@ -2723,13 +2960,10 @@ impl DomainWorld {
                     .find(|t| t.ctx == ctx)
                     .map(|t| ContextFramesKind::Thread(t.handle as u32))
             }
-            ContextKind::GuestFiber => {
-                let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                fibers.get(&ctx).map(|rec| {
-                    let (slot, _) = temen_kernel::unpack_fiber_handle(rec.handle);
-                    ContextFramesKind::Fiber(slot)
-                })
-            }
+            ContextKind::GuestFiber => self
+                .domain
+                .fiber_slot_for_ctx(ctx)
+                .map(ContextFramesKind::Fiber),
             ContextKind::ServeHandler(cid) => Some(ContextFramesKind::ServeHandler(cid.0)),
         }
     }
@@ -3003,13 +3237,12 @@ impl DomainWorld {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or_else(|| self.capture_powerbox_summary());
-        let snaps = self.budgets.snapshot();
         for (slot, _, kind) in &mut summary.slots {
             if let PowerboxSlotKind::Budget {
                 rt_id, used_mem, ..
             } = kind
             {
-                if let Some(b) = snaps.iter().find(|b| b.id.0 == *rt_id) {
+                if let Some(b) = self.budgets.node_snapshot_entry(BudgetId(*rt_id)) {
                     *used_mem = b.used_mem;
                     if let Some(entry) = summary.budget_usage.iter_mut().find(|(s, _, _)| s == slot)
                     {
@@ -3031,7 +3264,6 @@ impl DomainWorld {
         let mut jit_codes = Vec::new();
         let mut budget_usage = Vec::new();
         let mut slots = Vec::new();
-        let budget_snaps = self.budgets.snapshot();
         for (slot, entry) in pb.caps.live() {
             let slot_u32 = slot as u32;
             let gen = slot_generations.get(slot).copied().unwrap_or(1);
@@ -3133,8 +3365,9 @@ impl DomainWorld {
                         },
                     ));
                 }
-                CapKind::Budget(bid) => {
-                    if let Some(b) = budget_snaps.iter().find(|b| b.id == *bid) {
+                CapKind::Budget(bref) => {
+                    let bid = bref.id();
+                    if let Some(b) = self.budgets.node_snapshot_entry(bid) {
                         budget_usage.push((slot_u32, b.used_mem, b.used_tasks));
                         slots.push((
                             slot_u32,
@@ -3203,14 +3436,12 @@ impl DomainWorld {
         //    Invariant 7.
         while let Some(active) = task.fiber_stack.pop() {
             let fiber_exec = std::mem::replace(&mut task.exec, active.resumer_exec);
-            {
-                let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rec) = fibers.get_mut(&active.ctx) {
+            self.fibers
+                .with_handle_ctx_mut(active.handle, active.ctx, |rec| {
                     rec.exec = Some(fiber_exec);
                     rec.consumed = false;
                     let _ = self.take_fiber_parked(rec);
-                }
-            }
+                });
             let _ = self.domain.suspend_fiber(active.handle);
             task.ctx = active.resumer_ctx;
             task.kind = active.resumer_kind;
@@ -3374,8 +3605,9 @@ impl DomainWorld {
             &cut_plan,
             true,
         );
-        if self.domain.budget != BudgetId::ROOT {
-            crate::durable::reroot_artifact_budgets(&mut art, self.domain.budget);
+        let remapped_root = BudgetId(cut_plan.remap_budget(self.domain.budget));
+        if remapped_root != BudgetId::ROOT {
+            crate::durable::reroot_artifact_budgets(&mut art, remapped_root);
         }
         Ok(art)
     }
@@ -3642,19 +3874,18 @@ impl DomainWorld {
             let img = self.image();
             #[allow(irrefutable_let_patterns)]
             if let Engine::Bytecode(ref code) = img.engine {
-                let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                for rec in fibers.values() {
+                self.fibers.for_each_mut(|_ctx, rec| {
                     let (slot, _gen) = temen_kernel::unpack_fiber_handle(rec.handle);
                     let kind = temen_snapshot::runtime::ContextFramesKind::Fiber(slot);
                     if context_frames.iter().any(|f| f.kind == kind) {
-                        continue;
+                        return;
                     }
                     if let Some(ref exec) = rec.exec {
                         if let Ok(cf) = exec.capture_frames(code, kind) {
                             context_frames.push(cf);
                         }
                     }
-                }
+                });
             }
         }
         // Snapshot any thawed `ServeHandler`s still waiting in `self.restored_serves` (e.g. a
@@ -3744,27 +3975,22 @@ impl DomainWorld {
             }
         }
 
-        let fibers: Vec<temen_snapshot::runtime::FiberSnap> = self
-            .fibers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|rec| {
-                let (slot, gen) = temen_kernel::unpack_fiber_handle(rec.handle);
-                let consumed = context_frames
-                    .iter()
-                    .find(|cf| cf.kind == temen_snapshot::runtime::ContextFramesKind::Fiber(slot))
-                    .map_or(rec.consumed, |cf| cf.pending_resume);
-                temen_snapshot::runtime::FiberSnap {
-                    slot,
-                    gen,
-                    entry_func: rec.func_idx,
-                    arg0: rec.arg0,
-                    tls: 0,
-                    consumed,
-                }
-            })
-            .collect();
+        let mut fibers: Vec<temen_snapshot::runtime::FiberSnap> = Vec::new();
+        self.fibers.for_each_mut(|_ctx, rec| {
+            let (slot, gen) = temen_kernel::unpack_fiber_handle(rec.handle);
+            let consumed = context_frames
+                .iter()
+                .find(|cf| cf.kind == temen_snapshot::runtime::ContextFramesKind::Fiber(slot))
+                .map_or(rec.consumed, |cf| cf.pending_resume);
+            fibers.push(temen_snapshot::runtime::FiberSnap {
+                slot,
+                gen,
+                entry_func: rec.func_idx,
+                arg0: rec.arg0,
+                tls: 0,
+                consumed,
+            });
+        });
 
         let self_rt = Arc::as_ptr(&self.runtime) as usize;
         let serve_handlers: Vec<temen_snapshot::runtime::ServeHandlerSnap> = self
@@ -3824,7 +4050,7 @@ impl DomainWorld {
                         if let Some(exit) = ch.world.child_join_exit() {
                             detached_children.push(temen_snapshot::runtime::DetachedChildSnap {
                                 child_handle: handle,
-                                budget_id: ch.world.domain.budget.0,
+                                budget_id: cut_plan.remap_budget(ch.world.domain.budget),
                                 entry_func: 0,
                                 completed: Some(ctx_exit_to_completed_snap(&exit)),
                                 artifact: None,
@@ -3876,7 +4102,7 @@ impl DomainWorld {
             let module_ir = child_module_ir(&ch, ch_art.module_digest);
             detached_children.push(temen_snapshot::runtime::DetachedChildSnap {
                 child_handle: handle,
-                budget_id: ch.domain.budget.0,
+                budget_id: cut_plan.remap_budget(ch.domain.budget),
                 entry_func,
                 completed: None,
                 artifact: Some(Box::new(ch_art)),
@@ -3897,7 +4123,7 @@ impl DomainWorld {
                 let module_ir = child_module_ir(&ch, ch_art.module_digest);
                 detached_children.push(temen_snapshot::runtime::DetachedChildSnap {
                     child_handle: ch.domain.id.0 as i32,
-                    budget_id: ch.domain.budget.0,
+                    budget_id: cut_plan.remap_budget(ch.domain.budget),
                     entry_func,
                     completed: None,
                     artifact: Some(Box::new(ch_art)),
@@ -4030,10 +4256,7 @@ impl DomainWorld {
         if refund > 0 {
             self.budgets.refund_mem(self.domain.budget, refund);
         }
-        self.fibers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.fibers.clear();
         self.durable_threads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4368,6 +4591,7 @@ impl DomainWorld {
                             e.kind,
                             crate::powerbox::CapKind::SharedRegion { .. }
                                 | crate::powerbox::CapKind::RegionPost { .. }
+                                | crate::powerbox::CapKind::Budget(_)
                         ));
                     retire.then_some(slot)
                 })
@@ -4417,6 +4641,11 @@ impl DomainWorld {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            *self
+                .fiber_notify_post
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.domain.set_fiber_notifier(&self.waits, None);
         }
         if is_non_root {
             for cap in &_retired_caps {
@@ -4440,12 +4669,9 @@ impl DomainWorld {
                         .take();
                 }
                 self.runtime.unregister_domain(self.domain.id);
-                {
-                    let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                    for rec in fibers.values_mut() {
-                        rec.mem_charge.take();
-                    }
-                }
+                self.fibers.for_each_mut(|_ctx, rec| {
+                    rec.mem_charge.take();
+                });
                 let grown = std::mem::take(
                     &mut *self
                         .grown_mem_bytes
@@ -4456,6 +4682,10 @@ impl DomainWorld {
                 self.budgets.refund_mem(self.domain.budget, mem_bytes);
                 self.budgets.refund_tasks(self.domain.budget, 1);
                 temen_mem::va_pool::give(self.va_pool_charge);
+                self.budget_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
                 *cleaned = true;
             }
         }
@@ -4910,47 +5140,45 @@ impl DomainWorld {
     #[cold]
     #[inline(never)]
     fn expire_fiber_if_timed_out_slow(&self) {
-        let info = {
-            let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-            let mut expired = Vec::new();
-            for rec in fibers.values() {
-                if let Some(ref p) = rec.parked {
-                    if p.deadline
-                        .is_some_and(|dl| self.runtime.deadline_expired(dl))
-                    {
-                        expired.push((p.key, p.ctx));
-                    }
+        let mut expired = Vec::new();
+        self.fibers.for_each_mut(|_ctx, rec| {
+            if let Some(ref p) = rec.parked {
+                if p.deadline
+                    .is_some_and(|dl| self.runtime.deadline_expired(dl))
+                {
+                    expired.push((p.key, p.ctx));
                 }
             }
-            expired
-        };
-        for (key, ctx) in info {
+        });
+        for (key, ctx) in expired {
             self.waits.cancel(key, ctx, WakeReason::Timeout);
         }
     }
 
     pub(crate) fn earliest_fiber_deadline(&self) -> Option<Deadline> {
-        let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-        fibers
-            .values()
-            .filter_map(|rec| rec.parked.as_ref().and_then(|p| p.deadline))
-            .min()
+        let mut earliest: Option<Deadline> = None;
+        self.fibers.for_each_mut(|_ctx, rec| {
+            if let Some(dl) = rec.parked.as_ref().and_then(|p| p.deadline) {
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(dl),
+                    None => dl,
+                });
+            }
+        });
+        earliest
     }
 
     pub(crate) fn fiber_park_slot(
         &self,
         handle: i64,
     ) -> Option<(WaitKey, Arc<WaitSlot>, Option<Deadline>, ContextId)> {
-        let target = temen_kernel::unpack_fiber_handle(handle);
-        let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-        for rec in fibers.values() {
-            if temen_kernel::unpack_fiber_handle(rec.handle) == target {
-                if let Some(ref p) = rec.parked {
-                    return Some((p.key, Arc::clone(&p.slot), p.deadline, p.ctx));
-                }
-            }
-        }
-        None
+        self.fibers
+            .with_handle_mut(handle, |rec| {
+                rec.parked
+                    .as_ref()
+                    .map(|p| (p.key, Arc::clone(&p.slot), p.deadline, p.ctx))
+            })
+            .flatten()
     }
 
     /// Revoke every §12a parked `ServeHandler` owned by `carrier_id` immediately when that serving
@@ -4990,10 +5218,7 @@ impl DomainWorld {
     /// in the domain have joined, breaking any `DomainWorld -> FiberRecord -> KernelFiber ->
     /// CraneliftBridge -> Arc<DomainWorld>` reference cycle).
     pub(crate) fn clear_fibers(&self) {
-        self.fibers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.fibers.clear();
         self.restored_serves
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6519,11 +6744,7 @@ fn step_carrier_once_inner<O: StepObserver>(
             Step::FiberReturn { val } => {
                 if task.kind == ContextKind::GuestFiber {
                     if let Some(active) = task.fiber_stack.pop() {
-                        world
-                            .fibers
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&active.ctx);
+                        world.fibers.remove_by_handle_ctx(active.handle, active.ctx);
                         world.domain.finish_fiber(active.handle);
                         task.ctx = active.resumer_ctx;
                         task.kind = active.resumer_kind;
@@ -6548,6 +6769,11 @@ fn step_carrier_once_inner<O: StepObserver>(
             Step::Finished(exit) => {
                 if let ContextExit::Trapped(ref t) = exit {
                     world.record_bytecode_trap_backtrace(code, &task.exec);
+                    if task.kind == ContextKind::GuestFiber {
+                        if let Some(active) = task.fiber_stack.last() {
+                            world.record_trap_fiber(active.handle);
+                        }
+                    }
                     if matches!(t, Trap::MemoryFault) {
                         if let Some(ev) =
                             temen_bytecode::debug::inspect_mem_event_at(code, &task.exec, 1)
@@ -6567,11 +6793,7 @@ fn step_carrier_once_inner<O: StepObserver>(
                             ContextExit::Returned(ref v) => v.first().copied().unwrap_or(0),
                             _ => 0,
                         };
-                        world
-                            .fibers
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&active.ctx);
+                        world.fibers.remove_by_handle_ctx(active.handle, active.ctx);
                         world.domain.finish_fiber(active.handle);
                         task.ctx = active.resumer_ctx;
                         task.kind = active.resumer_kind;
@@ -6777,10 +6999,9 @@ fn step_carrier_once_inner<O: StepObserver>(
                             let slot = WaitSlot::new();
                             slot.wake(WakeReason::NotEqual);
                             let fiber_exec = std::mem::replace(&mut task.exec, active.resumer_exec);
-                            {
-                                let mut fibers =
-                                    world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(rec) = fibers.get_mut(&active.ctx) {
+                            world
+                                .fibers
+                                .with_handle_ctx_mut(active.handle, active.ctx, |rec| {
                                     rec.exec = Some(fiber_exec);
                                     world.set_fiber_parked(
                                         rec,
@@ -6792,12 +7013,13 @@ fn step_carrier_once_inner<O: StepObserver>(
                                             reexec_on_wake: false,
                                         },
                                     );
-                                }
-                            }
+                                });
                             let _ = world.domain.mark_fiber_parked(active.handle, key);
-                            let _ = world
-                                .domain
-                                .wake_fiber_by_ctx(active.ctx, WakeReason::NotEqual);
+                            let _ = world.domain.wake_fiber_by_ctx_with_waits(
+                                active.ctx,
+                                WakeReason::NotEqual,
+                                &world.waits,
+                            );
                             task.ctx = active.resumer_ctx;
                             task.kind = active.resumer_kind;
                             task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
@@ -6831,10 +7053,9 @@ fn step_carrier_once_inner<O: StepObserver>(
                             // Red-team refinement #3: GuestFiber parks non-blockingly!
                             let active = task.fiber_stack.pop().expect("GuestFiber has resumer");
                             let fiber_exec = std::mem::replace(&mut task.exec, active.resumer_exec);
-                            {
-                                let mut fibers =
-                                    world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(rec) = fibers.get_mut(&active.ctx) {
+                            world
+                                .fibers
+                                .with_handle_ctx_mut(active.handle, active.ctx, |rec| {
                                     rec.exec = Some(fiber_exec);
                                     world.set_fiber_parked(
                                         rec,
@@ -6846,8 +7067,7 @@ fn step_carrier_once_inner<O: StepObserver>(
                                             reexec_on_wake: false,
                                         },
                                     );
-                                }
-                            }
+                                });
                             let parked = world.domain.mark_fiber_parked(active.handle, key);
                             task.ctx = active.resumer_ctx;
                             task.kind = active.resumer_kind;
@@ -6987,25 +7207,22 @@ fn step_carrier_once_inner<O: StepObserver>(
                     return CarrierPause::Finished(exit);
                 };
                 let (ctx, handle) = world.domain.create_fiber();
-                world
-                    .fibers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        ctx,
-                        FiberRecord {
-                            handle,
-                            func_idx: slot_idx,
-                            arg0,
-                            exec: fiber_exec,
-                            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-                            kfiber: None,
-                            started: false,
-                            parked: None,
-                            mem_charge: Some(mem_charge),
-                            consumed: false,
-                        },
-                    );
+                world.fibers.insert(
+                    handle,
+                    ctx,
+                    FiberRecord {
+                        handle,
+                        func_idx: slot_idx,
+                        arg0,
+                        exec: fiber_exec,
+                        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                        kfiber: None,
+                        started: false,
+                        parked: None,
+                        mem_charge: Some(mem_charge),
+                        consumed: false,
+                    },
+                );
                 if let Some(ref stats) = world.observe_stats {
                     stats.add_fiber();
                 }
@@ -7016,28 +7233,25 @@ fn step_carrier_once_inner<O: StepObserver>(
                 world.expire_fiber_if_timed_out(handle);
                 match world.domain.claim_fiber_resume(handle, carrier_id) {
                     FiberResumeClaim::Claimed { ctx, wake } => {
-                        let (mut fiber_exec, started, was_parked, reexec_on_wake) = {
-                            let mut fibers = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                            let Some(rec) = fibers.get_mut(&ctx) else {
-                                let exit = ContextExit::Trapped(Trap::FiberFault);
-                                world.ctl.end(exit.clone());
-                                return CarrierPause::Finished(exit);
-                            };
-                            let parked = world.take_fiber_parked(rec);
-                            let was_parked = parked.is_some();
-                            let reexec = parked.is_some_and(|p| p.reexec_on_wake);
-                            let Some(exec) = rec.exec.take() else {
-                                // Invalid funcref / wrong entry signature checked at first resume.
-                                let exit = ContextExit::Trapped(Trap::FiberFault);
-                                world.ctl.end(exit.clone());
-                                return CarrierPause::Finished(exit);
-                            };
-                            let was_started = rec.started;
-                            rec.started = true;
-                            if was_started {
-                                rec.consumed = false;
-                            }
-                            (exec, was_started, was_parked, reexec)
+                        let Some((mut fiber_exec, started, was_parked, reexec_on_wake)) = world
+                            .fibers
+                            .with_handle_ctx_mut(handle, ctx, |rec| {
+                                let parked = world.take_fiber_parked(rec);
+                                let was_parked = parked.is_some();
+                                let reexec = parked.is_some_and(|p| p.reexec_on_wake);
+                                let exec = rec.exec.take();
+                                let was_started = rec.started;
+                                rec.started = true;
+                                if was_started {
+                                    rec.consumed = false;
+                                }
+                                exec.map(|e| (e, was_started, was_parked, reexec))
+                            })
+                            .flatten()
+                        else {
+                            let exit = ContextExit::Trapped(Trap::FiberFault);
+                            world.ctl.end(exit.clone());
+                            return CarrierPause::Finished(exit);
                         };
                         if !started {
                             fiber_exec.set_entry_arg1(val);
@@ -7049,13 +7263,9 @@ fn step_carrier_once_inner<O: StepObserver>(
                                     if !reexec_on_wake {
                                         fiber_exec.rewind_for_reexec();
                                     }
-                                    {
-                                        let mut fibers =
-                                            world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                        if let Some(rec) = fibers.get_mut(&ctx) {
-                                            rec.exec = Some(fiber_exec);
-                                        }
-                                    }
+                                    world.fibers.with_handle_ctx_mut(handle, ctx, |rec| {
+                                        rec.exec = Some(fiber_exec);
+                                    });
                                     world.domain.suspend_fiber(handle);
                                     task.exec.rewind_for_reexec();
                                     return CarrierPause::Frozen;
@@ -7169,13 +7379,10 @@ fn step_carrier_once_inner<O: StepObserver>(
                     ..
                 } = active;
                 let fiber_exec = std::mem::replace(&mut task.exec, resumer_exec);
-                {
-                    let mut fibers = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(rec) = fibers.get_mut(&active_ctx) {
-                        rec.consumed = true;
-                        rec.exec = Some(fiber_exec);
-                    }
-                }
+                world.fibers.with_handle_ctx_mut(handle, active_ctx, |rec| {
+                    rec.consumed = true;
+                    rec.exec = Some(fiber_exec);
+                });
                 world.domain.suspend_fiber(handle);
                 task.ctx = resumer_ctx;
                 task.kind = resumer_kind;
@@ -7351,6 +7558,7 @@ fn step_carrier_once_inner<O: StepObserver>(
                                     parks: false,
                                     is_leaf: false,
                                     resume: false,
+                                    resume_frame: None,
                                 });
                             }
                             child_exec.set_tierup(module, emit);
@@ -7489,10 +7697,10 @@ fn step_carrier_once_inner<O: StepObserver>(
                                         task.fiber_stack.pop().expect("GuestFiber has resumer");
                                     let fiber_exec =
                                         std::mem::replace(&mut task.exec, active.resumer_exec);
-                                    {
-                                        let mut fibers =
-                                            world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                        if let Some(rec) = fibers.get_mut(&active.ctx) {
+                                    world.fibers.with_handle_ctx_mut(
+                                        active.handle,
+                                        active.ctx,
+                                        |rec| {
                                             let mut fe = fiber_exec;
                                             fe.rewind_for_reexec();
                                             rec.exec = Some(fe);
@@ -7506,8 +7714,8 @@ fn step_carrier_once_inner<O: StepObserver>(
                                                     reexec_on_wake: true,
                                                 },
                                             );
-                                        }
-                                    }
+                                        },
+                                    );
                                     let parked = world.domain.mark_fiber_parked(active.handle, key);
                                     task.ctx = active.resumer_ctx;
                                     task.kind = active.resumer_kind;
@@ -7883,10 +8091,10 @@ fn step_carrier_once_inner<O: StepObserver>(
                                         task.fiber_stack.pop().expect("GuestFiber has resumer");
                                     let fiber_exec =
                                         std::mem::replace(&mut task.exec, active.resumer_exec);
-                                    {
-                                        let mut fibers =
-                                            world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                        if let Some(rec) = fibers.get_mut(&active.ctx) {
+                                    world.fibers.with_handle_ctx_mut(
+                                        active.handle,
+                                        active.ctx,
+                                        |rec| {
                                             rec.exec = Some(fiber_exec);
                                             world.set_fiber_parked(
                                                 rec,
@@ -7898,8 +8106,8 @@ fn step_carrier_once_inner<O: StepObserver>(
                                                     reexec_on_wake: false,
                                                 },
                                             );
-                                        }
-                                    }
+                                        },
+                                    );
                                     let parked = world.domain.mark_fiber_parked(active.handle, key);
                                     task.ctx = active.resumer_ctx;
                                     task.kind = active.resumer_kind;
@@ -8180,12 +8388,10 @@ fn step_carrier_once_inner<O: StepObserver>(
                                         let mut fiber_exec =
                                             std::mem::replace(&mut task.exec, active.resumer_exec);
                                         fiber_exec.rewind_for_reexec();
-                                        {
-                                            let mut fibers = world
-                                                .fibers
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            if let Some(rec) = fibers.get_mut(&active.ctx) {
+                                        world.fibers.with_handle_ctx_mut(
+                                            active.handle,
+                                            active.ctx,
+                                            |rec| {
                                                 rec.exec = Some(fiber_exec);
                                                 world.set_fiber_parked(
                                                     rec,
@@ -8197,12 +8403,14 @@ fn step_carrier_once_inner<O: StepObserver>(
                                                         reexec_on_wake: true,
                                                     },
                                                 );
-                                            }
-                                        }
+                                            },
+                                        );
                                         let _ = world.domain.mark_fiber_parked(active.handle, key);
-                                        let _ = world
-                                            .domain
-                                            .wake_fiber_by_ctx(active.ctx, WakeReason::Ready);
+                                        let _ = world.domain.wake_fiber_by_ctx_with_waits(
+                                            active.ctx,
+                                            WakeReason::Ready,
+                                            &world.waits,
+                                        );
                                         task.ctx = active.resumer_ctx;
                                         task.kind = active.resumer_kind;
                                         task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
@@ -8256,10 +8464,10 @@ fn step_carrier_once_inner<O: StepObserver>(
                                     let mut fiber_exec =
                                         std::mem::replace(&mut task.exec, active.resumer_exec);
                                     fiber_exec.rewind_for_reexec();
-                                    {
-                                        let mut fibers =
-                                            world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                        if let Some(rec) = fibers.get_mut(&active.ctx) {
+                                    world.fibers.with_handle_ctx_mut(
+                                        active.handle,
+                                        active.ctx,
+                                        |rec| {
                                             rec.exec = Some(fiber_exec);
                                             world.set_fiber_parked(
                                                 rec,
@@ -8271,8 +8479,8 @@ fn step_carrier_once_inner<O: StepObserver>(
                                                     reexec_on_wake: true,
                                                 },
                                             );
-                                        }
-                                    }
+                                        },
+                                    );
                                     let parked = world.domain.mark_fiber_parked(active.handle, key);
                                     task.ctx = active.resumer_ctx;
                                     task.kind = active.resumer_kind;
@@ -8725,6 +8933,7 @@ fn attach_parallel_tierup(
                         parks: leaf.parks,
                         is_leaf: true,
                         resume: false,
+                        resume_frame: None,
                     });
                 }
             }
@@ -8766,6 +8975,7 @@ fn attach_parallel_tierup(
                         parks: false,
                         is_leaf: false,
                         resume: false,
+                        resume_frame: None,
                     });
                     world.set_parallel_tier_info(mod_id, emit.clone());
                     exec.set_tierup(mod_id, emit);
@@ -8968,6 +9178,7 @@ pub(crate) fn run_parallel_root(prepared: PreparedParallelRoot) -> RunOutput {
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        trap_fiber: world.take_trap_fiber(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
@@ -8997,6 +9208,7 @@ pub(crate) fn finish_parallel_root(world: &Arc<DomainWorld>, trap: Trap) -> RunO
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        trap_fiber: world.take_trap_fiber(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
@@ -9823,10 +10035,13 @@ struct PendingLeaf {
     /// `#2280`: `true` when this leaf was preempted at a JSPI fuel checkpoint and should re-enter
     /// via `PumpStep::Resume` rather than a fresh `PumpStep::TierUp`.
     resume: bool,
+    /// `#3534`: when `resume` is `true` for a frame-level tier-up (`TierUpDst::Frame`), the
+    /// function index to resume into (`None` for `TierUpDst::Entry`).
+    resume_frame: Option<u32>,
 }
 
 enum TierUpDst {
-    Frame { module: u32, func: u32 },
+    Frame { module: u32, func: u32, parks: bool },
     Entry { module: u32, parks: bool },
 }
 
@@ -11978,6 +12193,7 @@ fn trapped_run_output(t: Trap) -> RunOutput {
         memory: None,
         snapshot: None,
         trap_backtrace: Vec::new(),
+        trap_fiber: None,
         fault_addr: None,
         notes: Vec::new(),
         twin_traps: Vec::new(),
@@ -12016,6 +12232,7 @@ fn run_world_entry<G>(
                 memory: world.guest_mem_arc(),
                 snapshot: None,
                 trap_backtrace: Vec::new(),
+                trap_fiber: None,
                 fault_addr: None,
                 notes: world.runtime.take_notes(),
                 twin_traps: Vec::new(),
@@ -12046,6 +12263,7 @@ fn run_world_entry<G>(
                         memory: world.guest_mem_arc(),
                         snapshot: None,
                         trap_backtrace: Vec::new(),
+                        trap_fiber: None,
                         fault_addr: None,
                         notes: world.runtime.take_notes(),
                         twin_traps: Vec::new(),
@@ -12121,6 +12339,7 @@ fn run_world_entry<G>(
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        trap_fiber: world.take_trap_fiber(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
@@ -13190,6 +13409,21 @@ fn restore_domain_from_artifact(
         return Err(RuntimeSnapshotError::DepthExceeded);
     }
 
+    let engine = if let Some(dp) = art.demand_pager {
+        if depth == 0 || dp.demand_limit == 0 || dp.demand_limit > art.mapped_bytes {
+            return Err(RuntimeSnapshotError::Malformed(
+                "invalid demand_pager in snapshot",
+            ));
+        }
+        engine
+            .compile_demand_paged(Some(cut.runtime.code_cache().as_ref()), None)
+            .map_err(|_| {
+                RuntimeSnapshotError::Malformed("failed to compile demand-paged engine for thaw")
+            })?
+    } else {
+        engine
+    };
+
     let use_frames = art.has_frames();
     if !use_frames {
         // Without `TAG_FRAMES`: valid only for idle domains (e.g. `DomainSession::freeze_idle()`).
@@ -13714,13 +13948,17 @@ fn restore_domain_from_artifact(
                 temen_ir::cap_id::FREEZE_AUTHORITY,
                 crate::powerbox::CapKind::FreezeAuthority,
             ),
-            temen_snapshot::runtime::DurableHandleKind::Budget { budget_id } => (
-                temen_ir::cap_id::BUDGET,
-                crate::powerbox::CapKind::Budget(
-                    cut.map_budget_id(*budget_id)
-                        .ok_or(RuntimeSnapshotError::Malformed("handle budget_id OOB"))?,
-                ),
-            ),
+            temen_snapshot::runtime::DurableHandleKind::Budget { budget_id } => {
+                let live_bid = cut
+                    .map_budget_id(*budget_id)
+                    .ok_or(RuntimeSnapshotError::Malformed("handle budget_id OOB"))?;
+                let bref = BudgetTree::hold(&cut.budgets, live_bid)
+                    .ok_or(RuntimeSnapshotError::Malformed("handle budget_id OOB"))?;
+                (
+                    temen_ir::cap_id::BUDGET,
+                    crate::powerbox::CapKind::Budget(bref),
+                )
+            }
             temen_snapshot::runtime::DurableHandleKind::PipeEnd { pipe_idx, is_write } => {
                 let pipe = live_pipes
                     .get(*pipe_idx as usize)
@@ -14002,6 +14240,13 @@ fn restore_domain_from_artifact(
                         RuntimeSnapshotError::Malformed("invalid va_reservations in snapshot")
                     })?;
                 }
+                if let Some(dp) = art.demand_pager {
+                    if !m.restore_demand_paging(dp.demand_limit) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "failed to restore demand paging on BytecodeMem",
+                        ));
+                    }
+                }
                 bytecode_mem = Some(m);
             }
         }
@@ -14036,6 +14281,13 @@ fn restore_domain_from_artifact(
                         RuntimeSnapshotError::Malformed("invalid va_reservations in snapshot")
                     })?;
                 }
+                if let Some(dp) = art.demand_pager {
+                    if !km.restore_demand_paging(dp.demand_limit) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "failed to restore demand paging on KernelMemory",
+                        ));
+                    }
+                }
                 kernel_mem = Some(km);
             } else {
                 kernel_mem = Some(temen_jit::kernel_engine::KernelMemory::empty());
@@ -14061,7 +14313,7 @@ fn restore_domain_from_artifact(
                 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
                 Engine::Cranelift(_) => 2,
             },
-            window_exposed: false,
+            window_exposed: art.demand_pager.is_some(),
             freeze_exposed: powerbox.holds_freeze_authority(),
         });
     domain.set_attestation(thaw_attestation);
@@ -14212,25 +14464,56 @@ fn restore_domain_from_artifact(
             || cf.frames[0].block != 0
             || cf.frames[0].inst != 0;
         let consumed = cf.pending_resume;
-        world
-            .fibers
+        world.fibers.insert(
+            fhandle,
+            fctx,
+            FiberRecord {
+                handle: fhandle,
+                func_idx: f.entry_func,
+                arg0: f.arg0,
+                exec: Some(fe),
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                kfiber: None,
+                started,
+                parked: None,
+                mem_charge,
+                consumed,
+            },
+        );
+        if started && !consumed {
+            // #2497: Re-derive ready queue on thaw so a `self.fiber_ready_pop()` scheduler
+            // discovers thawed parked/rewound fibers immediately.
+            domain.mark_fiber_wake_ready_for_thaw(fhandle);
+        }
+    }
+    // Restore cut-internal `self.fiber_notify` doorbell AFTER fibers are restored so any thawed
+    // parked fiber marked `WakeReady` above immediately signals the doorbell (`#2497`).
+    if let Some(ref fn_snap) = art.fiber_notify {
+        let region = cut.live_regions.get(fn_snap.region_idx as usize).ok_or(
+            RuntimeSnapshotError::Malformed("fiber_notify region_idx OOB"),
+        )?;
+        if region.is_write_sealed() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "fiber_notify on sealed region",
+            ));
+        }
+        let lease = region
+            .acquire_post_lease()
+            .map_err(|_| RuntimeSnapshotError::Malformed("fiber_notify post lease failed"))?;
+        let notifier = Arc::new(crate::powerbox::RegionPostNotifier {
+            region: Arc::clone(region),
+            off: fn_snap.off,
+            badge: fn_snap.badge,
+            _lease: lease,
+        });
+        *world
+            .fiber_notify_post
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                fctx,
-                FiberRecord {
-                    handle: fhandle,
-                    func_idx: f.entry_func,
-                    arg0: f.arg0,
-                    exec: Some(fe),
-                    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-                    kfiber: None,
-                    started,
-                    parked: None,
-                    mem_charge,
-                    consumed,
-                },
-            );
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&notifier));
+        world.domain.set_fiber_notifier(
+            &world.waits,
+            Some(notifier as Arc<dyn temen_kernel::SvcNotifier>),
+        );
     }
 
     for req in initial_svc_requests {
@@ -14377,6 +14660,19 @@ fn restore_domain_from_artifact(
             .world
             .keep_alive_on_root_return
             .store(true, Ordering::Release);
+        if let Some(dp) = ch_art.demand_pager {
+            if !world.engine().is_pager_export(dp.pager_export) {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "detached child demand_pager export is not a pager export",
+                ));
+            }
+            child_restored
+                .world
+                .attach_pager(crate::powerbox::PagerBinding::new(
+                    Arc::clone(&world),
+                    dp.pager_export,
+                ));
+        }
         if temen_ir::handles::generation_of(ch.child_handle) > 0 {
             let slot = temen_ir::handles::slot_of(ch.child_handle) as u32;
             let gen = temen_ir::handles::generation_of(ch.child_handle);
@@ -14717,6 +15013,7 @@ pub(crate) fn run_thawed_entry(
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        trap_fiber: world.take_trap_fiber(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
@@ -14877,6 +15174,16 @@ fn restore_world_page_image(
     page_img.restore_guest_mem_with_regions(gm.as_ref(), &[], None)
 }
 
+#[derive(Clone, Copy)]
+struct HeldOpMeta {
+    #[cfg_attr(
+        not(all(feature = "cranelift", not(target_family = "wasm"))),
+        allow(dead_code)
+    )]
+    func_idx: u32,
+    arity: usize,
+}
+
 /// Persistent multi-call domain session over a single [`DomainWorld`] (`#3204`, `#3391`).
 ///
 /// Preserves guest memory, powerbox capabilities, and budget accounting across repeated calls to
@@ -14888,21 +15195,75 @@ pub struct DomainSession {
     #[cfg(not(target_family = "wasm"))]
     deadline: Option<Duration>,
     closed: AtomicBool,
+    /// Precomputed `(func_idx, expected_arity)` lookup table per `(export_idx, op)` so
+    /// [`Self::call_held`] avoids per-call `RwLock` reads and `Vec<(String, FuncType)>`
+    /// allocations (`#2933`).
+    held_exports: Vec<Vec<HeldOpMeta>>,
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    held_cranelift: Option<(
+        Arc<temen_jit::kernel_engine::CompiledKernelModule>,
+        Arc<temen_jit::kernel_engine::KernelMemory>,
+    )>,
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    held_bridge_cache: crate::cranelift::HeldBridgeCache,
 }
 
 impl DomainSession {
+    fn build_held_exports(engine: &Engine) -> Vec<Vec<HeldOpMeta>> {
+        engine
+            .impl_exports()
+            .iter()
+            .map(|imp| {
+                let ops = engine.interface_named_ops(imp.interface);
+                imp.ops
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &func_idx)| {
+                        let arity = ops
+                            .as_ref()
+                            .and_then(|v| v.get(i))
+                            .map_or(usize::MAX, |(_, ft)| ft.params.len());
+                        HeldOpMeta { func_idx, arity }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    fn extract_held_cranelift(
+        world: &DomainWorld,
+    ) -> Option<(
+        Arc<temen_jit::kernel_engine::CompiledKernelModule>,
+        Arc<temen_jit::kernel_engine::KernelMemory>,
+    )> {
+        let img = world.image();
+        match (&img.engine, &img.kernel_mem) {
+            (Engine::Cranelift(c), Some(kmem)) => Some((Arc::clone(c), Arc::clone(kmem))),
+            _ => None,
+        }
+    }
+
     /// Instantiate a persistent [`DomainSession`] for `engine` under `cfg`.
     pub fn new(engine: Engine, cfg: RunConfig) -> Result<DomainSession, Trap> {
         let mode = cfg.mode;
         #[cfg(not(target_family = "wasm"))]
         let deadline = cfg.deadline;
+        let held_exports = Self::build_held_exports(&engine);
         let world = DomainWorld::new(engine, cfg)?;
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        let held_cranelift = Self::extract_held_cranelift(&world);
         Ok(DomainSession {
             world,
             mode,
             #[cfg(not(target_family = "wasm"))]
             deadline,
             closed: AtomicBool::new(false),
+            held_exports,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            held_cranelift,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            held_bridge_cache: Mutex::new(None),
         })
     }
 
@@ -15174,13 +15535,21 @@ impl DomainSession {
         let mode = cfg.mode;
         #[cfg(not(target_family = "wasm"))]
         let deadline = cfg.deadline;
+        let held_exports = Self::build_held_exports(&engine);
         let restored = restore_cut_from_artifact(engine, 0, &[], art, cfg, true)?;
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        let held_cranelift = Self::extract_held_cranelift(&restored.world);
         Ok(DomainSession {
             world: restored.world,
             mode,
             #[cfg(not(target_family = "wasm"))]
             deadline,
             closed: AtomicBool::new(false),
+            held_exports,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            held_cranelift,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            held_bridge_cache: Mutex::new(None),
         })
     }
 
@@ -15199,6 +15568,7 @@ impl DomainSession {
                 memory: self.world.guest_mem_arc(),
                 snapshot: None,
                 trap_backtrace: Vec::new(),
+                trap_fiber: None,
                 fault_addr: None,
                 notes: self.world.runtime.take_notes(),
                 twin_traps: Vec::new(),
@@ -15225,6 +15595,7 @@ impl DomainSession {
                     memory: self.world.guest_mem_arc(),
                     snapshot: None,
                     trap_backtrace: Vec::new(),
+                    trap_fiber: None,
                     fault_addr: None,
                     notes: self.world.runtime.take_notes(),
                     twin_traps: Vec::new(),
@@ -15252,6 +15623,7 @@ impl DomainSession {
                             memory: self.world.guest_mem_arc(),
                             snapshot: None,
                             trap_backtrace: Vec::new(),
+                            trap_fiber: None,
                             fault_addr: None,
                             notes: self.world.runtime.take_notes(),
                             twin_traps: Vec::new(),
@@ -15316,6 +15688,7 @@ impl DomainSession {
             memory: self.world.guest_mem_arc(),
             snapshot: self.world.take_captured_snapshot(),
             trap_backtrace: self.world.take_trap_backtrace(),
+            trap_fiber: self.world.take_trap_fiber(),
             fault_addr: self.world.take_fault_addr(),
             notes: self.world.runtime.take_notes(),
             twin_traps: self.world.collect_twin_traps(),
@@ -15346,6 +15719,11 @@ impl DomainSession {
     /// Access this session's live [`GuestMem`] window (if the module declared memory).
     pub fn memory(&self) -> Option<Arc<dyn GuestMem>> {
         self.world.guest_mem_arc()
+    }
+
+    /// Access this session's shared [`BudgetTree`] (e.g. to inspect live node count / reclamation).
+    pub fn budgets(&self) -> &Arc<BudgetTree> {
+        &self.world.budgets
     }
 
     /// Access this session's live [`BytecodeMem`] window (if running `Engine::Bytecode` with memory).
@@ -15491,42 +15869,43 @@ impl DomainSession {
         if self.is_held_closed() {
             return crate::HeldCallOutcome::Failed(temen_ir::errno::EBADF);
         }
-        let lookup = {
-            let eng = self.world.engine();
-            eng.impl_exports().get(export_idx as usize).and_then(|imp| {
-                let func_idx = *imp.ops.get(op as usize)?;
-                let ops = eng.interface_named_ops(imp.interface)?;
-                let expected_arity = ops.get(op as usize)?.1.params.len();
-                Some((func_idx, expected_arity))
-            })
-        };
-        let Some((func_idx, expected_arity)) = lookup else {
+        let Some(meta) = self
+            .held_exports
+            .get(export_idx as usize)
+            .and_then(|ops| ops.get(op as usize))
+            .filter(|m| m.arity != usize::MAX)
+        else {
             return crate::HeldCallOutcome::Failed(if self.is_held_closed() {
                 temen_ir::errno::EBADF
             } else {
                 temen_ir::errno::EINVAL
             });
         };
-        if args.len() != expected_arity {
+        if args.len() != meta.arity {
             return crate::HeldCallOutcome::Failed(temen_ir::errno::EINVAL);
         }
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        if matches!(self.world.engine(), Engine::Cranelift(_)) {
+        if let Some((ref compiled, ref kmem)) = self.held_cranelift {
             return crate::cranelift::run_cranelift_held_activation(
                 &self.world,
-                func_idx,
+                compiled,
+                kmem,
+                &self.held_bridge_cache,
+                meta.func_idx,
                 args,
                 fuel,
             );
         }
         #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
-        let _ = (func_idx, fuel);
+        let _ = (meta, fuel);
         crate::HeldCallOutcome::Failed(temen_ir::errno::EINVAL)
     }
 
     /// Whether this held domain has ended (explicitly finished, or ended by a trap/exit).
+    #[inline]
     pub fn is_held_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.world.domain.terminal_exit().is_some()
+        self.closed.load(Ordering::Acquire)
+            || self.world.domain.poll_flags().contains(PollFlags::ENDED)
     }
 
     /// End this held domain, wake and drain all in-flight activations, tear down background
@@ -15551,6 +15930,17 @@ impl DomainSession {
             self.world.runtime.shutdown_all_domains();
             if let Some(ref held) = self.world.held {
                 held.wait_for_zero_active();
+                let cached = held.cached_ctx.swap(0, Ordering::AcqRel);
+                if cached != 0 {
+                    self.world.domain.finish_context(ContextId(cached - 1));
+                }
+            }
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            {
+                *self
+                    .held_bridge_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
             }
             self.world.join_all_os_threads();
             self.world.clear_fibers();
@@ -16094,6 +16484,24 @@ impl CoopPump {
                 })
                 .clone();
             if let Some(emit) = emit.filter(|e| !e.is_empty()) {
+                if is_child_spawn
+                    && emit
+                        .eligible
+                        .get(entry_func as usize)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    entry.pending_leaf = Some(PendingLeaf {
+                        module: mod_id,
+                        entry_func,
+                        entry_args,
+                        paged: emit.page_checked,
+                        parks: emit.parks,
+                        is_leaf: emit.parks,
+                        resume: false,
+                        resume_frame: None,
+                    });
+                }
                 entry.task.exec.set_tierup(mod_id, emit);
             }
             return;
@@ -16142,6 +16550,7 @@ impl CoopPump {
                             parks: leaf.parks,
                             is_leaf: true,
                             resume: false,
+                            resume_frame: None,
                         });
                         return;
                     }
@@ -16222,9 +16631,10 @@ impl CoopPump {
                                 entry_func,
                                 entry_args,
                                 paged: emit.page_checked,
-                                parks: false,
-                                is_leaf: false,
+                                parks: emit.parks,
+                                is_leaf: emit.parks,
                                 resume: false,
+                                resume_frame: None,
                             });
                         }
                         entry.task.exec.set_tierup(mod_id, emit);
@@ -16261,9 +16671,10 @@ impl CoopPump {
                         entry_func,
                         entry_args,
                         paged: emit.page_checked,
-                        parks: false,
-                        is_leaf: false,
+                        parks: emit.parks,
+                        is_leaf: emit.parks,
                         resume: false,
+                        resume_frame: None,
                     });
                 }
             }
@@ -16611,12 +17022,17 @@ impl CoopPump {
         let Some(ref pt) = self.pending_tierup else {
             return Ok(false);
         };
-        let TierUpDst::Entry {
-            module,
-            parks: true,
-        } = pt.dst
-        else {
-            return Ok(false);
+        let (module, resume_frame) = match pt.dst {
+            TierUpDst::Entry {
+                module,
+                parks: true,
+            } => (module, None),
+            TierUpDst::Frame {
+                module,
+                func,
+                parks: true,
+            } => (module, Some(func)),
+            _ => return Ok(false),
         };
         let flags = pt.entry.world.domain.poll_flags();
         if flags.contains(PollFlags::ENDED) {
@@ -16643,6 +17059,7 @@ impl CoopPump {
             parks: true,
             is_leaf: true,
             resume: true,
+            resume_frame,
         });
         if is_paused {
             self.paused.push(entry);
@@ -16659,7 +17076,7 @@ impl CoopPump {
         };
         let work = std::mem::take(&mut self.last_emitted_work);
         match dst {
-            TierUpDst::Frame { module, func } => {
+            TierUpDst::Frame { module, func, .. } => {
                 entry.task.exec.deliver_results(vals);
                 entry.task.exec.emitted_returned(module, func, work);
                 self.runnable.push_front(entry);
@@ -16758,30 +17175,48 @@ impl CoopPump {
         let parks = !in_invoke
             && matches!(
                 self.pending_tierup.as_ref().map(|p| &p.dst),
-                Some(TierUpDst::Entry { parks: true, .. })
+                Some(TierUpDst::Entry { parks: true, .. } | TierUpDst::Frame { parks: true, .. })
             );
-        let (world, ctx, kind, tls, thread_slot, mut fuel) =
-            if let Some(ref mut pj) = self.pending_jit {
-                (
-                    Arc::clone(&pj.entry.world),
-                    pj.entry.task.ctx,
-                    pj.entry.task.kind,
-                    pj.entry.task.tls,
-                    pj.entry.task.thread_slot,
-                    std::mem::replace(&mut pj.entry.fuel, FuelCell::unlimited()),
-                )
-            } else if let Some(ref mut pt) = self.pending_tierup {
-                (
-                    Arc::clone(&pt.entry.world),
-                    pt.entry.task.ctx,
-                    pt.entry.task.kind,
-                    pt.entry.task.tls,
-                    pt.entry.task.thread_slot,
-                    std::mem::replace(&mut pt.entry.fuel, FuelCell::unlimited()),
-                )
-            } else {
-                return Err(Trap::CapFault);
-            };
+        let (
+            world,
+            ctx,
+            kind,
+            tls,
+            thread_slot,
+            mut fuel,
+            serve_stack,
+            parked_serves,
+            serve_wait_deadline,
+            handoff_wait,
+        ) = if let Some(ref mut pj) = self.pending_jit {
+            (
+                Arc::clone(&pj.entry.world),
+                pj.entry.task.ctx,
+                pj.entry.task.kind,
+                pj.entry.task.tls,
+                pj.entry.task.thread_slot,
+                std::mem::replace(&mut pj.entry.fuel, FuelCell::unlimited()),
+                std::mem::take(&mut pj.entry.task.serve_stack),
+                std::mem::take(&mut pj.entry.task.parked_serves),
+                pj.entry.task.serve_wait_deadline.take(),
+                pj.entry.task.handoff_wait.take(),
+            )
+        } else if let Some(ref mut pt) = self.pending_tierup {
+            (
+                Arc::clone(&pt.entry.world),
+                pt.entry.task.ctx,
+                pt.entry.task.kind,
+                pt.entry.task.tls,
+                pt.entry.task.thread_slot,
+                std::mem::replace(&mut pt.entry.fuel, FuelCell::unlimited()),
+                std::mem::take(&mut pt.entry.task.serve_stack),
+                std::mem::take(&mut pt.entry.task.parked_serves),
+                pt.entry.task.serve_wait_deadline.take(),
+                pt.entry.task.handoff_wait.take(),
+            )
+        } else {
+            return Err(Trap::CapFault);
+        };
 
         if let Some(ref stats) = world.observe_stats {
             stats.add_bounce();
@@ -16861,23 +17296,49 @@ impl CoopPump {
             if let Some(ref mut pj) = self.pending_jit {
                 pj.entry.fuel = fuel;
                 pj.entry.task.tls = tls_mut;
+                pj.entry.task.serve_stack = serve_stack;
+                pj.entry.task.parked_serves = parked_serves;
+                pj.entry.task.serve_wait_deadline = serve_wait_deadline;
+                pj.entry.task.handoff_wait = handoff_wait;
             } else if let Some(ref mut pt) = self.pending_tierup {
                 pt.entry.fuel = fuel;
                 pt.entry.task.tls = tls_mut;
+                pt.entry.task.serve_stack = serve_stack;
+                pt.entry.task.parked_serves = parked_serves;
+                pt.entry.task.serve_wait_deadline = serve_wait_deadline;
+                pt.entry.task.handoff_wait = handoff_wait;
             }
             return outcome;
         }
-        let bounce_exec = resolve_bounce_exec(&world, target, io)?;
+        let bounce_exec = match resolve_bounce_exec(&world, target, io) {
+            Ok(exec) => exec,
+            Err(t) => {
+                if let Some(ref mut pj) = self.pending_jit {
+                    pj.entry.fuel = fuel;
+                    pj.entry.task.serve_stack = serve_stack;
+                    pj.entry.task.parked_serves = parked_serves;
+                    pj.entry.task.serve_wait_deadline = serve_wait_deadline;
+                    pj.entry.task.handoff_wait = handoff_wait;
+                } else if let Some(ref mut pt) = self.pending_tierup {
+                    pt.entry.fuel = fuel;
+                    pt.entry.task.serve_stack = serve_stack;
+                    pt.entry.task.parked_serves = parked_serves;
+                    pt.entry.task.serve_wait_deadline = serve_wait_deadline;
+                    pt.entry.task.handoff_wait = handoff_wait;
+                }
+                return Err(t);
+            }
+        };
 
         let mut bounce_task = CarrierTask {
             ctx,
             kind,
             exec: bounce_exec,
             fiber_stack: Vec::new(),
-            serve_stack: Vec::new(),
-            parked_serves: Vec::new(),
-            serve_wait_deadline: None,
-            handoff_wait: None,
+            serve_stack,
+            parked_serves,
+            serve_wait_deadline,
+            handoff_wait,
             tls,
             thread_slot,
             foreign_ctx_slot: 0,
@@ -16989,13 +17450,21 @@ impl CoopPump {
             }
         };
 
-        // Restore updated fuel & tls to the paused caller entry.
+        // Restore updated fuel, tls & serve state to the paused caller entry.
         if let Some(ref mut pj) = self.pending_jit {
             pj.entry.fuel = fuel;
             pj.entry.task.tls = bounce_task.tls;
+            pj.entry.task.serve_stack = bounce_task.serve_stack;
+            pj.entry.task.parked_serves = bounce_task.parked_serves;
+            pj.entry.task.serve_wait_deadline = bounce_task.serve_wait_deadline;
+            pj.entry.task.handoff_wait = bounce_task.handoff_wait;
         } else if let Some(ref mut pt) = self.pending_tierup {
             pt.entry.fuel = fuel;
             pt.entry.task.tls = bounce_task.tls;
+            pt.entry.task.serve_stack = bounce_task.serve_stack;
+            pt.entry.task.parked_serves = bounce_task.parked_serves;
+            pt.entry.task.serve_wait_deadline = bounce_task.serve_wait_deadline;
+            pt.entry.task.handoff_wait = bounce_task.handoff_wait;
         }
         outcome
     }
@@ -17068,6 +17537,10 @@ impl CoopPump {
             } = *suspended;
             leaf_entry.fuel = entry.fuel;
             leaf_entry.task.tls = entry.task.tls;
+            leaf_entry.task.serve_stack = entry.task.serve_stack;
+            leaf_entry.task.parked_serves = entry.task.parked_serves;
+            leaf_entry.task.serve_wait_deadline = entry.task.serve_wait_deadline;
+            leaf_entry.task.handoff_wait = entry.task.handoff_wait;
             return match exit {
                 ContextExit::Returned(vals) => {
                     self.pending_tierup = Some(PendingTierUp {
@@ -17080,7 +17553,12 @@ impl CoopPump {
                 }
                 other => {
                     leaf_entry.world.refund_fuel(&mut leaf_entry.fuel);
-                    if leaf_entry.world.domain.id == root_id {
+                    if let Some(slot) = leaf_entry.task.thread_slot {
+                        leaf_entry
+                            .world
+                            .finish_thread(leaf_entry.task.ctx, slot, other);
+                        None
+                    } else if leaf_entry.world.domain.id == root_id {
                         Some(self.finish(other))
                     } else {
                         leaf_entry.world.complete_child_root(other);
@@ -17240,13 +17718,18 @@ impl CoopPump {
                         self.paused.push(entry);
                         continue;
                     }
-                    self.pending_tierup = Some(PendingTierUp {
-                        entry,
-                        dst: TierUpDst::Entry {
+                    let dst = match leaf.resume_frame {
+                        Some(func) => TierUpDst::Frame {
+                            module: leaf.module,
+                            func,
+                            parks: leaf.parks,
+                        },
+                        None => TierUpDst::Entry {
                             module: leaf.module,
                             parks: leaf.parks,
                         },
-                    });
+                    };
+                    self.pending_tierup = Some(PendingTierUp { entry, dst });
                     return PumpStep::Resume {
                         results: Box::new([]),
                     };
@@ -17360,9 +17843,14 @@ impl CoopPump {
                     if let Some(ref stats) = entry.world.observe_stats {
                         stats.add_tierup();
                     }
+                    let parks = entry.task.exec.tierup_info().is_some_and(|(_, e)| e.parks);
                     self.pending_tierup = Some(PendingTierUp {
                         entry,
-                        dst: TierUpDst::Frame { module, func },
+                        dst: TierUpDst::Frame {
+                            module,
+                            func,
+                            parks,
+                        },
                     });
                     return PumpStep::TierUp {
                         module,
@@ -17591,6 +18079,7 @@ impl CoopPump {
             memory: self.root_world.guest_mem_arc(),
             snapshot: self.root_world.take_captured_snapshot(),
             trap_backtrace: self.root_world.take_trap_backtrace(),
+            trap_fiber: self.root_world.take_trap_fiber(),
             fault_addr: self.root_world.take_fault_addr(),
             notes: self.root_world.runtime.take_notes(),
             twin_traps: self.root_world.collect_twin_traps(),

@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**335 exports** in 38 families — 305 referenced from JS, 30 referenced by nothing, 69 behind a `cfg`.
+**337 exports** in 39 families — 307 referenced from JS, 30 referenced by nothing, 71 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -18,7 +18,7 @@
 | `durable` | 4 | 4 | 0 |
 | `exit` | 1 | 1 | 0 |
 | `fault` | 1 | 1 | 0 |
-| `foreign` | 7 | 7 | 7 |
+| `foreign` | 8 | 8 | 8 |
 | `framebuffer` | 4 | 4 | 0 |
 | `jspb` | 2 | 2 | 0 |
 | `link` | 9 | 8 | 0 |
@@ -43,6 +43,7 @@
 | `trap` | 2 | 2 | 0 |
 | `warm` | 5 | 5 | 0 |
 | `wasmjit` | 12 | 12 | 0 |
+| `webgpu` | 1 | 1 | 1 |
 | `x2` | 40 | 40 | 40 |
 
 ## Exports by family
@@ -227,6 +228,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_foreign_next_id` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_foreign_poke` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_foreign_read_words` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_foreign_recycle_id` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_foreign_selftest` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_foreign_slots` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_foreign_write_words` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
@@ -454,6 +456,10 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_wasmjit_ptr`
 - `temen_wasmjit_spill_sp_off`
 - `temen_wasmjit_tls_off`
+
+### `webgpu`
+
+- `temen_webgpu_notify_readback` — `cfg(target_arch = "wasm32")`
 
 ### `x2`
 

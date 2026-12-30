@@ -84,6 +84,59 @@ pub fn default_cap_resolver(name: &str) -> Option<ResolvedCap> {
     Some(ResolvedCap { type_id, op })
 }
 
+/// Expected `(param_range, result_range)` arities for canonical built-in capability ops
+/// resolved by [`default_cap_resolver`] (and `clock`), used to reject retained C-ABI
+/// function-symbol imports carrying a leading data-SP parameter (`#1524`, Invariant #15).
+///
+/// Returns `None` for ops with open/variadic signatures (e.g. `Jit.invoke`, op 1).
+pub fn canonical_op_arity(type_id: u32, op: u32) -> Option<((usize, usize), (usize, usize))> {
+    match (type_id, op) {
+        (cap_id::STREAM, 0 | 1) => Some(((2, 2), (1, 1))),
+        (cap_id::STREAM, 2) => Some(((0, 0), (0, 0))),
+        (cap_id::EXIT, 0) => Some(((1, 1), (0, 0))),
+        (cap_id::CLOCK, 0) => Some(((0, 0), (1, 1))),
+        (cap_id::ADDRESS_SPACE, 0) => Some(((3, 3), (1, 1))), // map(off, len, prot) -> i64
+        (cap_id::ADDRESS_SPACE, 1) => Some(((2, 2), (1, 1))), // unmap(off, len) -> i64
+        (cap_id::ADDRESS_SPACE, 2) => Some(((3, 3), (1, 1))), // protect(off, len, prot) -> i64
+        (cap_id::ADDRESS_SPACE, 3) => Some(((0, 0), (1, 1))), // page_size() -> i64
+        (cap_id::ADDRESS_SPACE, 4) => Some(((1, 1), (1, 1))), // create_region(len) -> h
+        (cap_id::ADDRESS_SPACE, 5) => Some(((3, 3), (1, 1))), // map_any(len, align, prot) -> off
+        (cap_id::SHARED_REGION, 0) => Some(((4, 4), (1, 1))), // map(win_off, reg_off, len, prot)
+        (cap_id::SHARED_REGION, 1) => Some(((2, 2), (1, 1))), // unmap(win_off, len)
+        (cap_id::SHARED_REGION, 2 | 3 | 4 | 6 | 7) => Some(((0, 0), (1, 1))),
+        (cap_id::SHARED_REGION, 5) => Some(((2, 2), (1, 1))), // post(off, badge)
+        (cap_id::SHARED_REGION, 8) => Some(((5, 5), (1, 1))), // notify_and_wait(...)
+        (cap_id::SHARED_REGION, 9) => Some(((3, 4), (1, 1))), // map_any(reg_off, len, prot[, rep])
+        (cap_id::JIT, 0) => Some(((2, 2), (1, 1))),           // compile(ir_ptr, ir_len)
+        (cap_id::JIT, 2..=4) => Some(((1, 1), (1, 1))),       // release / install / uninstall
+        (cap_id::JIT, 5 | 6) => Some(((4, 4), (1, 1))),       // compile_linked / unit_info
+        (cap_id::JIT, 7) => Some(((3, 3), (1, 1))),           // link_library(code_h, sym_ptr, len)
+        (cap_id::JIT, 8) => Some(((0, 0), (1, 1))),           // compact()
+        _ => None,
+    }
+}
+
+/// True if a flat `ImportShape::Func(ty_idx)` signature is compatible with `(type_id, op)`'s
+/// canonical arity (or if the op has no pinned fixed arity).
+pub fn canonical_op_arity_matches(
+    shape: ImportShape,
+    types: &[TypeEntry],
+    type_id: u32,
+    op: u32,
+) -> bool {
+    let (ImportShape::Func(t), Some(((min_p, max_p), (min_r, max_r)))) =
+        (shape, canonical_op_arity(type_id, op))
+    else {
+        return true;
+    };
+    matches!(
+        types.get(t as usize),
+        Some(TypeEntry::Func(ft))
+            if (min_p..=max_p).contains(&ft.params.len())
+                && (min_r..=max_r).contains(&ft.results.len())
+    )
+}
+
 /// The handles a host granted for the canonical powerbox, in [`POWERBOX_CAP_NAMES`] order. The five
 /// of the §3e prefix are mandatory (`temen_interp::Host::grant_powerbox_prefix` grants exactly
 /// those); `jit` and `stderr` are `None` for a host that does not grant them, and an import naming

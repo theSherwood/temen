@@ -41,16 +41,16 @@ enum Rep {
     Const(Inst),
 }
 
-/// One hoist to apply: the loop instruction's result `rv` (in `block`, its original form `inst`) moves
-/// to preheader `ph`, typed `ty`. `reps` names each operand in the preheader; operands are rewritten
-/// when the hoist is applied (after any constants are materialized there).
+/// One hoist to apply: the loop instruction's results `rvs` (in `block`, its original form `inst`)
+/// move to preheader `ph`, typed `tys`. `reps` names each operand in the preheader; operands are
+/// rewritten when the hoist is applied (after any constants are materialized there).
 struct Hoist {
-    rv: Value,
+    rvs: Vec<Value>,
     block: u32,
     ph: u32,
     inst: Inst,
     reps: BTreeMap<Value, Rep>,
-    ty: ValType,
+    tys: Vec<ValType>,
 }
 
 /// A rematerializable constant: recomputing it anywhere is free, so hoisting one out of a loop only
@@ -250,10 +250,10 @@ pub fn licm(
                         changed = true;
                     }
                 }
-                // Pure single-result instructions: invariant if all operands are.
+                // Pure instructions with ≥1 result: invariant if all operands are.
                 let b_insts = s.func.insts_of(&s.func.blocks[bi]);
                 for (ii, results) in inst_results[bi].iter().enumerate() {
-                    if results.len() != 1 || invariant[results[0] as usize] {
+                    if results.is_empty() || results.iter().all(|&r| invariant[r as usize]) {
                         continue;
                     }
                     let inst = &b_insts[ii];
@@ -267,8 +267,12 @@ pub fn licm(
                         }
                     });
                     if all_inv {
-                        invariant[results[0] as usize] = true;
-                        changed = true;
+                        for &r in results {
+                            if !invariant[r as usize] {
+                                invariant[r as usize] = true;
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -299,7 +303,7 @@ pub fn licm(
             let bi = b as usize;
             let b_insts = s.func.insts_of(&s.func.blocks[bi]);
             for (ii, results) in inst_results[bi].iter().enumerate() {
-                if results.len() != 1 {
+                if results.is_empty() {
                     continue;
                 }
                 let inst = &b_insts[ii];
@@ -326,14 +330,14 @@ pub fn licm(
                 if !ok {
                     continue;
                 }
-                let rv = results[0];
+                let tys = results.iter().map(|&rv| gtype[rv as usize]).collect();
                 hoists.push(Hoist {
-                    rv,
+                    rvs: results.clone(),
                     block: b,
                     ph,
                     inst: *inst,
                     reps,
-                    ty: gtype[rv as usize],
+                    tys,
                 });
             }
         }
@@ -379,29 +383,30 @@ pub fn licm(
             &mut threader.s.func.cap_calls,
             &mut |o| operand_val[&o],
         );
-        let new_rv = threader.emit(h.ph, clone, h.ty);
-        let threaded = threader.make_available(new_rv, h.ph, h.block);
+        let new_rvs = threader.emit_multi(h.ph, clone, &h.tys);
+        let repl: Vec<(Value, Value)> = h
+            .rvs
+            .iter()
+            .zip(new_rvs)
+            .map(|(&old_rv, new_rv)| (old_rv, threader.make_available(new_rv, h.ph, h.block)))
+            .collect();
         let bi = h.block as usize;
         let func = &mut threader.s.func;
         let span = func.blocks[bi].insts;
         for ii in span.range() {
             let mut inst = func.insts[ii];
             map_operands(&mut inst, &mut func.vals, &mut func.cap_calls, &mut |o| {
-                if o == h.rv {
-                    threaded
-                } else {
-                    o
-                }
+                repl.iter()
+                    .find(|&&(old, _)| old == o)
+                    .map_or(o, |&(_, new)| new)
             });
             func.insts[ii] = inst;
         }
         let mut term = func.blocks[bi].term;
         map_term_operands(&mut term, &mut func.vals, &func.edges, &mut |o| {
-            if o == h.rv {
-                threaded
-            } else {
-                o
-            }
+            repl.iter()
+                .find(|&&(old, _)| old == o)
+                .map_or(o, |&(_, new)| new)
         });
         func.blocks[bi].term = term;
         // The original instruction now has no uses; the cleanup fixpoint DCEs it (pure + non-trapping).

@@ -50,6 +50,7 @@ pub fn window_page_counts(base: u64, initial: u64, maximum: u64) -> Option<(u32,
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 mod imp {
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::sync::Mutex;
 
     use super::{slot_index, window_page_counts, UNSET_SLOT0};
     use crate::{ForeignOps, Region};
@@ -66,6 +67,12 @@ mod imp {
     /// Shared monotonic foreign-memory ID counter across all agents sharing this engine memory.
     static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 
+    /// Cross-agent free list of retired foreign-memory IDs whose `Region::Foreign` has dropped and
+    /// whose backing memory was not kept as a spare (`#2651` Part 2). Bounded so steady-state
+    /// churn of `> SPARE_BYTES` windows reuses table slots without unbounded growth.
+    const MAX_FREE_IDS: usize = 4096;
+    static FREE_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
     /// Register `slot0`, the indirect-table base where foreign memory 0's accessor slots start.
     /// Returns `1` if accepted (or already equal to `slot0`), `0` if `slot0 == 0` or a different
     /// base was previously registered.
@@ -79,9 +86,23 @@ mod imp {
         }
     }
 
-    /// Allocate the next monotonic foreign memory id (`NEXT_ID`).
+    /// Allocate a foreign memory id, reusing a retired slot from `FREE_IDS` when available before
+    /// advancing `NEXT_ID` (`#2651` Part 2).
     pub fn next_id() -> u32 {
+        if let Some(id) = FREE_IDS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return id;
+        }
         NEXT_ID.fetch_add(1, Relaxed)
+    }
+
+    /// Return a fully retired foreign memory `id` to the cross-agent free list (`#2651` Part 2).
+    /// Must be called only after the last `Region::Foreign` owning `id` has dropped and its local
+    /// function-table slots have been cleared.
+    pub fn recycle_id(id: u32) {
+        let mut free = FREE_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < MAX_FREE_IDS && !free.contains(&id) {
+            free.push(id);
+        }
     }
 
     /// Build the [`ForeignOps`] table for foreign memory `id`, with a no-op `release` (for
@@ -170,7 +191,9 @@ mod imp {
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-pub use imp::{foreign_region, mint_window, next_id, ops, read_words, register_slots, write_words};
+pub use imp::{
+    foreign_region, mint_window, next_id, ops, read_words, recycle_id, register_slots, write_words,
+};
 
 #[cfg(test)]
 mod tests {

@@ -21,13 +21,15 @@
 //! | 1 | `read` | `(buffer, ptr, len)` | the readback's length, with up to `len` bytes copied; `-EAGAIN` until it arrives; `-ENOENT` with none asked for |
 //! | 2 | `error` | `(ptr, cap)` | the length of the first error since the last call, with up to `cap` bytes of it copied; `0` for none |
 //! | 3 | `surface` | `(ptr)` | `0`, with `{u32 width, height, format, 0}` written; `-ENODEV` with no surface |
+//! | 7 | `wait` | `(buffer)` | parks the caller until `buffer`'s readback arrives (§12, `#2838`), then `0`; `-ENOENT` with none asked for (or failed) |
 //!
 //! Errors are values (D42): a refused stream says why through `error`, as does an error WebGPU
 //! reports. WebGPU reports its own errors when it has checked the work, which in a browser is
 //! after the call returns, so a guest reads them with `error` rather than from `submit`.
 //!
-//! A readback completes some time after its submit; a guest asks `read` until it stops saying
-//! `-EAGAIN`, on every host alike. (#2838 makes it park the caller instead.)
+//! A readback completes some time after its submit: a reactor tick may poll `read` (`-EAGAIN`
+//! until ready), while a blocking thread or guest fiber calls `wait(buffer)` to park without
+//! burning CPU and then calls `read` once (`#2838`).
 
 #![no_std]
 
@@ -63,6 +65,9 @@ pub mod op {
     pub const IMPORT_TEXTURE: u32 = 5;
     /// Revokes any read-only export of a local texture id so future imports fail closed (`#3330`).
     pub const REVOKE_TEXTURE: u32 = 6;
+    /// Parks the caller (§12) until the pending readback of `buffer` arrives, then returns `0`
+    /// (`-ENOENT` if no readback was requested or it failed; `-EINVAL` for an invalid id, `#2838`).
+    pub const WAIT: u32 = 7;
 }
 
 /// The ops' numbers on a read-only `GpuTexture` capability handle (`#3330`).

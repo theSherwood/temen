@@ -223,3 +223,89 @@ fn an_invariant_op_over_a_constant_is_still_hoisted() {
         "the constant is rematerialized in the preheader, not dropped"
     );
 }
+
+#[test]
+fn invariant_wide_mul_hoisted_out_of_loop_3543() {
+    // Loop-invariant 2-result `WideMul(a', b')` where BOTH `lo` and `hi` are consumed in the loop
+    // accumulator must be hoisted out of the loop by LICM (#3543) and preserve exact behavior.
+    let mut f = Func::new(
+        vec![ValType::I32, ValType::I64, ValType::I64],
+        vec![ValType::I64],
+    );
+    // b0(n, a, b): v3 = 0 (acc); br b1(n, v3, a, b)
+    let t0 = f.br(1, &[0, 3, 1, 2]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I64, ValType::I64],
+        &[Inst::ConstI64(0)],
+        t0,
+    );
+    // b1(i, acc, a', b'):
+    //   (v4, v5) = WideMul { signed: false, a', b' }  (invariant!)
+    //   v6 = acc + v4
+    //   v7 = v6 ^ v5
+    //   v8 = 1i32
+    //   v9 = i - 1
+    //   br_if v9 b1(v9, v7, a', b') b2(v7)
+    let t1 = f.br_if(9, 1, &[9, 7, 2, 3], 2, &[7]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I64, ValType::I64, ValType::I64],
+        &[
+            Inst::WideMul {
+                signed: false,
+                a: 2,
+                b: 3,
+            }, // v4, v5
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 4,
+            }, // v6
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Xor,
+                a: 6,
+                b: 5,
+            }, // v7
+            Inst::ConstI32(1), // v8
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Sub,
+                a: 0,
+                b: 8,
+            }, // v9
+        ],
+        t1,
+    );
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I64], &[], t2);
+
+    let m = module(f);
+    assert!(matches_inside_loop(&m.funcs[0], |i| matches!(
+        i,
+        Inst::WideMul { .. }
+    )));
+    verify_module(&m).expect("verifies");
+    let opt = optimize_module(&m);
+    verify_module(&opt).expect("optimized re-verifies");
+    for n in [1i32, 2, 5, 8] {
+        for &(a, b) in &[
+            (3i64, 4i64),
+            (u64::MAX as i64, 19),
+            (0x1234_5678_9abc_def0, -7),
+        ] {
+            let args = [Value::I32(n), Value::I64(a), Value::I64(b)];
+            assert_eq!(
+                run(&m, &args),
+                run(&opt, &args),
+                "divergence at n={n} a={a} b={b}"
+            );
+        }
+    }
+    assert!(
+        !matches_inside_loop(&opt.funcs[0], |i| matches!(i, Inst::WideMul { .. })),
+        "invariant WideMul must be hoisted out of the loop by LICM"
+    );
+}

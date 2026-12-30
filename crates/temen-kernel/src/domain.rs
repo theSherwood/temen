@@ -15,9 +15,13 @@
 //!   transitions `Running -> Parked`, returns `FIBER_PARKED` to its resumer, and becomes `Ready`
 //!   when woken so *any* Carrier can claim and resume it exclusively (`FiberResumeClaim::Claimed`).
 
+use std::collections::VecDeque;
+
 use crate::budget::BudgetId;
+use crate::serve::SvcNotifier;
 use crate::sync::{
-    lock_unpoisoned, wait_unpoisoned, Arc, AtomicBool, AtomicU64, Condvar, Mutex, Ordering,
+    lock_unpoisoned, wait_unpoisoned, Arc, AtomicBool, AtomicU32, AtomicU64, Condvar, Mutex,
+    Ordering,
 };
 use crate::types::{
     CarrierId, ContextExit, ContextId, ContextKind, ContextState, DomainId, LifecycleHooks,
@@ -162,22 +166,280 @@ pub struct ContextMeta {
     pub state: ContextState,
 }
 
-#[derive(Clone)]
-struct FiberEntry {
-    gen: u32,
-    ctx: ContextId,
-    state: FiberSlotState,
+const FIBER_TAG_EMPTY: u8 = 0;
+const FIBER_TAG_SUSPENDED: u8 = 1;
+const FIBER_TAG_RUNNING: u8 = 2;
+const FIBER_TAG_PARKED: u8 = 3;
+const FIBER_TAG_WAKE_READY: u8 = 4;
+
+const FIBER_STATE_GEN_MASK: u64 = 0xFFFF_FFFF;
+const FIBER_STATE_TAG_SHIFT: u32 = 32;
+const FIBER_STATE_WAKE_SHIFT: u32 = 36;
+const FIBER_STATE_IN_QUEUE_BIT: u64 = 1u64 << 40;
+
+#[inline]
+const fn encode_wake_reason(r: WakeReason) -> u8 {
+    match r {
+        WakeReason::Ready => 0,
+        WakeReason::NotEqual => 1,
+        WakeReason::Timeout => 2,
+        WakeReason::Interrupted => 3,
+        WakeReason::Revoked => 4,
+        WakeReason::Paused => 5,
+        WakeReason::Freeze => 6,
+    }
+}
+
+#[inline]
+const fn decode_wake_reason(code: u8) -> WakeReason {
+    match code {
+        0 => WakeReason::Ready,
+        1 => WakeReason::NotEqual,
+        2 => WakeReason::Timeout,
+        3 => WakeReason::Interrupted,
+        4 => WakeReason::Revoked,
+        5 => WakeReason::Paused,
+        _ => WakeReason::Freeze,
+    }
+}
+
+#[inline]
+const fn pack_fiber_slot_state(tag: u8, gen: u32, wake: u8, in_queue: bool) -> u64 {
+    (gen as u64)
+        | ((tag as u64) << FIBER_STATE_TAG_SHIFT)
+        | (((wake & 0xF) as u64) << FIBER_STATE_WAKE_SHIFT)
+        | if in_queue {
+            FIBER_STATE_IN_QUEUE_BIT
+        } else {
+            0
+        }
+}
+
+#[inline]
+const fn unpack_fiber_slot_state(raw: u64) -> (u8, u32, u8, bool) {
+    let gen = (raw & FIBER_STATE_GEN_MASK) as u32;
+    let tag = ((raw >> FIBER_STATE_TAG_SHIFT) & 0xF) as u8;
+    let wake = ((raw >> FIBER_STATE_WAKE_SHIFT) & 0xF) as u8;
+    let in_queue = (raw & FIBER_STATE_IN_QUEUE_BIT) != 0;
+    (tag, gen, wake, in_queue)
+}
+
+/// Cache-line-isolated lock-free state slot for one `GuestFiber` (`#3126`).
+///
+/// Keeping each slot on its own 64-byte cache line eliminates cross-vCPU false sharing when
+/// parallel carriers resume adjacent fiber slots (`slot 0, 1, 2, 3...`).
+#[repr(align(64))]
+struct FiberAtomicSlot {
+    /// Packed `[in_queue:1][wake:4][tag:4][gen:32]`.
+    state: AtomicU64,
+    /// `0` = never issued; `gen + 1` = highest generation ever issued for this slot (`#2667`).
+    issued: AtomicU64,
+    /// Live occupant `ContextId.0` (published with `Release` before `state` leaves `Empty`).
+    ctx: AtomicU32,
+}
+
+impl FiberAtomicSlot {
+    fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            issued: AtomicU64::new(0),
+            ctx: AtomicU32::new(0),
+        }
+    }
+}
+
+#[cfg(not(any(loom, shuttle)))]
+const FIBER_SLAB_CHUNK: usize = 64;
+#[cfg(not(any(loom, shuttle)))]
+const FIBER_SLAB_CHUNKS: usize = 1024; // 65,536 slots max
+
+#[cfg(not(any(loom, shuttle)))]
+type ChunkDir<T> = std::sync::OnceLock<Box<[std::sync::OnceLock<Box<[T]>>]>>;
+
+/// Append-only lock-free slab of [`FiberAtomicSlot`]s (`#3126`).
+///
+/// Under `std`, allocates the chunk directory lazily on first fiber creation (zero overhead for
+/// fiberless domains) and 64-slot chunks on demand via `OnceLock`. Under `loom`/`shuttle`, uses a
+/// fixed pre-allocated slice so every atomic transition is exhaustively model-checked.
+struct FiberAtomicSlab {
+    #[cfg(not(any(loom, shuttle)))]
+    first: std::sync::OnceLock<Box<[FiberAtomicSlot]>>,
+    #[cfg(not(any(loom, shuttle)))]
+    chunks: ChunkDir<FiberAtomicSlot>,
+    #[cfg(any(loom, shuttle))]
+    slots: Box<[FiberAtomicSlot]>,
+}
+
+impl FiberAtomicSlab {
+    fn new() -> Self {
+        #[cfg(not(any(loom, shuttle)))]
+        {
+            Self {
+                first: std::sync::OnceLock::new(),
+                chunks: std::sync::OnceLock::new(),
+            }
+        }
+        #[cfg(any(loom, shuttle))]
+        {
+            let slots: Vec<FiberAtomicSlot> = (0..32).map(|_| FiberAtomicSlot::new()).collect();
+            Self {
+                slots: slots.into_boxed_slice(),
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: u32) -> Option<&FiberAtomicSlot> {
+        #[cfg(not(any(loom, shuttle)))]
+        {
+            let idx = slot as usize;
+            if idx < FIBER_SLAB_CHUNK {
+                return Some(&self.first.get()?[idx]);
+            }
+            let ci = idx / FIBER_SLAB_CHUNK;
+            if ci >= FIBER_SLAB_CHUNKS {
+                return None;
+            }
+            let dir = self.chunks.get()?;
+            let chunk = dir[ci].get()?;
+            Some(&chunk[idx % FIBER_SLAB_CHUNK])
+        }
+        #[cfg(any(loom, shuttle))]
+        {
+            self.slots.get(slot as usize)
+        }
+    }
+
+    fn get_or_alloc(&self, slot: u32) -> Option<&FiberAtomicSlot> {
+        #[cfg(not(any(loom, shuttle)))]
+        {
+            let idx = slot as usize;
+            if idx < FIBER_SLAB_CHUNK {
+                let chunk = self.first.get_or_init(|| {
+                    (0..FIBER_SLAB_CHUNK)
+                        .map(|_| FiberAtomicSlot::new())
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                });
+                return Some(&chunk[idx]);
+            }
+            let ci = idx / FIBER_SLAB_CHUNK;
+            if ci >= FIBER_SLAB_CHUNKS {
+                return None;
+            }
+            let dir = self.chunks.get_or_init(|| {
+                (0..FIBER_SLAB_CHUNKS)
+                    .map(|_| std::sync::OnceLock::new())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+            let chunk = dir[ci].get_or_init(|| {
+                (0..FIBER_SLAB_CHUNK)
+                    .map(|_| FiberAtomicSlot::new())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+            Some(&chunk[idx % FIBER_SLAB_CHUNK])
+        }
+        #[cfg(any(loom, shuttle))]
+        {
+            self.slots.get(slot as usize)
+        }
+    }
+}
+
+#[cfg(not(any(loom, shuttle)))]
+const CTX_MAP_CHUNK: usize = 256;
+#[cfg(not(any(loom, shuttle)))]
+const CTX_MAP_CHUNKS: usize = 1024; // 262,144 contexts
+
+/// Lock-free `ContextId -> fiber_slot + 1` side table (`0` = not a live fiber) so
+/// [`Domain::wake_fiber_by_ctx`] and `DomainWorld`'s per-slot fiber table resolve `ctx -> slot`
+/// in O(1) without touching `Domain::table` (`#3126`).
+struct CtxSlotMap {
+    #[cfg(not(any(loom, shuttle)))]
+    chunks: ChunkDir<AtomicU32>,
+    #[cfg(any(loom, shuttle))]
+    entries: Box<[AtomicU32]>,
+}
+
+impl CtxSlotMap {
+    fn new() -> Self {
+        #[cfg(not(any(loom, shuttle)))]
+        {
+            Self {
+                chunks: std::sync::OnceLock::new(),
+            }
+        }
+        #[cfg(any(loom, shuttle))]
+        {
+            let entries: Vec<AtomicU32> = (0..64).map(|_| AtomicU32::new(0)).collect();
+            Self {
+                entries: entries.into_boxed_slice(),
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, ctx: ContextId) -> Option<u32> {
+        let raw = {
+            #[cfg(not(any(loom, shuttle)))]
+            {
+                let idx = ctx.0 as usize;
+                let ci = idx / CTX_MAP_CHUNK;
+                if ci >= CTX_MAP_CHUNKS {
+                    return None;
+                }
+                let dir = self.chunks.get()?;
+                let chunk = dir[ci].get()?;
+                chunk[idx % CTX_MAP_CHUNK].load(Ordering::Acquire)
+            }
+            #[cfg(any(loom, shuttle))]
+            {
+                self.entries.get(ctx.0 as usize)?.load(Ordering::Acquire)
+            }
+        };
+        raw.checked_sub(1)
+    }
+
+    fn set(&self, ctx: ContextId, slot: Option<u32>) {
+        let val = slot.map_or(0, |s| s + 1);
+        #[cfg(not(any(loom, shuttle)))]
+        {
+            let idx = ctx.0 as usize;
+            let ci = idx / CTX_MAP_CHUNK;
+            if ci >= CTX_MAP_CHUNKS {
+                return;
+            }
+            let dir = self.chunks.get_or_init(|| {
+                (0..CTX_MAP_CHUNKS)
+                    .map(|_| std::sync::OnceLock::new())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+            let chunk = dir[ci].get_or_init(|| {
+                (0..CTX_MAP_CHUNK)
+                    .map(|_| AtomicU32::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+            chunk[idx % CTX_MAP_CHUNK].store(val, Ordering::Release);
+        }
+        #[cfg(any(loom, shuttle))]
+        {
+            if let Some(entry) = self.entries.get(ctx.0 as usize) {
+                entry.store(val, Ordering::Release);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 struct DomainTable {
     next_ctx: u32,
     contexts: Vec<ContextMeta>,
-    fibers: Vec<Option<FiberEntry>>,
-    /// Highest generation ever issued per slot (`None` if never issued), so we can distinguish a
-    /// **spent** handle (`gen <= last_gen` on a finished/recycled slot -> `(-EBADF, 0)`, `#2667`)
-    /// from a **forged** handle (unissued slot or `gen > last_gen` -> `Trap::FiberFault`).
-    fiber_issued_gen: Vec<Option<u32>>,
+    /// High-water fiber slot count (`0..fiber_slots_len` have been allocated or restored).
+    fiber_slots_len: u32,
     free_fiber_slots: Vec<u32>,
     free_fiber_ctxs: Vec<ContextId>,
     terminal: Option<ContextExit>,
@@ -188,7 +450,12 @@ struct DomainTable {
 
 /// Opaque snapshot of a [`Domain`]'s context/fiber table for deterministic debugger time-travel.
 #[derive(Clone)]
-pub struct DomainTableSnapshot(DomainTable);
+pub struct DomainTableSnapshot {
+    table: DomainTable,
+    /// `(state_word, issued_word, ctx_id)` for each slot `0..table.fiber_slots_len`.
+    fiber_slots: Vec<(u64, u64, u32)>,
+    ready_fibers: VecDeque<i64>,
+}
 
 /// One isolation domain: one window identity, one lifetime (Invariant 6), one shared safepoint
 /// poll word (`poll`), one `multi_carrier` latch (Decision 21), and one context/fiber registry.
@@ -201,6 +468,15 @@ pub struct Domain {
     /// Decision 21: `false` while only one Carrier runs this domain (lock-free fast path); flips
     /// `true` (`Release`) before a second Carrier begins executing in this domain.
     multi_carrier: AtomicBool,
+    /// Lock-free cache-line-isolated fiber slot state slab (`#3126`).
+    fiber_slab: FiberAtomicSlab,
+    /// Lock-free `ContextId -> fiber_slot` map for O(1) `wake_fiber_by_ctx` (`#3126`).
+    ctx_to_fiber_slot: CtxSlotMap,
+    /// Deduplicated FIFO queue of `GuestFiber` handles woken into `WakeReady` (`#2497`).
+    ready_fibers: Mutex<VecDeque<i64>>,
+    /// Optional `self.fiber_notify` `cap_id::POST` doorbell signalled whenever any parked
+    /// `GuestFiber` transitions into `WakeReady` (`#2497`).
+    fiber_notifier: Mutex<Option<std::sync::Arc<dyn SvcNotifier>>>,
     table: Mutex<DomainTable>,
     /// Real wakeable pause gate (`DomainControl::set_paused(false)` / `end()` / `kill()` notify).
     pause_cv: Condvar,
@@ -224,11 +500,14 @@ impl Domain {
             budget,
             poll: Arc::new(AtomicU64::new(0)),
             multi_carrier: AtomicBool::new(false),
+            fiber_slab: FiberAtomicSlab::new(),
+            ctx_to_fiber_slot: CtxSlotMap::new(),
+            ready_fibers: Mutex::new(VecDeque::new()),
+            fiber_notifier: Mutex::new(None),
             table: Mutex::new(DomainTable {
                 next_ctx: 1,
                 contexts: vec![root],
-                fibers: Vec::new(),
-                fiber_issued_gen: Vec::new(),
+                fiber_slots_len: 0,
                 free_fiber_slots: Vec::new(),
                 free_fiber_ctxs: Vec::new(),
                 terminal: None,
@@ -317,6 +596,12 @@ impl Domain {
         })
     }
 
+    /// Look up the live fiber slot index for `ctx` in O(1) without locking `Domain::table` (`#3126`).
+    #[inline]
+    pub fn fiber_slot_for_ctx(&self, ctx: ContextId) -> Option<u32> {
+        self.ctx_to_fiber_slot.get(ctx)
+    }
+
     /// Allocate a new `GuestFiber` context and generational handle (`[0:8][gen:32][slot:24]`).
     pub fn create_fiber(&self) -> (ContextId, i64) {
         let mut t = lock_unpoisoned(&self.table);
@@ -337,166 +622,323 @@ impl Domain {
             });
             ctx
         };
-        let (slot, gen) = if let Some(free) = t.free_fiber_slots.pop() {
-            let gen = t.fiber_issued_gen[free as usize].map_or(0, |g| g.wrapping_add(1));
-            t.fibers[free as usize] = Some(FiberEntry {
-                gen,
-                ctx,
-                state: FiberSlotState::Suspended,
-            });
-            t.fiber_issued_gen[free as usize] = Some(gen);
+        let (slot_idx, gen) = if let Some(free) = t.free_fiber_slots.pop() {
+            let slot = self
+                .fiber_slab
+                .get_or_alloc(free)
+                .expect("free fiber slot within slab bounds");
+            let prev_issued = slot.issued.load(Ordering::Acquire);
+            let gen = if prev_issued == 0 {
+                0u32
+            } else {
+                ((prev_issued - 1) as u32).wrapping_add(1)
+            };
             (free, gen)
         } else {
-            let idx = t.fibers.len() as u32;
-            let gen = 0u32;
-            t.fibers.push(Some(FiberEntry {
-                gen,
-                ctx,
-                state: FiberSlotState::Suspended,
-            }));
-            t.fiber_issued_gen.push(Some(gen));
-            (idx, gen)
+            let idx = t.fiber_slots_len;
+            t.fiber_slots_len += 1;
+            (idx, 0u32)
         };
-        (ctx, pack_fiber_handle(slot, gen))
+        let slot = self
+            .fiber_slab
+            .get_or_alloc(slot_idx)
+            .expect("fiber slot count exceeded slab capacity");
+        slot.ctx.store(ctx.0, Ordering::Release);
+        let next_issued = u64::from(gen) + 1;
+        let prev_issued = slot.issued.load(Ordering::Acquire);
+        if next_issued > prev_issued {
+            slot.issued.store(next_issued, Ordering::Release);
+        }
+        self.ctx_to_fiber_slot.set(ctx, Some(slot_idx));
+        slot.state.store(
+            pack_fiber_slot_state(FIBER_TAG_SUSPENDED, gen, 0, false),
+            Ordering::Release,
+        );
+        (ctx, pack_fiber_handle(slot_idx, gen))
     }
 
     /// Exclusively claim a `GuestFiber` for `cont.resume` on `carrier` (masks top guest tag byte
-    /// per Invariant 11).
-    pub fn claim_fiber_resume(&self, handle: i64, carrier: CarrierId) -> FiberResumeClaim {
-        let (slot, gen) = unpack_fiber_handle(handle);
-        let mut t = lock_unpoisoned(&self.table);
-        let Some(Some(issued)) = t.fiber_issued_gen.get(slot as usize).copied() else {
+    /// per Invariant 11). Lock-free single-CAS hot path (`#3126`).
+    pub fn claim_fiber_resume(&self, handle: i64, _carrier: CarrierId) -> FiberResumeClaim {
+        let (slot_idx, gen) = unpack_fiber_handle(handle);
+        let Some(slot) = self.fiber_slab.get(slot_idx) else {
             return FiberResumeClaim::Fault;
         };
-        if gen > issued {
-            // Generation never issued for this slot -> forged handle traps FiberFault.
-            return FiberResumeClaim::Fault;
-        }
-        let Some(Some(entry)) = t.fibers.get_mut(slot as usize) else {
-            // Slot previously issued this generation and is now finished -> spent (-EBADF, #2667).
-            return FiberResumeClaim::Spent;
-        };
-        if entry.gen != gen {
-            // Earlier generation of a recycled slot -> spent (-EBADF, #2667).
-            return FiberResumeClaim::Spent;
-        }
-        match entry.state {
-            FiberSlotState::Suspended => {
-                entry.state = FiberSlotState::Running { carrier };
-                let ctx = entry.ctx;
-                if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
-                    m.state = ContextState::Running { carrier };
+        let mut cur = slot.state.load(Ordering::Acquire);
+        loop {
+            let (tag, cur_gen, wake_code, in_queue) = unpack_fiber_slot_state(cur);
+            if tag == FIBER_TAG_EMPTY || cur_gen != gen {
+                let issued = slot.issued.load(Ordering::Acquire);
+                if issued == 0 || u64::from(gen) > issued - 1 {
+                    // Generation never issued for this slot -> forged handle traps FiberFault.
+                    return FiberResumeClaim::Fault;
                 }
-                FiberResumeClaim::Claimed { ctx, wake: None }
+                // Slot previously issued this generation and is now finished/recycled -> spent
+                // (`-EBADF`, `#2667`).
+                return FiberResumeClaim::Spent;
             }
-            FiberSlotState::WakeReady { reason } => {
-                entry.state = FiberSlotState::Running { carrier };
-                let ctx = entry.ctx;
-                if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
-                    m.state = ContextState::Running { carrier };
+            match tag {
+                FIBER_TAG_SUSPENDED => {
+                    let next = pack_fiber_slot_state(FIBER_TAG_RUNNING, gen, 0, in_queue);
+                    match slot.state.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            let ctx = ContextId(slot.ctx.load(Ordering::Acquire));
+                            return FiberResumeClaim::Claimed { ctx, wake: None };
+                        }
+                        Err(actual) => cur = actual,
+                    }
                 }
-                FiberResumeClaim::Claimed {
-                    ctx,
-                    wake: Some(reason),
+                FIBER_TAG_WAKE_READY => {
+                    let next = pack_fiber_slot_state(FIBER_TAG_RUNNING, gen, 0, in_queue);
+                    match slot.state.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            let ctx = ContextId(slot.ctx.load(Ordering::Acquire));
+                            return FiberResumeClaim::Claimed {
+                                ctx,
+                                wake: Some(decode_wake_reason(wake_code)),
+                            };
+                        }
+                        Err(actual) => cur = actual,
+                    }
                 }
+                FIBER_TAG_PARKED => return FiberResumeClaim::StillParked,
+                FIBER_TAG_RUNNING => return FiberResumeClaim::Fault,
+                _ => return FiberResumeClaim::Spent,
             }
-            FiberSlotState::Parked { .. } => FiberResumeClaim::StillParked,
-            FiberSlotState::Running { .. } => FiberResumeClaim::Fault,
-            FiberSlotState::Done => FiberResumeClaim::Spent,
         }
     }
 
     /// Transition a running `GuestFiber` back to `Suspended` (when it executes `suspend`).
+    /// Lock-free single-CAS hot path (`#3126`).
     pub fn suspend_fiber(&self, handle: i64) -> bool {
-        let (slot, gen) = unpack_fiber_handle(handle);
-        let mut t = lock_unpoisoned(&self.table);
-        let Some(Some(entry)) = t.fibers.get_mut(slot as usize) else {
+        let (slot_idx, gen) = unpack_fiber_handle(handle);
+        let Some(slot) = self.fiber_slab.get(slot_idx) else {
             return false;
         };
-        if entry.gen != gen
-            || !matches!(
-                entry.state,
-                FiberSlotState::Running { .. } | FiberSlotState::WakeReady { .. }
-            )
-        {
-            return false;
+        let mut cur = slot.state.load(Ordering::Acquire);
+        loop {
+            let (tag, cur_gen, _, in_queue) = unpack_fiber_slot_state(cur);
+            if cur_gen != gen || (tag != FIBER_TAG_RUNNING && tag != FIBER_TAG_WAKE_READY) {
+                return false;
+            }
+            let next = pack_fiber_slot_state(FIBER_TAG_SUSPENDED, gen, 0, in_queue);
+            match slot
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
-        entry.state = FiberSlotState::Suspended;
-        let ctx = entry.ctx;
-        if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
-            m.state = ContextState::Suspended;
-        }
-        true
     }
 
-    /// Mark a running `GuestFiber` as `Parked { key }` (`FIBER_PARKED` = 3 — red-team #3).
+    /// Mark a running `GuestFiber` as `Parked` (`FIBER_PARKED` = 3 — red-team #3).
     /// Returns `false` if a concurrent wake already promoted it to `WakeReady` before park
-    /// publication completed!
-    pub fn mark_fiber_parked(&self, handle: i64, key: WaitKey) -> bool {
-        let (slot, gen) = unpack_fiber_handle(handle);
-        let mut t = lock_unpoisoned(&self.table);
-        let Some(Some(entry)) = t.fibers.get_mut(slot as usize) else {
+    /// publication completed. Lock-free single-CAS hot path (`#3126`).
+    pub fn mark_fiber_parked(&self, handle: i64, _key: WaitKey) -> bool {
+        let (slot_idx, gen) = unpack_fiber_handle(handle);
+        let Some(slot) = self.fiber_slab.get(slot_idx) else {
             return false;
         };
-        if entry.gen != gen {
-            return false;
-        }
-        match entry.state {
-            FiberSlotState::Running { .. } => {
-                entry.state = FiberSlotState::Parked { key };
-                let ctx = entry.ctx;
-                if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
-                    m.state = ContextState::Parked {
-                        key,
-                        deadline: None,
-                        interruptible: true,
-                    };
-                }
-                true
+        let mut cur = slot.state.load(Ordering::Acquire);
+        loop {
+            let (tag, cur_gen, _, in_queue) = unpack_fiber_slot_state(cur);
+            if cur_gen != gen || tag != FIBER_TAG_RUNNING {
+                return false;
             }
-            FiberSlotState::WakeReady { .. } => false,
-            _ => false,
+            let next = pack_fiber_slot_state(FIBER_TAG_PARKED, gen, 0, in_queue);
+            match slot
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
     /// Notify a parked `GuestFiber` (by `ContextId`, invoked from `WaitIndex`'s wake path) so any
-    /// Carrier can claim and resume it next.
+    /// Carrier can claim and resume it next, enqueueing it into the deduplicated ready queue
+    /// (`#2497`). Lock-free slot lookup + CAS (`#3126`).
     pub fn wake_fiber_by_ctx(&self, ctx: ContextId, reason: WakeReason) -> bool {
-        let mut t = lock_unpoisoned(&self.table);
-        for entry in t.fibers.iter_mut().flatten() {
-            if entry.ctx == ctx {
-                if matches!(
-                    entry.state,
-                    FiberSlotState::Parked { .. } | FiberSlotState::Running { .. }
-                ) {
-                    entry.state = FiberSlotState::WakeReady { reason };
-                    if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
-                        m.state = ContextState::Runnable;
+        self.wake_fiber_by_ctx_inner(ctx, reason).is_some()
+    }
+
+    /// Same as [`Self::wake_fiber_by_ctx`], additionally ringing the registered
+    /// `self.fiber_notify` `cap_id::POST` doorbell outside any lock when the fiber transitions
+    /// into `WakeReady` (`#2497`).
+    pub fn wake_fiber_by_ctx_with_waits(
+        &self,
+        ctx: ContextId,
+        reason: WakeReason,
+        waits: &WaitIndex,
+    ) -> bool {
+        let Some(_handle) = self.wake_fiber_by_ctx_inner(ctx, reason) else {
+            return false;
+        };
+        self.signal_fiber_notifier(waits);
+        true
+    }
+
+    fn wake_fiber_by_ctx_inner(&self, ctx: ContextId, reason: WakeReason) -> Option<i64> {
+        let slot_idx = self.ctx_to_fiber_slot.get(ctx)?;
+        let slot = self.fiber_slab.get(slot_idx)?;
+        let wake_code = encode_wake_reason(reason);
+        let mut cur = slot.state.load(Ordering::Acquire);
+        loop {
+            let (tag, cur_gen, _, in_queue) = unpack_fiber_slot_state(cur);
+            if tag != FIBER_TAG_PARKED && tag != FIBER_TAG_RUNNING {
+                return None;
+            }
+            if slot.ctx.load(Ordering::Acquire) != ctx.0 {
+                return None;
+            }
+            let next = pack_fiber_slot_state(FIBER_TAG_WAKE_READY, cur_gen, wake_code, true);
+            match slot
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    let handle = pack_fiber_handle(slot_idx, cur_gen);
+                    if !in_queue {
+                        lock_unpoisoned(&self.ready_fibers).push_back(handle);
                     }
-                    return true;
+                    return Some(handle);
                 }
-                return false;
+                Err(actual) => cur = actual,
             }
         }
-        false
+    }
+
+    /// Ring the registered `self.fiber_notify` doorbell (if any) outside every internal lock.
+    pub fn signal_fiber_notifier(&self, waits: &WaitIndex) {
+        let notifier = lock_unpoisoned(&self.fiber_notifier).clone();
+        if let Some(n) = notifier {
+            n.notify(waits);
+        }
+    }
+
+    /// Register (or clear with `None`) the `self.fiber_notify` `cap_id::POST` doorbell (`#2497`).
+    /// If the ready queue already holds a live ready fiber, rings the doorbell immediately so the
+    /// scheduler cannot miss an already-ready wakeup.
+    pub fn set_fiber_notifier(
+        &self,
+        waits: &WaitIndex,
+        notifier: Option<std::sync::Arc<dyn SvcNotifier>>,
+    ) {
+        let has_ready = {
+            let mut slot = lock_unpoisoned(&self.fiber_notifier);
+            *slot = notifier.clone();
+            !lock_unpoisoned(&self.ready_fibers).is_empty()
+        };
+        if has_ready {
+            if let Some(n) = notifier {
+                n.notify(waits);
+            }
+        }
+    }
+
+    /// ABA-safe deduplicated pop of the next `WakeReady` guest-fiber handle (`#2497`).
+    /// Returns `None` when no woken fiber is waiting (mapped to `-1` by `self.fiber_ready_pop`
+    /// since handle `0` is a valid live handle `(slot=0, gen=0)`!).
+    pub fn pop_ready_fiber(&self) -> Option<i64> {
+        loop {
+            let handle = lock_unpoisoned(&self.ready_fibers).pop_front()?;
+            let (slot_idx, gen) = unpack_fiber_handle(handle);
+            let Some(slot) = self.fiber_slab.get(slot_idx) else {
+                continue;
+            };
+            let mut cur = slot.state.load(Ordering::Acquire);
+            loop {
+                let (tag, cur_gen, wake_code, in_queue) = unpack_fiber_slot_state(cur);
+                if cur_gen != gen || tag == FIBER_TAG_EMPTY {
+                    // Recycled or finished slot: discard stale entry without touching new gen.
+                    break;
+                }
+                if !in_queue {
+                    // Already cleared by a concurrent pop/reset.
+                    break;
+                }
+                let next = pack_fiber_slot_state(tag, cur_gen, wake_code, false);
+                match slot.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if tag == FIBER_TAG_WAKE_READY {
+                            return Some(handle);
+                        }
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    /// Mark a freshly thawed in-flight/parked fiber as `WakeReady` and enqueue it into
+    /// `ready_fibers` so a `self.fiber_ready_pop()` scheduler discovers it immediately on resume
+    /// without any snapshot wire format changes (`#2497`).
+    pub fn mark_fiber_wake_ready_for_thaw(&self, handle: i64) {
+        let (slot_idx, gen) = unpack_fiber_handle(handle);
+        let Some(slot) = self.fiber_slab.get(slot_idx) else {
+            return;
+        };
+        let mut cur = slot.state.load(Ordering::Acquire);
+        loop {
+            let (tag, cur_gen, _, in_queue) = unpack_fiber_slot_state(cur);
+            if cur_gen != gen || tag != FIBER_TAG_SUSPENDED {
+                return;
+            }
+            let next = pack_fiber_slot_state(
+                FIBER_TAG_WAKE_READY,
+                gen,
+                encode_wake_reason(WakeReason::Ready),
+                true,
+            );
+            match slot
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    if !in_queue {
+                        lock_unpoisoned(&self.ready_fibers).push_back(handle);
+                    }
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Restore a thawed `GuestFiber` at its exact generational handle `(slot, gen)` so handles
     /// spilled inside guest memory or canonical IR frames remain valid after thaw.
-    pub fn restore_fiber(&self, slot: u32, gen: u32) -> Option<(ContextId, i64)> {
+    pub fn restore_fiber(&self, slot_idx: u32, gen: u32) -> Option<(ContextId, i64)> {
         /// Maximum fiber slot index accepted on thaw (DoS guard against OOM table resize).
         const MAX_FIBER_SLOTS: u32 = 65_536;
-        if slot >= MAX_FIBER_SLOTS {
+        if slot_idx >= MAX_FIBER_SLOTS {
             return None;
         }
         let mut t = lock_unpoisoned(&self.table);
-        let idx = slot as usize;
-        if idx >= t.fibers.len() {
-            t.fibers.resize_with(idx + 1, || None);
-            t.fiber_issued_gen.resize(idx + 1, None);
-        }
-        if t.fibers[idx].is_some() {
+        let slot = self.fiber_slab.get_or_alloc(slot_idx)?;
+        let (cur_tag, _, _, _) = unpack_fiber_slot_state(slot.state.load(Ordering::Acquire));
+        if cur_tag != FIBER_TAG_EMPTY {
             return None;
+        }
+        if slot_idx >= t.fiber_slots_len {
+            t.fiber_slots_len = slot_idx + 1;
         }
         let ctx = ContextId(t.next_ctx);
         t.next_ctx += 1;
@@ -505,50 +947,62 @@ impl Domain {
             kind: ContextKind::GuestFiber,
             state: ContextState::Suspended,
         });
-        t.fibers[idx] = Some(FiberEntry {
-            gen,
-            ctx,
-            state: FiberSlotState::Suspended,
-        });
-        let updated = t.fiber_issued_gen[idx].map_or(gen, |prev| prev.max(gen));
-        t.fiber_issued_gen[idx] = Some(updated);
-        t.free_fiber_slots.retain(|&s| s != slot);
-        Some((ctx, pack_fiber_handle(slot, gen)))
+        slot.ctx.store(ctx.0, Ordering::Release);
+        let next_issued = u64::from(gen) + 1;
+        let prev_issued = slot.issued.load(Ordering::Acquire);
+        if next_issued > prev_issued {
+            slot.issued.store(next_issued, Ordering::Release);
+        }
+        self.ctx_to_fiber_slot.set(ctx, Some(slot_idx));
+        slot.state.store(
+            pack_fiber_slot_state(FIBER_TAG_SUSPENDED, gen, 0, false),
+            Ordering::Release,
+        );
+        t.free_fiber_slots.retain(|&s| s != slot_idx);
+        Some((ctx, pack_fiber_handle(slot_idx, gen)))
     }
 
     /// Snapshot live fiber handles `(slot, gen, ctx)` for durable freeze capture.
     pub fn live_fibers(&self) -> Vec<(u32, u32, ContextId)> {
-        let t = lock_unpoisoned(&self.table);
-        t.fibers
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, entry)| {
-                let e = entry.as_ref()?;
-                Some((slot as u32, e.gen, e.ctx))
-            })
-            .collect()
+        let len = lock_unpoisoned(&self.table).fiber_slots_len;
+        let mut out = Vec::new();
+        for slot_idx in 0..len {
+            let Some(slot) = self.fiber_slab.get(slot_idx) else {
+                continue;
+            };
+            let (tag, gen, _, _) = unpack_fiber_slot_state(slot.state.load(Ordering::Acquire));
+            if tag != FIBER_TAG_EMPTY {
+                let ctx = ContextId(slot.ctx.load(Ordering::Acquire));
+                out.push((slot_idx, gen, ctx));
+            }
+        }
+        out
     }
 
     /// Restore a recycled free fiber slot preserving its next-to-issue generation counter across
     /// thaw so stale handles to earlier occupants stay rejected (`#2667`) and the next `cont.new`
     /// issues `(slot, next_gen)`.
-    pub fn restore_free_fiber(&self, slot: u32, next_gen: u32) -> bool {
+    pub fn restore_free_fiber(&self, slot_idx: u32, next_gen: u32) -> bool {
         let mut t = lock_unpoisoned(&self.table);
-        let idx = slot as usize;
-        if idx >= t.fibers.len() {
-            t.fibers.resize_with(idx + 1, || None);
-            t.fiber_issued_gen.resize(idx + 1, None);
-        }
-        if t.fibers[idx].is_some() {
+        let Some(slot) = self.fiber_slab.get_or_alloc(slot_idx) else {
+            return false;
+        };
+        let (cur_tag, _, _, _) = unpack_fiber_slot_state(slot.state.load(Ordering::Acquire));
+        if cur_tag != FIBER_TAG_EMPTY {
             return false;
         }
-        if next_gen > 0 {
-            let issued = next_gen.wrapping_sub(1);
-            let updated = t.fiber_issued_gen[idx].map_or(issued, |prev| prev.max(issued));
-            t.fiber_issued_gen[idx] = Some(updated);
+        if slot_idx >= t.fiber_slots_len {
+            t.fiber_slots_len = slot_idx + 1;
         }
-        if !t.free_fiber_slots.contains(&slot) {
-            t.free_fiber_slots.push(slot);
+        if next_gen > 0 {
+            let issued_word = u64::from(next_gen); // (next_gen - 1) + 1
+            let prev = slot.issued.load(Ordering::Acquire);
+            if issued_word > prev {
+                slot.issued.store(issued_word, Ordering::Release);
+            }
+        }
+        if !t.free_fiber_slots.contains(&slot_idx) {
+            t.free_fiber_slots.push(slot_idx);
         }
         true
     }
@@ -556,37 +1010,51 @@ impl Domain {
     /// Snapshot free recycled fiber slots `(slot, next_gen)` for durable freeze capture, matching
     /// `temen-interp`'s bumped free-slot generation convention (`issued_gen + 1`).
     pub fn free_fiber_generations(&self) -> Vec<(u32, u32)> {
-        let t = lock_unpoisoned(&self.table);
-        t.fibers
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, entry)| {
-                if entry.is_some() {
-                    return None;
-                }
-                let issued = t.fiber_issued_gen.get(slot).copied().flatten()?;
-                Some((slot as u32, issued.wrapping_add(1)))
-            })
-            .collect()
+        let len = lock_unpoisoned(&self.table).fiber_slots_len;
+        let mut out = Vec::new();
+        for slot_idx in 0..len {
+            let Some(slot) = self.fiber_slab.get(slot_idx) else {
+                continue;
+            };
+            let (tag, _, _, _) = unpack_fiber_slot_state(slot.state.load(Ordering::Acquire));
+            if tag != FIBER_TAG_EMPTY {
+                continue;
+            }
+            let issued = slot.issued.load(Ordering::Acquire);
+            if issued == 0 {
+                continue;
+            }
+            let next_gen = ((issued - 1) as u32).wrapping_add(1);
+            out.push((slot_idx, next_gen));
+        }
+        out
     }
 
     /// Mark a `GuestFiber` completed and recycle its slot with a fresh generation so stale handles
     /// return `Spent` (`-EBADF`, `#2667`) and unissued handles trap `FiberFault`.
     pub fn finish_fiber(&self, handle: i64) -> bool {
-        let (slot, gen) = unpack_fiber_handle(handle);
+        let (slot_idx, gen) = unpack_fiber_handle(handle);
+        let Some(slot) = self.fiber_slab.get(slot_idx) else {
+            return false;
+        };
         let mut t = lock_unpoisoned(&self.table);
-        let Some(entry_opt) = t.fibers.get_mut(slot as usize) else {
-            return false;
+        let mut cur = slot.state.load(Ordering::Acquire);
+        let ctx = loop {
+            let (tag, cur_gen, _, _) = unpack_fiber_slot_state(cur);
+            if tag == FIBER_TAG_EMPTY || cur_gen != gen {
+                return false;
+            }
+            let next = pack_fiber_slot_state(FIBER_TAG_EMPTY, gen, 0, false);
+            match slot
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break ContextId(slot.ctx.load(Ordering::Acquire)),
+                Err(actual) => cur = actual,
+            }
         };
-        let Some(entry) = entry_opt else {
-            return false;
-        };
-        if entry.gen != gen {
-            return false;
-        }
-        let ctx = entry.ctx;
-        *entry_opt = None;
-        t.free_fiber_slots.push(slot);
+        self.ctx_to_fiber_slot.set(ctx, None);
+        t.free_fiber_slots.push(slot_idx);
         let is_fiber = if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
             m.state = ContextState::Done;
             m.kind == ContextKind::GuestFiber
@@ -663,13 +1131,56 @@ impl Domain {
 
     /// Snapshot the domain's context/fiber metadata table for a deterministic debugger checkpoint.
     pub fn snapshot_table_for_debug(&self) -> DomainTableSnapshot {
-        DomainTableSnapshot(lock_unpoisoned(&self.table).clone())
+        let t = lock_unpoisoned(&self.table).clone();
+        let mut fiber_slots = Vec::with_capacity(t.fiber_slots_len as usize);
+        for slot_idx in 0..t.fiber_slots_len {
+            if let Some(slot) = self.fiber_slab.get(slot_idx) {
+                fiber_slots.push((
+                    slot.state.load(Ordering::Acquire),
+                    slot.issued.load(Ordering::Acquire),
+                    slot.ctx.load(Ordering::Acquire),
+                ));
+            } else {
+                fiber_slots.push((0, 0, 0));
+            }
+        }
+        let ready_fibers = lock_unpoisoned(&self.ready_fibers).clone();
+        DomainTableSnapshot {
+            table: t,
+            fiber_slots,
+            ready_fibers,
+        }
     }
 
     /// Restore the domain's context/fiber metadata table from a debugger checkpoint snapshot.
     pub fn restore_table_for_debug(&self, snap: &DomainTableSnapshot) {
         let mut t = lock_unpoisoned(&self.table);
-        *t = snap.0.clone();
+        let old_len = t.fiber_slots_len;
+        let old_ctx_len = t.next_ctx;
+        for c in 0..old_ctx_len {
+            self.ctx_to_fiber_slot.set(ContextId(c), None);
+        }
+        for slot_idx in 0..old_len {
+            if let Some(slot) = self.fiber_slab.get(slot_idx) {
+                slot.state.store(0, Ordering::Release);
+                slot.issued.store(0, Ordering::Release);
+                slot.ctx.store(0, Ordering::Release);
+            }
+        }
+        *t = snap.table.clone();
+        for (idx, &(st, iss, ctx_id)) in snap.fiber_slots.iter().enumerate() {
+            if let Some(slot) = self.fiber_slab.get_or_alloc(idx as u32) {
+                slot.ctx.store(ctx_id, Ordering::Release);
+                slot.issued.store(iss, Ordering::Release);
+                slot.state.store(st, Ordering::Release);
+                let (tag, _, _, _) = unpack_fiber_slot_state(st);
+                if tag != FIBER_TAG_EMPTY {
+                    self.ctx_to_fiber_slot
+                        .set(ContextId(ctx_id), Some(idx as u32));
+                }
+            }
+        }
+        *lock_unpoisoned(&self.ready_fibers) = snap.ready_fibers.clone();
         self.poll
             .fetch_and(!(PollFlags::ENDED | PollFlags::KILL), Ordering::Release);
     }

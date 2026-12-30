@@ -278,6 +278,18 @@ fn op_summary(op: &crate::Op) -> &'static str {
             },
             Inst::FCmp { .. } => "IEEE-754 floating-point comparison",
             Inst::Fma { .. } => "fused multiply-add (a * b + c, single rounding)",
+            Inst::WideMul { signed: false, .. } => {
+                "unsigned 64×64→128 widening multiply returning (lo, hi)"
+            }
+            Inst::WideMul { signed: true, .. } => {
+                "signed 64×64→128 widening multiply returning (lo, hi)"
+            }
+            Inst::WideAddSub { sub: false, .. } => {
+                "128-bit wrapping addition (a_lo, a_hi) + (b_lo, b_hi) -> (lo, hi)"
+            }
+            Inst::WideAddSub { sub: true, .. } => {
+                "128-bit wrapping subtraction (a_lo, a_hi) - (b_lo, b_hi) -> (lo, hi)"
+            }
             Inst::FToISat { .. } => "saturating float-to-integer conversion (never traps)",
             Inst::FToITrap { .. } => "trapping float-to-integer conversion (traps on NaN/overflow)",
             Inst::IToFConv { .. } => "integer-to-float or float-width conversion",

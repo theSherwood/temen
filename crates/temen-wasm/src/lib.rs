@@ -221,7 +221,8 @@ pub fn transpile(wasm: &[u8]) -> Result<Transpiled, Error> {
     // introduce block-opening operators (`try_table`, `try`) not lowered by `temen-wasm`.
     // `MEMORY64` is lowered, and `GC` / huge limits are rejected explicitly as `Error::Unsupported`
     // during section lowering. `skip_unreachable` also rejects EH block openers as defense in depth.
-    let features = wasmparser::WasmFeatures::default()
+    let features = (wasmparser::WasmFeatures::default()
+        | wasmparser::WasmFeatures::WIDE_ARITHMETIC)
         - wasmparser::WasmFeatures::EXCEPTIONS
         - wasmparser::WasmFeatures::LEGACY_EXCEPTIONS;
     wasmparser::Validator::new_with_features(features).validate_all(wasm)?;
@@ -3843,6 +3844,33 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
         O::I64Add => int_bin(lo, IntTy::I64, BinOp::Add)?,
         O::I64Sub => int_bin(lo, IntTy::I64, BinOp::Sub)?,
         O::I64Mul => int_bin(lo, IntTy::I64, BinOp::Mul)?,
+        O::I64MulWideU | O::I64MulWideS => {
+            let signed = matches!(op, O::I64MulWideS);
+            let (b, _) = lo.pop()?;
+            let (a, _) = lo.pop()?;
+            let res = lo.emit_call(Inst::WideMul { signed, a, b }, 2);
+            lo.push(res[0], ValType::I64);
+            lo.push(res[1], ValType::I64);
+        }
+        O::I64Add128 | O::I64Sub128 => {
+            let sub = matches!(op, O::I64Sub128);
+            let (b_hi, _) = lo.pop()?;
+            let (b_lo, _) = lo.pop()?;
+            let (a_hi, _) = lo.pop()?;
+            let (a_lo, _) = lo.pop()?;
+            let res = lo.emit_call(
+                Inst::WideAddSub {
+                    sub,
+                    a_lo,
+                    a_hi,
+                    b_lo,
+                    b_hi,
+                },
+                2,
+            );
+            lo.push(res[0], ValType::I64);
+            lo.push(res[1], ValType::I64);
+        }
         O::I64DivS => int_bin(lo, IntTy::I64, BinOp::DivS)?,
         O::I64DivU => int_bin(lo, IntTy::I64, BinOp::DivU)?,
         O::I64RemS => int_bin(lo, IntTy::I64, BinOp::RemS)?,

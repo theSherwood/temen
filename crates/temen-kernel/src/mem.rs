@@ -11,6 +11,8 @@
 
 use crate::sync::{AtomicU64, Ordering};
 use crate::{MemSpaceId, Trap};
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc as StdArc;
 
 /// Effective access protection for a guest page range.
@@ -158,67 +160,395 @@ pub fn va_reservation_remove(res: &mut Vec<VaReservation>, start: u64, len: u64)
     }
 }
 
-/// Deterministic low-address first-fit search for a free, non-overlapping VA span of `len` bytes
-/// (rounded up to `page`) aligned to `align` inside `[search_lo, search_hi)` (`#3443`).
+/// Per-page protection table maintaining both a flat `Vec<PageProt>` (for O(1) indexed access by
+/// interpreters and snapshot capture) and a maximally coalesced `BTreeMap` of page runs (for
+/// O(1) run counts, O(log R) projected run counts, O(log R)-per-run `find_free_va_range`, and
+/// O(R) `page_runs` / `tail_anon_bytes`, `#3525`).
 ///
-/// A page `pg` is occupied if `prots[pg] != PageProt::None`, `is_backed(pg)` is true, or its
-/// byte span overlaps any active [`VaReservation`]. Skips reservations and trailing unmapped tail
-/// pages in O(1).
-#[allow(clippy::too_many_arguments)]
-pub fn find_free_va_range<F>(
-    prots: &[PageProt],
-    is_backed: F,
-    max_backed_pg: Option<u64>,
-    reservations: &[VaReservation],
-    search_lo: u64,
-    search_hi: u64,
-    len: u64,
-    align: u64,
-    page: u64,
-) -> Option<u64>
-where
-    F: Fn(u64) -> bool,
-{
-    if len == 0 || !page.is_power_of_two() || !align.is_power_of_two() || align < page {
-        return None;
+/// Invariant: `runs` is an exact, contiguous, maximally coalesced partition of `[0, prots.len())`
+/// where every entry `(start_pg, (end_pg, prot))` has `start_pg < end_pg`, `prots[start_pg..end_pg]`
+/// equals `prot`, and adjacent runs have distinct protections.
+#[derive(Clone, Debug, Default)]
+pub struct ProtTable {
+    prots: Vec<PageProt>,
+    runs: BTreeMap<u64, (u64, PageProt)>,
+}
+
+impl ProtTable {
+    /// Create an empty protection table.
+    pub fn new() -> Self {
+        Self::default()
     }
-    let span = len.checked_add(page - 1)? & !(page - 1);
-    if span == 0 || search_lo >= search_hi {
-        return None;
+
+    /// Create a protection table of `npages` pages all initialized to `prot`.
+    pub fn from_fill(npages: usize, prot: PageProt) -> Self {
+        let mut runs = BTreeMap::new();
+        if npages > 0 {
+            runs.insert(0, (npages as u64, prot));
+        }
+        Self {
+            prots: vec![prot; npages],
+            runs,
+        }
     }
-    let align_up = |v: u64| -> Option<u64> { v.checked_add(align - 1).map(|x| x & !(align - 1)) };
-    let occupied_hi_pg = (prots.len() as u64).max(max_backed_pg.map_or(0, |m| m.saturating_add(1)));
-    let mut cur = align_up(search_lo)?;
-    while let Some(end) = cur.checked_add(span) {
-        if end > search_hi {
+
+    /// Build a protection table from an existing flat `Vec<PageProt>` in one O(N) pass.
+    pub fn from_vec(prots: Vec<PageProt>) -> Self {
+        let mut runs = BTreeMap::new();
+        let mut i = 0usize;
+        while i < prots.len() {
+            let prot = prots[i];
+            let start = i as u64;
+            i += 1;
+            while i < prots.len() && prots[i] == prot {
+                i += 1;
+            }
+            runs.insert(start, (i as u64, prot));
+        }
+        Self { prots, runs }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.prots.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.prots.is_empty()
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[PageProt] {
+        &self.prots
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<PageProt> {
+        self.prots.clone()
+    }
+
+    #[inline]
+    pub fn get(&self, pg: usize) -> Option<PageProt> {
+        self.prots.get(pg).copied()
+    }
+
+    #[inline]
+    pub fn prot_or_none(&self, pg: u64) -> PageProt {
+        usize::try_from(pg)
+            .ok()
+            .and_then(|i| self.prots.get(i).copied())
+            .unwrap_or(PageProt::None)
+    }
+
+    /// Resize the table to `new_len`, filling any newly added tail pages with `fill`.
+    pub fn resize(&mut self, new_len: usize, fill: PageProt) {
+        let old_len = self.prots.len();
+        if new_len == old_len {
+            return;
+        }
+        self.prots.resize(new_len, fill);
+        let old_u = old_len as u64;
+        let new_u = new_len as u64;
+        if new_len > old_len {
+            if let Some((_, (end, prot))) = self.runs.iter_mut().next_back() {
+                if *prot == fill {
+                    *end = new_u;
+                    return;
+                }
+            }
+            self.runs.insert(old_u, (new_u, fill));
+        } else {
+            let to_remove: Vec<u64> = self.runs.range(new_u..).map(|(&k, _)| k).collect();
+            for k in to_remove {
+                self.runs.remove(&k);
+            }
+            if let Some((_, (end, _))) = self.runs.iter_mut().next_back() {
+                if *end > new_u {
+                    *end = new_u;
+                }
+            }
+        }
+    }
+
+    /// Overwrite every existing page `[0, len())` with `prot`.
+    pub fn fill(&mut self, prot: PageProt) {
+        self.prots.fill(prot);
+        self.runs.clear();
+        if !self.prots.is_empty() {
+            self.runs.insert(0, (self.prots.len() as u64, prot));
+        }
+    }
+
+    /// Set `[start_pg, end_pg)` to `prot`, growing with `PageProt::None` if `end_pg > len()`.
+    pub fn set_range(&mut self, start_pg: u64, end_pg: u64, prot: PageProt) {
+        if start_pg >= end_pg {
+            return;
+        }
+        let end_usize = end_pg as usize;
+        if end_usize > self.prots.len() {
+            self.resize(end_usize, PageProt::None);
+        }
+        self.prots[start_pg as usize..end_usize].fill(prot);
+
+        // Save any right remnant before mutating any straddling run.
+        let right_remnant = self
+            .runs
+            .range(..end_pg)
+            .next_back()
+            .and_then(|(_, &(re, rp))| (re > end_pg).then_some((end_pg, re, rp)));
+
+        // Truncate any run starting strictly before `start_pg` that extends past `start_pg`.
+        if let Some((_, (le, _))) = self.runs.range_mut(..start_pg).next_back() {
+            if *le > start_pg {
+                *le = start_pg;
+            }
+        }
+
+        // Remove all runs whose start falls inside `[start_pg, end_pg)`.
+        let to_remove: Vec<u64> = self.runs.range(start_pg..end_pg).map(|(&k, _)| k).collect();
+        for k in to_remove {
+            self.runs.remove(&k);
+        }
+
+        // Insert the new run and any preserved right tail.
+        self.runs.insert(start_pg, (end_pg, prot));
+        if let Some((rs, re, rp)) = right_remnant {
+            self.runs.insert(rs, (re, rp));
+        }
+
+        // Coalesce with immediate predecessor if protections match.
+        let mut cur_start = start_pg;
+        let mut cur_end = end_pg;
+        if let Some((&ps, &(pe, pp))) = self.runs.range(..cur_start).next_back() {
+            if pe == cur_start && pp == prot {
+                self.runs.remove(&cur_start);
+                self.runs.insert(ps, (cur_end, prot));
+                cur_start = ps;
+            }
+        }
+
+        // Coalesce with immediate successor if protections match.
+        if let Some(&(ne, np)) = self.runs.get(&cur_end) {
+            if np == prot {
+                self.runs.remove(&cur_end);
+                cur_end = ne;
+                self.runs.insert(cur_start, (cur_end, prot));
+            }
+        }
+    }
+
+    /// Set a single page `pg` to `prot`, growing with `PageProt::None` if `pg >= len()`.
+    #[inline]
+    pub fn set_one(&mut self, pg: u64, prot: PageProt) {
+        self.set_range(pg, pg.saturating_add(1), prot);
+    }
+
+    /// Set a single page `pg` to `prot` only if `pg < len()`.
+    #[inline]
+    pub fn set_if_in_bounds(&mut self, pg: u64, prot: PageProt) {
+        if (pg as usize) < self.prots.len() {
+            self.set_range(pg, pg + 1, prot);
+        }
+    }
+
+    /// O(1) number of contiguous page runs currently in the table.
+    #[inline]
+    pub fn run_count(&self) -> u64 {
+        self.runs.len() as u64
+    }
+
+    /// O(R) materialization of contiguous [`PageRun`]s across `[0, len() * page)`.
+    pub fn page_runs(&self, page: u64) -> Vec<PageRun> {
+        let mut out = Vec::with_capacity(self.runs.len());
+        for (&start_pg, &(end_pg, prot)) in &self.runs {
+            out.push(PageRun {
+                start: start_pg * page,
+                len: (end_pg - start_pg) * page,
+                prot,
+            });
+        }
+        out
+    }
+
+    /// Zero-allocation O(log R + k_touched) exact run count after setting `[at, at + len)` to
+    /// `prot` (growing `[old_len, end_pg)` with `PageProt::None` if `end_pg > old_len`).
+    pub fn projected_run_count(&self, at: u64, len: u64, prot: PageProt, page: u64) -> u64 {
+        if len == 0 || page == 0 {
+            return self.runs.len() as u64;
+        }
+        let start_pg = at / page;
+        let end_pg = at.saturating_add(len).div_ceil(page);
+        if start_pg >= end_pg {
+            return self.runs.len() as u64;
+        }
+        let old_len = self.prots.len() as u64;
+        let new_len = old_len.max(end_pg);
+        let tail_transition = old_len > 0
+            && new_len > old_len
+            && self.prots[(old_len - 1) as usize] != PageProt::None;
+        let base_count = if old_len == 0 {
+            1i64
+        } else if tail_transition {
+            self.runs.len() as i64 + 1
+        } else {
+            self.runs.len() as i64
+        };
+        let vprot = |pg: u64| -> PageProt {
+            if pg < old_len {
+                self.prots[pg as usize]
+            } else {
+                PageProt::None
+            }
+        };
+
+        let mut internal_removed = self
+            .runs
+            .range((Bound::Excluded(start_pg), Bound::Excluded(end_pg)))
+            .count() as i64;
+        if tail_transition && old_len > start_pg && old_len < end_pg {
+            internal_removed += 1;
+        }
+
+        let left_delta = if start_pg > 0 {
+            let prev = vprot(start_pg - 1);
+            let old_tr = i64::from(prev != vprot(start_pg));
+            let new_tr = i64::from(prev != prot);
+            new_tr - old_tr
+        } else {
+            0
+        };
+
+        let right_delta = if end_pg < new_len {
+            let next = vprot(end_pg);
+            let old_tr = i64::from(vprot(end_pg - 1) != next);
+            let new_tr = i64::from(prot != next);
+            new_tr - old_tr
+        } else {
+            0
+        };
+
+        (base_count - internal_removed + left_delta + right_delta).max(0) as u64
+    }
+
+    /// O(log R) check that every page in `[first_pg, total_pgs)` has `PageProt::Rw`.
+    pub fn all_rw_in(&self, first_pg: u64, total_pgs: u64) -> bool {
+        if first_pg > total_pgs || (self.prots.len() as u64) < total_pgs {
+            return false;
+        }
+        if first_pg == total_pgs {
+            return true;
+        }
+        self.runs
+            .range(..=first_pg)
+            .next_back()
+            .is_some_and(|(_, &(r_end, prot))| prot == PageProt::Rw && r_end >= total_pgs)
+    }
+
+    /// O(R) count of pages at or above `first_pg` whose protection is not `PageProt::None`.
+    pub fn non_none_pages_from(&self, first_pg: u64) -> u64 {
+        let len = self.prots.len() as u64;
+        if first_pg >= len {
+            return 0;
+        }
+        let mut total = 0u64;
+        // Include any run starting before `first_pg` that extends past it.
+        if let Some((_, &(r_end, prot))) = self.runs.range(..first_pg).next_back() {
+            if r_end > first_pg && prot != PageProt::None {
+                total += r_end - first_pg;
+            }
+        }
+        for (&r_start, &(r_end, prot)) in self.runs.range(first_pg..) {
+            if prot != PageProt::None {
+                total += r_end - r_start;
+            }
+        }
+        total
+    }
+
+    /// Deterministic low-address first-fit search for a free, non-overlapping VA span of `len`
+    /// bytes (rounded up to `page`) aligned to `align` inside `[search_lo, search_hi)` (`#3443`,
+    /// `#3525`).
+    ///
+    /// Skips uncommitted [`VaReservation`]s in O(log V), entire non-`None` protection runs in
+    /// O(log R), and backed pages via `next_backed_in(pg_first, pg_end)` in O(log B).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_free_va_range<F>(
+        &self,
+        next_backed_in: F,
+        max_backed_pg: Option<u64>,
+        reservations: &[VaReservation],
+        search_lo: u64,
+        search_hi: u64,
+        len: u64,
+        align: u64,
+        page: u64,
+    ) -> Option<u64>
+    where
+        F: Fn(u64, u64) -> Option<u64>,
+    {
+        if len == 0 || !page.is_power_of_two() || !align.is_power_of_two() || align < page {
             return None;
         }
-        // O(1) skip past any overlapping uncommitted VA reservation.
-        let r_idx = reservations.partition_point(|r| r.start.saturating_add(r.len) <= cur);
-        if let Some(r) = reservations.get(r_idx) {
-            if r.start < end {
-                cur = align_up(r.start.checked_add(r.len)?)?;
-                continue;
+        let span = len.checked_add(page - 1)? & !(page - 1);
+        if span == 0 || search_lo >= search_hi {
+            return None;
+        }
+        let align_up =
+            |v: u64| -> Option<u64> { v.checked_add(align - 1).map(|x| x & !(align - 1)) };
+        let prots_len = self.prots.len() as u64;
+        let mut cur = align_up(search_lo)?;
+        while let Some(end) = cur.checked_add(span) {
+            if end > search_hi {
+                return None;
             }
-        }
-        let pg_first = cur / page;
-        let pg_end = (end / page).min(occupied_hi_pg);
-        let mut hit = None;
-        for pg in pg_first..pg_end {
-            let prot_occ = prots.get(pg as usize).is_some_and(|&p| p != PageProt::None);
-            if prot_occ || is_backed(pg) {
-                hit = Some(pg);
-                break;
+            // O(log V) skip past any overlapping uncommitted VA reservation.
+            let r_idx = reservations.partition_point(|r| r.start.saturating_add(r.len) <= cur);
+            if let Some(r) = reservations.get(r_idx) {
+                if r.start < end {
+                    cur = align_up(r.start.checked_add(r.len)?)?;
+                    continue;
+                }
             }
+            let pg_first = cur / page;
+            let pg_end = end / page;
+
+            // O(log R) skip past any overlapping non-`None` protection run in one jump.
+            if pg_first < prots_len {
+                if let Some((_, &(r_end, r_prot))) = self.runs.range(..=pg_first).next_back() {
+                    if r_prot != PageProt::None {
+                        let next_byte = r_end.checked_mul(page)?;
+                        cur = align_up(next_byte)?;
+                        continue;
+                    }
+                    // `r_prot == PageProt::None`. If this `None` run ends before `pg_end`, the
+                    // maximally coalesced next run starts at `r_end < pg_end` and is guaranteed
+                    // non-`None`; jump directly past that run.
+                    if r_end < pg_end {
+                        if let Some(&(next_end, _)) = self.runs.get(&r_end) {
+                            let next_byte = next_end.checked_mul(page)?;
+                            cur = align_up(next_byte)?;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // O(log B) check for any backed page inside `[pg_first, pg_end)`.
+            if let Some(max_b) = max_backed_pg {
+                if pg_first <= max_b {
+                    if let Some(b_pg) = next_backed_in(pg_first, pg_end) {
+                        let next_byte = b_pg.checked_add(1)?.checked_mul(page)?;
+                        cur = align_up(next_byte)?;
+                        continue;
+                    }
+                }
+            }
+
+            return Some(cur);
         }
-        if let Some(pg) = hit {
-            let next_byte = pg.checked_add(1)?.checked_mul(page)?;
-            cur = align_up(next_byte)?;
-            continue;
-        }
-        return Some(cur);
+        None
     }
-    None
 }
 
 /// Safe, engine-agnostic handle to a §13 `SharedRegion` backing store (`#![forbid(unsafe_code)]`).
@@ -266,6 +596,66 @@ pub trait SharedBacking: Send + Sync {
 
     /// Copy `src` starting at `off` into the region (out-of-bounds tail ignored).
     fn write_from(&self, off: u64, src: &[u8]);
+
+    /// Fault-safe read returning `false` when an externally truncated host file cannot satisfy
+    /// `[off, off + out.len())` (`#3005`).
+    fn try_read_into(&self, off: u64, out: &mut [u8]) -> bool {
+        self.read_into(off, out);
+        true
+    }
+
+    /// Fault-safe write returning `false` when an externally truncated host file cannot satisfy
+    /// `[off, off + src.len())` (`#3005`).
+    fn try_write_from(&self, off: u64, src: &[u8]) -> bool {
+        self.write_from(off, src);
+        true
+    }
+
+    /// Fault-safe single-word little-endian read of `width` (`1|2|4|8`) bytes (`#2969`).
+    #[inline]
+    fn try_read_word(&self, off: u64, width: u32) -> Option<u64> {
+        let mut buf = [0u8; 8];
+        let w = (width as usize).min(8);
+        if !self.try_read_into(off, &mut buf[..w]) {
+            return None;
+        }
+        Some(u64::from_le_bytes(buf))
+    }
+
+    /// Fault-safe single-word little-endian write of `width` (`1|2|4|8`) bytes (`#2969`).
+    #[inline]
+    fn try_write_word(&self, off: u64, width: u32, val: u64) -> bool {
+        let bytes = val.to_le_bytes();
+        self.try_write_from(off, &bytes[..(width as usize).min(8)])
+    }
+
+    /// Fault-safe SeqCst atomic load returning `None` when an externally truncated host file
+    /// cannot satisfy `[off, off + width)` (`#3005`).
+    fn try_atomic_load(&self, off: u64, width: u32) -> Option<u64> {
+        Some(self.atomic_load(off, width))
+    }
+
+    /// Fault-safe SeqCst atomic store returning `false` on external file truncation (`#3005`).
+    fn try_atomic_store(&self, off: u64, width: u32, val: u64) -> bool {
+        self.atomic_store(off, width, val);
+        true
+    }
+
+    /// Fault-safe SeqCst atomic RMW returning `None` on external file truncation (`#3005`).
+    fn try_atomic_rmw(&self, off: u64, width: u32, op: u8, val: u64) -> Option<u64> {
+        Some(self.atomic_rmw(off, width, op, val))
+    }
+
+    /// Fault-safe SeqCst atomic cmpxchg returning `None` on external file truncation (`#3005`).
+    fn try_atomic_cmpxchg(
+        &self,
+        off: u64,
+        width: u32,
+        expected: u64,
+        replacement: u64,
+    ) -> Option<u64> {
+        Some(self.atomic_cmpxchg(off, width, expected, replacement))
+    }
 
     /// SeqCst atomic load of `width` (1, 2, 4, or 8) bytes at aligned `off`.
     fn atomic_load(&self, off: u64, width: u32) -> u64;
@@ -370,6 +760,29 @@ pub trait GuestMem: Send + Sync {
 
     /// Describe the current protection layout of `[0, window_size)` as contiguous [`PageRun`]s.
     fn page_runs(&self) -> Vec<PageRun>;
+
+    /// Number of contiguous protection runs currently in `[0, window_size)` (`O(1)` on
+    /// `ProtTable`-backed engines, `#3525`).
+    fn page_run_count(&self) -> u64 {
+        self.page_runs().len() as u64
+    }
+
+    /// Projected number of contiguous protection runs after setting `[at, at + len)` to `prot`
+    /// (`O(log R)` with zero allocation on `ProtTable`-backed engines, `#3525`).
+    fn projected_page_run_count(&self, at: u64, len: u64, prot: PageProt) -> u64 {
+        let page = self.page_size();
+        let runs = self.page_runs();
+        let total_pages =
+            runs.last()
+                .map_or(0, |r| r.start.saturating_add(r.len).div_ceil(page)) as usize;
+        let mut table = ProtTable::from_fill(total_pages, PageProt::None);
+        for r in runs {
+            let s = r.start / page;
+            let e = r.start.saturating_add(r.len).div_ceil(page);
+            table.set_range(s, e, r.prot);
+        }
+        table.projected_run_count(at, len, prot, page)
+    }
 
     /// Resolve a guest linear address to its canonical `(MemSpaceId, offset)` futex identity:
     /// if the page at `addr` is aliased to a §13 `SharedRegion`, returns `(region.mem_space(),
@@ -800,33 +1213,194 @@ mod tests {
     fn find_free_va_range_holes_align_and_reservations() {
         let p = 4096u64;
         // Pages 0..4 occupied, 4..8 free, 8..10 occupied, 10..16 reserved.
-        let mut prots = vec![PageProt::None; 10];
-        for pg in [0, 1, 2, 3, 8, 9] {
-            prots[pg] = PageProt::Rw;
-        }
+        let mut prots = ProtTable::from_fill(10, PageProt::None);
+        prots.set_range(0, 4, PageProt::Rw);
+        prots.set_range(8, 10, PageProt::Rw);
         let res = vec![VaReservation {
             start: 10 * p,
             len: 6 * p,
         }];
         // Low-address first-fit finds hole at page 4.
         assert_eq!(
-            find_free_va_range(&prots, |_| false, None, &res, p, 64 * p, 2 * p, p, p),
+            prots.find_free_va_range(|_, _| None, None, &res, p, 64 * p, 2 * p, p, p),
             Some(4 * p)
         );
         // Backed page at page 4 forces skip to page 5.
         assert_eq!(
-            find_free_va_range(&prots, |pg| pg == 4, Some(4), &res, p, 64 * p, 2 * p, p, p),
+            prots.find_free_va_range(
+                |lo, hi| (lo <= 4 && 4 < hi).then_some(4),
+                Some(4),
+                &res,
+                p,
+                64 * p,
+                2 * p,
+                p,
+                p,
+            ),
             Some(5 * p)
         );
         // 32 KiB (8-page) alignment cannot fit at 8p (occupied) or 16p (fits right after reservation).
         assert_eq!(
-            find_free_va_range(&prots, |_| false, None, &res, p, 64 * p, 4 * p, 8 * p, p),
+            prots.find_free_va_range(|_, _| None, None, &res, p, 64 * p, 4 * p, 8 * p, p),
             Some(16 * p)
         );
         // Bound enforcement returns None when span cannot fit in [search_lo, search_hi).
         assert_eq!(
-            find_free_va_range(&prots, |_| false, None, &res, p, 16 * p, 5 * p, p, p),
+            prots.find_free_va_range(|_, _| None, None, &res, p, 16 * p, 5 * p, p, p),
             None
         );
+    }
+
+    #[test]
+    fn prot_table_matches_brute_force_oracle_randomized_3525() {
+        fn oracle_runs(v: &[PageProt], page: u64) -> Vec<PageRun> {
+            let mut out: Vec<PageRun> = Vec::new();
+            for (i, &prot) in v.iter().enumerate() {
+                let start = i as u64 * page;
+                if let Some(last) = out.last_mut() {
+                    if last.prot == prot {
+                        last.len += page;
+                        continue;
+                    }
+                }
+                out.push(PageRun {
+                    start,
+                    len: page,
+                    prot,
+                });
+            }
+            out
+        }
+
+        fn oracle_find_free(
+            v: &[PageProt],
+            res: &[VaReservation],
+            search_lo: u64,
+            search_hi: u64,
+            len: u64,
+            align: u64,
+            page: u64,
+        ) -> Option<u64> {
+            let span = len.checked_add(page - 1)? & !(page - 1);
+            let mut cur = (search_lo + align - 1) & !(align - 1);
+            while let Some(end) = cur.checked_add(span) {
+                if end > search_hi {
+                    return None;
+                }
+                if va_reservation_overlaps(res, cur, end) {
+                    cur += align;
+                    continue;
+                }
+                let pg_lo = (cur / page) as usize;
+                let pg_hi = (end / page) as usize;
+                let ok = (pg_lo..pg_hi)
+                    .all(|pg| v.get(pg).copied().unwrap_or(PageProt::None) == PageProt::None);
+                if ok {
+                    return Some(cur);
+                }
+                cur += align;
+            }
+            None
+        }
+
+        let page = 4096u64;
+        let prots_all = [PageProt::None, PageProt::Ro, PageProt::Rw];
+        let mut rng: u64 = 0x5EED_3525_CAFE_BABEu64;
+        let mut next = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng >> 32
+        };
+
+        let mut table = ProtTable::new();
+        let mut oracle: Vec<PageProt> = Vec::new();
+        let res = vec![
+            VaReservation {
+                start: 12 * page,
+                len: 3 * page,
+            },
+            VaReservation {
+                start: 28 * page,
+                len: 4 * page,
+            },
+        ];
+
+        for _ in 0..2000 {
+            let op = next() % 6;
+            match op {
+                0..=3 => {
+                    let s = next() % 48;
+                    let e = s + (next() % 16);
+                    let prot = prots_all[(next() % 3) as usize];
+                    // Verify projected_run_count BEFORE mutation matches post-mutation oracle.
+                    let projected = table.projected_run_count(s * page, (e - s) * page, prot, page);
+                    table.set_range(s, e, prot);
+                    if s < e {
+                        if (e as usize) > oracle.len() {
+                            oracle.resize(e as usize, PageProt::None);
+                        }
+                        oracle[s as usize..e as usize].fill(prot);
+                    }
+                    let expected_runs = oracle_runs(&oracle, page);
+                    assert_eq!(projected, expected_runs.len() as u64, "projected mismatch");
+                }
+                4 => {
+                    let new_len = (next() % 48) as usize;
+                    let fill = prots_all[(next() % 3) as usize];
+                    table.resize(new_len, fill);
+                    oracle.resize(new_len, fill);
+                }
+                _ => {
+                    let fill = prots_all[(next() % 3) as usize];
+                    table.fill(fill);
+                    oracle.fill(fill);
+                }
+            }
+
+            assert_eq!(table.as_slice(), oracle.as_slice());
+            let expected_runs = oracle_runs(&oracle, page);
+            assert_eq!(table.page_runs(page), expected_runs);
+            assert_eq!(table.run_count(), expected_runs.len() as u64);
+
+            // Check all_rw_in and non_none_pages_from on random boundaries.
+            let lo = next() % 50;
+            let hi = lo + (next() % 10);
+            let exp_rw = (oracle.len() as u64) >= hi
+                && oracle[lo as usize..hi as usize]
+                    .iter()
+                    .all(|&p| p == PageProt::Rw);
+            assert_eq!(table.all_rw_in(lo, hi), exp_rw);
+            let exp_nn = oracle
+                .iter()
+                .skip(lo as usize)
+                .filter(|&&p| p != PageProt::None)
+                .count() as u64;
+            assert_eq!(table.non_none_pages_from(lo), exp_nn);
+
+            // Check find_free_va_range against brute-force oracle.
+            let len_pgs = 1 + (next() % 6);
+            let align_pgs = 1u64 << (next() % 3);
+            let got = table.find_free_va_range(
+                |_, _| None,
+                None,
+                &res,
+                page,
+                64 * page,
+                len_pgs * page,
+                align_pgs * page,
+                page,
+            );
+            let exp = oracle_find_free(
+                &oracle,
+                &res,
+                page,
+                64 * page,
+                len_pgs * page,
+                align_pgs * page,
+                page,
+            );
+            assert_eq!(got, exp);
+        }
     }
 }

@@ -76,20 +76,25 @@ const LEAN: &str = "x86_64-unknown-temen.json";
 const THREADS: &str = "x86_64-unknown-temen-threads.json";
 
 /// Build the inline `std` program `src` for the temen target and return the fat-LTO'd `.ll`.
-fn build_std_bin_ll(name: &str, src: &str) -> Option<PathBuf> {
+fn build_std_bin_ll(name: &str, src: &str) -> PathBuf {
     build_std_bin_ll_target(name, src, LEAN)
 }
 
 /// Build `src` for a specific temen target spec (the lean `x86_64-unknown-temen.json` or the threaded
 /// `x86_64-unknown-temen-threads.json`) and return the fat-LTO'd `.ll`. The work dir is keyed on the
 /// target stem so a lean and a threaded build of the same program don't clobber each other.
-fn build_std_bin_ll_target(name: &str, src: &str, target_file: &str) -> Option<PathBuf> {
+///
+/// #2715: Called only after `lane_ready()` confirmed nightly + `rust-src` + the temen overlay are
+/// present, so a `build-std` failure (overlay drift, compile error, or timeout) **panics** with the
+/// captured stderr rather than silently skipping and reporting green.
+fn build_std_bin_ll_target(name: &str, src: &str, target_file: &str) -> PathBuf {
     let stem = Path::new(target_file)
         .file_stem()
-        .and_then(|s| s.to_str())?;
+        .and_then(|s| s.to_str())
+        .expect("target_file has UTF-8 stem");
     let work = std::env::temp_dir().join(format!("temen_std_{name}_{stem}_{}", std::process::id()));
     let src_dir = work.join("src");
-    std::fs::create_dir_all(&src_dir).ok()?;
+    std::fs::create_dir_all(&src_dir).expect("create build-std work dir");
     std::fs::write(
         work.join("Cargo.toml"),
         format!(
@@ -98,14 +103,18 @@ fn build_std_bin_ll_target(name: &str, src: &str, target_file: &str) -> Option<P
              [profile.release]\npanic = \"abort\"\nlto = \"fat\"\ncodegen-units = 1\n"
         ),
     )
-    .ok()?;
-    std::fs::write(src_dir.join("main.rs"), src).ok()?;
+    .expect("write Cargo.toml");
+    std::fs::write(src_dir.join("main.rs"), src).expect("write main.rs");
+
+    let stderr_path = work.join("cargo-stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create cargo stderr log");
 
     let target_json = lane_dir().join(target_file);
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&work)
         .env("RUSTC_BOOTSTRAP", "1")
         .env("CARGO_TARGET_DIR", work.join("target"))
+        .stderr(std::process::Stdio::from(stderr_file))
         .args([
             nightly_arg().as_str(),
             "rustc",
@@ -129,11 +138,22 @@ fn build_std_bin_ll_target(name: &str, src: &str, target_file: &str) -> Option<P
     // reap the whole build tree at once. (Unix-only; the lane is Linux-only, and non-unix auto-skips.)
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd.spawn().ok()?;
+    let mut child = cmd.spawn().expect("spawn cargo build-std");
     // A missing `_start` linker note is expected (we consume the IR, not the executable); a
     // non-zero status is tolerated as long as the `.ll` landed (checked below).
-    wait_bounded(&mut child, target_file)?;
-    let ll = find_ll(&work.join("target"), name)?;
+    let status = wait_bounded(&mut child, target_file);
+    let ll = status.and_then(|_| find_ll(&work.join("target"), name));
+    let Some(ll) = ll else {
+        let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        let tail_start = log.len().saturating_sub(4096);
+        let tail_start = log.ceil_char_boundary(tail_start);
+        let tail = &log[tail_start..];
+        let _ = std::fs::remove_dir_all(&work);
+        panic!(
+            "std_guest build-std failed for {name} ({target_file}, status={status:?}): \
+             no {name}.ll produced.\n--- cargo stderr (tail) ---\n{tail}"
+        );
+    };
     // Free the per-test build tree now. Each test does a full `build-std` (~hundreds of MB of target
     // artifacts); run serially across the whole suite that exhausts the runner's disk allowance —
     // ENOSPC mid-`build-std` on the first full CI run, which the harness would then silently skip.
@@ -141,15 +161,15 @@ fn build_std_bin_ll_target(name: &str, src: &str, target_file: &str) -> Option<P
     // a small standalone path and drop the tree, bounding peak disk to a single build at a time.
     let out_ll =
         std::env::temp_dir().join(format!("temen_std_{name}_{stem}_{}.ll", std::process::id()));
-    std::fs::copy(&ll, &out_ll).ok()?;
+    std::fs::copy(&ll, &out_ll).expect("copy fat-LTO .ll out of work dir");
     let _ = std::fs::remove_dir_all(&work);
-    Some(out_ll)
+    out_ll
 }
 
 /// #788 wedge guard, shared by the `build-std` and native-oracle compiles: a `rustc`/`cargo` that
 /// hangs must not stall the whole (serial) job to the 6-hour ceiling — CI observed the wedge in
 /// **both** spots (build-std originally; the bare native-oracle `rustc` in issue #906). Bound the
-/// wait and kill a wedged child's whole process group, returning `None` (skip) instead of blocking
+/// wait and kill a wedged child's whole process group, returning `None` instead of blocking
 /// forever. The child must have been spawned as its own group leader (`process_group(0)`).
 /// Override the budget with `TEMEN_STD_BUILD_TIMEOUT_SECS`.
 fn wait_bounded(child: &mut std::process::Child, what: &str) -> Option<std::process::ExitStatus> {
@@ -165,7 +185,7 @@ fn wait_bounded(child: &mut std::process::Child, what: &str) -> Option<std::proc
                 if std::time::Instant::now() >= deadline {
                     kill_build(child);
                     eprintln!(
-                        "note: skipping std_guest ({what}): compile exceeded {budget}s \
+                        "note: std_guest ({what}): compile exceeded {budget}s \
                          (possible #788 rustc wedge)"
                     );
                     return None;
@@ -219,8 +239,8 @@ fn temen_run_std_posix(
     target_file: &str,
     bin: bool,
     seed: impl FnOnce(&temen_posix::Posix),
-) -> Option<(Vec<u8>, u8)> {
-    let ll = build_std_bin_ll_target(name, src, target_file)?;
+) -> (Vec<u8>, u8) {
+    let ll = build_std_bin_ll_target(name, src, target_file);
     let t =
         temen_llvm::translate_ll_path(&ll).expect("on-ramp translates the std binary's LLVM IR");
     temen_verify::verify_module(&t.module).expect("the translated std binary verifies");
@@ -245,7 +265,7 @@ fn temen_run_std_posix(
             _ => 0,
         },
     };
-    Some((out.stdout, exit))
+    (out.stdout, exit)
 }
 
 /// [`temen_run_std_posix`] with the **`net` capability** granted alongside `posix` (POSIX.md §5a) —
@@ -255,8 +275,8 @@ fn temen_run_std_net(
     name: &str,
     src: &str,
     seed: impl FnOnce(&temen_posix::Posix),
-) -> Option<(Vec<u8>, u8)> {
-    let ll = build_std_bin_ll(name, src)?;
+) -> (Vec<u8>, u8) {
+    let ll = build_std_bin_ll(name, src);
     let t =
         temen_llvm::translate_ll_path(&ll).expect("on-ramp translates the std binary's LLVM IR");
     temen_verify::verify_module(&t.module).expect("the translated std binary verifies");
@@ -279,12 +299,12 @@ fn temen_run_std_net(
             _ => 0,
         },
     };
-    Some((out.stdout, exit))
+    (out.stdout, exit)
 }
 
 /// Translate + verify + run `src` as a std guest on the powerbox → `(stdout, exit code)`.
-fn temen_run_std(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
-    let ll = build_std_bin_ll(name, src)?;
+fn temen_run_std(name: &str, src: &str) -> (Vec<u8>, u8) {
+    let ll = build_std_bin_ll(name, src);
     let t =
         temen_llvm::translate_ll_path(&ll).expect("on-ramp translates the std binary's LLVM IR");
     temen_verify::verify_module(&t.module).expect("the translated std binary verifies");
@@ -301,7 +321,7 @@ fn temen_run_std(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
             _ => 0,
         },
     };
-    Some((run.stdout, exit))
+    (run.stdout, exit)
 }
 
 /// Translate + verify + run `src` built for the **threaded** target (`x86_64-unknown-temen-threads`,
@@ -309,8 +329,8 @@ fn temen_run_std(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
 /// `(stdout, exit code)`. The program runs on a single vCPU (no `thread::spawn` yet — that is the
 /// #823 follow-up), so this proves the threaded-`std` codegen builds, translates, verifies, and runs
 /// identically to the lean spec's oracle.
-fn temen_run_std_threads(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
-    let ll = build_std_bin_ll_target(name, src, THREADS)?;
+fn temen_run_std_threads(name: &str, src: &str) -> (Vec<u8>, u8) {
+    let ll = build_std_bin_ll_target(name, src, THREADS);
     let t = temen_llvm::translate_ll_path(&ll)
         .expect("on-ramp translates the threaded std binary's LLVM IR");
     temen_verify::verify_module(&t.module).expect("the translated threaded std binary verifies");
@@ -327,15 +347,15 @@ fn temen_run_std_threads(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
             _ => 0,
         },
     };
-    Some((run.stdout, exit))
+    (run.stdout, exit)
 }
 
 /// Translate + verify + run `src` built for the **threaded** target with the **`posix` + `net`** caps
 /// granted (`run_with_caps`) → `(stdout, exit code)`. This is the seam for genuinely-concurrent I/O:
 /// several vCPUs share one personality (its `Inner` is behind a host-side `Mutex`), so a second thread
 /// can drive the memnet peer of a socket the first thread blocks (retries) on.
-fn temen_run_std_threads_net(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
-    let ll = build_std_bin_ll_target(name, src, THREADS)?;
+fn temen_run_std_threads_net(name: &str, src: &str) -> (Vec<u8>, u8) {
+    let ll = build_std_bin_ll_target(name, src, THREADS);
     let t = temen_llvm::translate_ll_path(&ll)
         .expect("on-ramp translates the threaded std binary's LLVM IR");
     temen_verify::verify_module(&t.module).expect("the translated threaded std binary verifies");
@@ -357,7 +377,7 @@ fn temen_run_std_threads_net(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
             _ => 0,
         },
     };
-    Some((out.stdout, exit))
+    (out.stdout, exit)
 }
 
 /// Translate + verify + run `src` (built for the **threaded** target) under the **parallel** driver
@@ -366,8 +386,8 @@ fn temen_run_std_threads_net(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
 /// so the *schedule* is nondeterministic — this is **smoke** coverage: the observable outcome must
 /// still match the oracle even though the interleaving is real. Used to prove the same threaded `std`
 /// programs the cooperative entries pin exactly also run correctly on real OS threads.
-fn temen_run_std_threads_parallel(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
-    let ll = build_std_bin_ll_target(name, src, THREADS)?;
+fn temen_run_std_threads_parallel(name: &str, src: &str) -> (Vec<u8>, u8) {
+    let ll = build_std_bin_ll_target(name, src, THREADS);
     let t = temen_llvm::translate_ll_path(&ll)
         .expect("on-ramp translates the threaded std binary's LLVM IR");
     temen_verify::verify_module(&t.module).expect("the translated threaded std binary verifies");
@@ -387,13 +407,13 @@ fn temen_run_std_threads_parallel(name: &str, src: &str) -> Option<(Vec<u8>, u8)
             _ => 0,
         },
     };
-    Some((out.stdout, exit))
+    (out.stdout, exit)
 }
 
 /// Translate + verify + run `src` on the powerbox **with argv** → `(stdout, exit code)`.
 /// `argv[0]` is the program name, as in a native run.
-fn temen_run_std_with_args(name: &str, src: &str, argv: &[&[u8]]) -> Option<(Vec<u8>, u8)> {
-    let ll = build_std_bin_ll(name, src)?;
+fn temen_run_std_with_args(name: &str, src: &str, argv: &[&[u8]]) -> (Vec<u8>, u8) {
+    let ll = build_std_bin_ll(name, src);
     let t =
         temen_llvm::translate_ll_path(&ll).expect("on-ramp translates the std binary's LLVM IR");
     temen_verify::verify_module(&t.module).expect("the translated std binary verifies");
@@ -407,7 +427,7 @@ fn temen_run_std_with_args(name: &str, src: &str, argv: &[&[u8]]) -> Option<(Vec
             _ => 0,
         },
     };
-    Some((run.stdout, exit))
+    (run.stdout, exit)
 }
 
 /// Build + run the **native-equivalent oracle** with the given extra args (`argv[0]` is supplied by
@@ -441,8 +461,8 @@ fn native_oracle(name: &str, src: &str) -> Option<(Vec<u8>, u8)> {
 }
 
 /// Run `src` on the powerbox → `(stdout, stderr, exit)` — the stderr-separating variant.
-fn temen_run_std_streams(name: &str, src: &str) -> Option<(Vec<u8>, Vec<u8>, u8)> {
-    let ll = build_std_bin_ll(name, src)?;
+fn temen_run_std_streams(name: &str, src: &str) -> (Vec<u8>, Vec<u8>, u8) {
+    let ll = build_std_bin_ll(name, src);
     let t =
         temen_llvm::translate_ll_path(&ll).expect("on-ramp translates the std binary's LLVM IR");
     temen_verify::verify_module(&t.module).expect("the translated std binary verifies");
@@ -455,7 +475,7 @@ fn temen_run_std_streams(name: &str, src: &str) -> Option<(Vec<u8>, Vec<u8>, u8)
             _ => 0,
         },
     };
-    Some((run.stdout, run.stderr, exit))
+    (run.stdout, run.stderr, exit)
 }
 
 /// Native oracle returning stdout and stderr **separately**.
@@ -509,10 +529,7 @@ fn std_bin_runs_on_temen_via_powerbox() {
          \x20   ExitCode::from((sum & 0xff) as u8)\n\
          }\n";
 
-    let Some((stdout, exit)) = temen_run_std("temen_std_compute", src) else {
-        eprintln!("note: skipping std_guest (build-std produced no .ll)");
-        return;
-    };
+    let (stdout, exit) = temen_run_std("temen_std_compute", src);
     assert!(stdout.is_empty(), "pure-compute program writes nothing");
     assert_eq!(
         exit, 140,
@@ -538,10 +555,7 @@ fn std_stdout_and_exit_match_native() {
          \x20   std::process::exit(7);\n\
          }\n";
 
-    let Some((temen_stdout, temen_exit)) = temen_run_std("temen_std_hello", src) else {
-        eprintln!("note: skipping std_guest stdout (build-std produced no .ll)");
-        return;
-    };
+    let (temen_stdout, temen_exit) = temen_run_std("temen_std_hello", src);
     let Some((native_stdout, native_exit)) = native_oracle("temen_std_hello", src) else {
         // No host rustc — still assert the temen side against the known-good bytes.
         assert_eq!(temen_stdout, b"hello from std on temen\nsum(1..=5) = 15\n");
@@ -576,10 +590,7 @@ fn std_stderr_is_distinct_from_stdout() {
          \x20   eprintln!(\"err line 2\");\n\
          }\n";
 
-    let Some((temen_out, temen_err, _)) = temen_run_std_streams("temen_std_stderr", src) else {
-        eprintln!("note: skipping std_guest stderr (build-std produced no .ll)");
-        return;
-    };
+    let (temen_out, temen_err, _) = temen_run_std_streams("temen_std_stderr", src);
     // The temen side is fully determined: stdout has only the `println!` lines, stderr only `eprintln!`.
     assert_eq!(
         String::from_utf8_lossy(&temen_out),
@@ -621,10 +632,7 @@ fn std_env_args_match_native() {
     let extra = ["alpha", "beta gamma"];
     let temen_argv: &[&[u8]] = &[b"prog", b"alpha", b"beta gamma"];
 
-    let Some((temen_stdout, _)) = temen_run_std_with_args("temen_std_args", src, temen_argv) else {
-        eprintln!("note: skipping std_guest args (build-std produced no .ll)");
-        return;
-    };
+    let (temen_stdout, _) = temen_run_std_with_args("temen_std_args", src, temen_argv);
     // The temen side is fully determined; assert it directly (argv[0] = "prog").
     let expected = "argc = 3\nargv[0] = prog\nargv[1] = alpha\nargv[2] = beta gamma\n";
     assert_eq!(
@@ -680,12 +688,9 @@ fn std_time_reads_the_posix_clock() {
 
     // Pin the clock to 1.7e18 ns = 1_700_000_000 s, so the output is fully determined.
     let seeded_nanos: i64 = 1_700_000_000_000_000_000;
-    let Some((stdout, _)) = temen_run_std_posix("temen_std_time", src, LEAN, false, |p| {
+    let (stdout, _) = temen_run_std_posix("temen_std_time", src, LEAN, false, |p| {
         p.set_clock(seeded_nanos)
-    }) else {
-        eprintln!("note: skipping std_guest time (build-std produced no .ll)");
-        return;
-    };
+    });
     assert_eq!(
         String::from_utf8_lossy(&stdout),
         "realtime_secs = 1700000000\nmonotonic_nondecreasing = true\n",
@@ -719,12 +724,9 @@ fn std_env_var_os_round_trips() {
          \x20   println!(\"after_remove_present={}\", std::env::var_os(\"SEEDED\").is_some());\n\
          }\n";
 
-    let Some((stdout, _)) = temen_run_std_posix("temen_std_env", src, LEAN, false, |p| {
+    let (stdout, _) = temen_run_std_posix("temen_std_env", src, LEAN, false, |p| {
         p.set_env("SEEDED", "from_host")
-    }) else {
-        eprintln!("note: skipping std_guest env (build-std produced no .ll)");
-        return;
-    };
+    });
     assert_eq!(
         String::from_utf8_lossy(&stdout),
         "SEEDED=from_host\nMADE=here\nafter_remove_present=false\n",
@@ -769,12 +771,9 @@ fn std_fs_round_trips() {
          \x20   println!(\"exists_after_remove={}\", fs::exists(\"/data/hello.txt\").unwrap());\n\
          }\n";
 
-    let Some((stdout, _)) = temen_run_std_posix("temen_std_fs", src, LEAN, false, |p| {
+    let (stdout, _) = temen_run_std_posix("temen_std_fs", src, LEAN, false, |p| {
         p.write_file("/data/seed.txt", b"seed")
-    }) else {
-        eprintln!("note: skipping std_guest fs (build-std produced no .ll)");
-        return;
-    };
+    });
     assert_eq!(
         String::from_utf8_lossy(&stdout),
         "read_to_string=\"hello temen fs\"\n\
@@ -823,11 +822,7 @@ fn std_process_round_trips() {
          \x20   println!(\"pid={}\", std::process::id());\n\
          }\n";
 
-    let Some((stdout, _)) = temen_run_std_posix("temen_std_process", src, LEAN, true, |_| {})
-    else {
-        eprintln!("note: skipping std_guest process (build-std produced no .ll)");
-        return;
-    };
+    let (stdout, _) = temen_run_std_posix("temen_std_process", src, LEAN, true, |_| {});
     assert_eq!(
         String::from_utf8_lossy(&stdout),
         "echo_code=Some(0)\n\
@@ -863,11 +858,7 @@ fn std_threads_process_spawns_from_a_thread() {
          \x20   println!(\"code={:?} stdout={:?}\", out.status.code(), String::from_utf8_lossy(&out.stdout));\n\
          }\n";
 
-    let Some((stdout, _)) = temen_run_std_posix("temen_stdt_process", src, THREADS, true, |_| {})
-    else {
-        eprintln!("note: skipping std_guest threaded process (build-std produced no .ll)");
-        return;
-    };
+    let (stdout, _) = temen_run_std_posix("temen_stdt_process", src, THREADS, true, |_| {});
     assert_eq!(
         String::from_utf8_lossy(&stdout),
         "code=Some(0) stdout=\"from thread\\n\"\n",
@@ -908,12 +899,9 @@ fn std_fs_dir_ops() {
          \x20   println!(\"clone_read={s:?}\");\n\
          }\n";
 
-    let Some((stdout, _)) = temen_run_std_posix("temen_std_fs_dir", src, LEAN, false, |p| {
+    let (stdout, _) = temen_run_std_posix("temen_std_fs_dir", src, LEAN, false, |p| {
         p.write_file("/data/seed", b"x")
-    }) else {
-        eprintln!("note: skipping std_guest fs-dir (build-std produced no .ll)");
-        return;
-    };
+    });
     assert_eq!(
         String::from_utf8_lossy(&stdout),
         "is_dir=true\n\
@@ -956,10 +944,7 @@ fn std_hashmap_round_trips() {
          \x20   println!(\"k13_after={} knew={} final_len={}\", m[\"k13\"], m[\"knew\"], m.len());\n\
          }\n";
 
-    let Some((stdout, _)) = temen_run_std("temen_std_hashmap", src) else {
-        eprintln!("note: skipping std_guest hashmap (build-std produced no .ll)");
-        return;
-    };
+    let (stdout, _) = temen_run_std("temen_std_hashmap", src);
     assert_eq!(
         String::from_utf8_lossy(&stdout),
         "len=42 sum=33565 has_k10=true k13=169\n\
@@ -1047,10 +1032,7 @@ fn std_net_round_trips() {
          \x20   println!(\"egress={:?}\", core::str::from_utf8(&buf[..n]).unwrap());\n\
          }\n";
 
-    let Some((stdout, _)) = temen_run_std_net("temen_std_net", src, |p| p.set_net(Scripted)) else {
-        eprintln!("note: skipping std_guest net (build-std produced no .ll)");
-        return;
-    };
+    let (stdout, _) = temen_run_std_net("temen_std_net", src, |p| p.set_net(Scripted));
     assert_eq!(
         String::from_utf8_lossy(&stdout),
         "bound_port_ephemeral=true\n\
@@ -1093,10 +1075,7 @@ fn std_threads_spec_bin_runs_on_temen() {
          \x20   ExitCode::from((sum & 0xff) as u8)\n\
          }\n";
 
-    let Some((stdout, exit)) = temen_run_std_threads("temen_stdt_compute", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (stdout, exit) = temen_run_std_threads("temen_stdt_compute", src);
     assert!(stdout.is_empty(), "pure-compute program writes nothing");
     assert_eq!(
         exit, 140,
@@ -1133,10 +1112,7 @@ fn std_threads_spec_futex_sync_round_trips() {
          \x20   ExitCode::from((total & 0xff) as u8)\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads("temen_stdt_sync", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads("temen_stdt_sync", src);
     // Σ 0..10 = 45, + the Once's 7 = 52.
     assert_eq!(
         exit, 52,
@@ -1170,10 +1146,7 @@ fn std_threads_spec_thread_local_round_trips() {
          \x20   ExitCode::from((v & 0xff) as u8)\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads("temen_stdt_tls", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads("temen_stdt_tls", src);
     // 100 + 23 = 123.
     assert_eq!(
         exit, 123,
@@ -1207,10 +1180,7 @@ fn std_threads_spec_spawn_join_returns_value() {
          \x20   ExitCode::from((v & 0xff) as u8)\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads("temen_stdt_spawn", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads("temen_stdt_spawn", src);
     assert_eq!(exit, 42, "spawn(move || 30+12).join() == 42");
     if let Some((_, oracle)) = native_oracle("temen_stdt_spawn_oracle", src) {
         assert_eq!(exit, oracle, "spawn/join matches the native oracle");
@@ -1248,10 +1218,7 @@ fn std_threads_spec_shared_atomic_counter() {
          \x20   ExitCode::from((counter.load(Ordering::SeqCst) & 0xff) as u8)\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads("temen_stdt_counter", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads("temen_stdt_counter", src);
     assert_eq!(exit, 40, "4 threads × 10 fetch_add = 40");
     if let Some((_, oracle)) = native_oracle("temen_stdt_counter_oracle", src) {
         assert_eq!(
@@ -1294,10 +1261,7 @@ fn std_threads_spec_yield_and_sleep() {
          \x20   ExitCode::from((c.load(Ordering::SeqCst) & 0xff) as u8)\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads("temen_stdt_yieldsleep", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads("temen_stdt_yieldsleep", src);
     assert_eq!(
         exit, 15,
         "worker completes 15 yield-separated increments across main's sleep"
@@ -1367,10 +1331,7 @@ fn std_threads_spec_two_thread_memnet_echo() {
          \x20   ExitCode::from(if ok { n as u8 } else { 0 })\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads_net("temen_stdt_netecho", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads_net("temen_stdt_netecho", src);
     assert_eq!(
         exit, 4,
         "server thread echoed \"PING\" (4 bytes) back to the client thread"
@@ -1412,10 +1373,7 @@ fn std_threads_spec_mpsc_channel() {
          \x20   ExitCode::from((sum & 0xff) as u8)\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads("temen_stdt_mpsc", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads("temen_stdt_mpsc", src);
     assert_eq!(
         exit, 45,
         "mpsc producer/consumer summed 1..=9 = 45 across two threads"
@@ -1464,10 +1422,7 @@ fn std_threads_parallel_smoke_atomic_counter() {
          \x20   ExitCode::from((counter.load(Ordering::SeqCst) & 0xff) as u8)\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads_parallel("temen_stdt_counter_par", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads_parallel("temen_stdt_counter_par", src);
     assert_eq!(
         exit, 40,
         "4 threads × 10 fetch_add = 40 under the parallel driver (commutative → schedule-independent)"
@@ -1495,10 +1450,7 @@ fn std_threads_parallel_smoke_spawn_join() {
          \x20   ExitCode::from((v & 0xff) as u8)\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads_parallel("temen_stdt_spawn_par", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads_parallel("temen_stdt_spawn_par", src);
     assert_eq!(
         exit, 42,
         "spawn(move || 30+12).join() == 42 under the parallel driver"
@@ -1533,10 +1485,7 @@ fn std_threads_parallel_smoke_mpsc_channel() {
          \x20   ExitCode::from((sum & 0xff) as u8)\n\
          }\n";
 
-    let Some((_, exit)) = temen_run_std_threads_parallel("temen_stdt_mpsc_par", src) else {
-        eprintln!("note: skipping std_guest threads (build-std produced no .ll)");
-        return;
-    };
+    let (_, exit) = temen_run_std_threads_parallel("temen_stdt_mpsc_par", src);
     assert_eq!(
         exit, 45,
         "mpsc producer/consumer summed 1..=9 = 45 across two OS threads (futex notify/wake)"

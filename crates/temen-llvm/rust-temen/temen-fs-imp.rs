@@ -26,7 +26,8 @@ use crate::sys::{unsupported, unsupported_err};
 mod unsupported_fs;
 pub use crate::sys::fs::common::{copy, exists, remove_dir_all};
 pub use unsupported_fs::{
-    Dir, FileTimes, canonicalize, link, readlink, set_times, set_times_nofollow, symlink,
+    Dir, ExtraHomeDirs, ExtraMediaDirs, FileTimes, canonicalize, link, readlink, rename_noreplace,
+    set_times, set_times_nofollow, symlink,
 };
 
 // `set_perm`/`set_perm_nofollow` take *this* backend's `FilePermissions`, so they can't be borrowed
@@ -173,6 +174,12 @@ impl FileType {
     pub fn is_symlink(&self) -> bool {
         // The memfs has no symlinks — entries are files or directories.
         false
+    }
+}
+
+impl ReadDir {
+    pub fn dir(&self) -> io::Result<Dir> {
+        unsupported()
     }
 }
 

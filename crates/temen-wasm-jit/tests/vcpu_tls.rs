@@ -244,6 +244,7 @@ block 0 () {
             root: ProgramEmit {
                 eligible: Arc::from([false, false, true, false]),
                 page_checked: false,
+                parks: false,
                 hot: Hotness {
                     per_call: 0,
                     window: 0,

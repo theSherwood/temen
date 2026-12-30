@@ -4176,3 +4176,1562 @@ block 0 () {
         "using a withheld host GrantKind::Module after thaw must trap CapFault"
     );
 }
+
+#[test]
+fn manifest_op_arity_rejects_c_abi_vm_map_1524() {
+    // 4-param C-ABI `vm_map(addr, len, prot, flags)` does NOT match canonical 3-param
+    // `AddressSpace::map(addr, len, prot)` and must NOT auto-bind (#1524).
+    let bad = parse(
+        r#"
+memory 18
+import 0 "vm_map" (i64, i64, i32, i32) -> (i64)
+func () -> (i64) {
+block 0 () {
+  va = i64.const 262144
+  vl = i64.const 65536
+  vp = i32.const 3
+  vf = i32.const 0
+  vr = call.import 0 (va, vl, vp, vf)
+  return vr
+}
+}
+"#,
+    );
+    let make_cfg = |mode: RunMode, _clif: bool| RunConfig {
+        mode,
+        reserved_size_log2: Some(20),
+        initial_grants: vec![InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    run_all_engines(&bad, &[], make_cfg, |label, out| {
+        assert_eq!(
+            out.exit,
+            ContextExit::Trapped(Trap::CapFault),
+            "{label}: 4-param C-ABI vm_map must refuse auto-bind and trap CapFault"
+        );
+    });
+
+    // Canonical 3-param `vm_map(addr, len, prot)` MUST bind and succeed.
+    let good = parse(
+        r#"
+memory 18
+import 0 "vm_map" (i64, i64, i32) -> (i64)
+func () -> (i64) {
+block 0 () {
+  va = i64.const 262144
+  vl = i64.const 65536
+  vp = i32.const 3
+  vr = call.import 0 (va, vl, vp)
+  return vr
+}
+}
+"#,
+    );
+    run_all_engines(&good, &[], make_cfg, |label, out| {
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![0]),
+            "{label}: canonical 3-param vm_map must auto-bind and succeed"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn file_backed_shared_region_truncation_traps_without_sigbus_3005() {
+    use std::io::Write;
+    use temen_kernel::MemSpaceId;
+    use temen_mem::SharedMem;
+    use temen_runtime::RuntimeSharedRegion;
+
+    struct TruncateCap {
+        file: Mutex<std::fs::File>,
+    }
+    impl CapHandler for TruncateCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            let f = self.file.lock().unwrap();
+            f.set_len(0).expect("truncate backing file to 0");
+            CapOutcome::Ready(vec![0])
+        }
+    }
+
+    let mut m = parse(
+        r#"
+memory 18
+func () -> (i64) {
+block 0 () {
+  vpr = i64.const 28672
+  vlr = i64.const 3
+  vreg = self.resolve vpr vlr
+
+  vpt = i64.const 28688
+  vlt = i64.const 5
+  vtrunc = self.resolve vpt vlt
+
+  voff = i64.const 262144
+  vz = i64.const 0
+  vlen = i64.const 65536
+  vrw = i32.const 3
+  _mr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (voff, vz, vlen, vrw)
+
+  ; Initial load reads the written byte (0x42) before truncation.
+  vbefore = i64.load voff
+  vsave = i64.const 16384
+  i64.store vsave vbefore
+
+  ; Host truncates backing file to 0 bytes; subsequent load must trap MemoryFault (no SIGBUS).
+  _tr = call.cap 200 0 () -> (i64) vtrunc ()
+  vafter = i64.load voff
+  return vafter
+}
+}
+"#,
+    );
+    push_str(&mut m, 28672, b"reg");
+    push_str(&mut m, 28688, b"trunc");
+
+    let run_one = |label: &str, mode: RunMode, cranelift: bool| {
+        let mut path = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        path.push(format!(
+            "temen_3005_{}_{}_{}.bin",
+            std::process::id(),
+            label.replace(['(', ')', ' '], "_"),
+            nanos
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create temp backing file");
+        let mut page = vec![0u8; 65536];
+        page[0] = 0x42;
+        file.write_all(&page).expect("seed backing page");
+        file.sync_all().expect("sync backing file");
+
+        let shm = SharedMem::try_from_file(&file, 65536).expect("SharedMem::try_from_file");
+        let region = RuntimeSharedRegion::from_shared_mem(shm, 0x3005, MemSpaceId(0x3005), true);
+
+        let mut router = CapRouter::new();
+        router.route_type(
+            200,
+            Arc::new(TruncateCap {
+                file: Mutex::new(file),
+            }),
+        );
+
+        let cfg = RunConfig {
+            mode,
+            reserved_size_log2: Some(20),
+            caps: Arc::new(router),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "reg".into(),
+                    kind: GrantKind::SharedRegion(region),
+                },
+                InitialGrant {
+                    name: "trunc".into(),
+                    kind: GrantKind::Host {
+                        type_id: 200,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let eng = compile_for(&m, cranelift);
+        let out = run(eng, 0, &[], cfg);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            read_i64(&out, 16384),
+            0x42,
+            "{label}: guest must read initial byte before truncation"
+        );
+        assert_eq!(
+            out.exit,
+            ContextExit::Trapped(Trap::MemoryFault),
+            "{label}: guest load after file truncation must trap MemoryFault without host SIGBUS"
+        );
+        // Host-side GuestMem::read_bytes on the truncated mapped page must also fail cleanly.
+        let mem = out.memory.as_ref().expect("guest memory");
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            mem.read_bytes(262144, &mut buf),
+            Err(Trap::MemoryFault),
+            "{label}: host read_bytes on truncated file-backed region must return MemoryFault"
+        );
+    };
+
+    run_one("BytecodeCoop", RunMode::Cooperative, false);
+    run_one("BytecodePar", RunMode::Parallel, false);
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    run_one("Cranelift", RunMode::Parallel, true);
+}
+
+#[test]
+fn address_space_map_any_2048_scaling_3525() {
+    // 2,048 sequential AddressSpace::map_any calls (alternating 1-page RO and RW so runs don't
+    // coalesce) must stay O(log R) and keep `page_run_count() == page_runs().len()`.
+    let mut m = parse(
+        r#"
+memory 18
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 28672
+  vl = i64.const 6
+  vmh = self.resolve vp vl
+  vpg = call.cap 3 3 () -> (i64) vmh ()
+  vi0 = i64.const 0
+  vsum0 = i64.const 0
+  br 1 (vi0, vsum0)
+}
+block 1 (vi: i64, vsum: i64) {
+  vn = i64.const 2048
+  vdone = i64.ge_u vi vn
+  br_if vdone 3 (vsum) 2 (vi, vsum)
+}
+block 2 (vi2: i64, vsum2: i64) {
+  vone = i64.const 1
+  vbit = i64.and vi2 vone
+  ; Alternate RO (1) and RW (3) to stress run splitting & ProtTable tracking.
+  vprot64 = i64.add vone vbit
+  vprot64b = i64.add vprot64 vbit
+  vprot = i32.wrap_i64 vprot64b
+  vflags = i32.const 0
+  vaddr = call.cap 3 5 (i64, i64, i32, i32) -> (i64) vmh (vpg, vpg, vprot, vflags)
+  vok = i64.ge_s vaddr vone
+  vok64 = i64.extend_i32_u vok
+  vnext_sum = i64.add vsum2 vok64
+  vnext_i = i64.add vi2 vone
+  br 1 (vnext_i, vnext_sum)
+}
+block 3 (vres: i64) {
+  return vres
+}
+}
+"#,
+    );
+    push_str(&mut m, 28672, b"memory");
+
+    let t0 = std::time::Instant::now();
+    run_all_engines(
+        &m,
+        &[],
+        |mode, _clif| RunConfig {
+            mode,
+            reserved_size_log2: Some(26), // 64 MiB reservation (fits 2,048 * 16 KiB on Apple Silicon)
+            limits: Limits {
+                mem: 128 * 1024 * 1024,
+                fuel: 50_000_000,
+                ..Limits::default()
+            },
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![2048]),
+                "{label}: all 2048 map_any calls must succeed"
+            );
+            let mem = out.memory.as_ref().expect("guest memory");
+            let runs = mem.page_runs();
+            assert_eq!(
+                mem.page_run_count(),
+                runs.len() as u64,
+                "{label}: O(1) page_run_count must match page_runs().len()"
+            );
+            assert!(
+                runs.len() >= 2048,
+                "{label}: expected >= 2048 alternating RO/RW runs, got {}",
+                runs.len()
+            );
+        },
+    );
+    let _ = t0.elapsed();
+}
+
+#[test]
+fn budget_tree_reclaims_across_sequential_children_2391() {
+    use temen_runtime::DomainSession;
+
+    let child = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v = i64.const 7
+  return v
+}
+}
+"#,
+    );
+
+    let mut parent = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vpm = i64.const 28672
+  vlm = i64.const 5
+  vmod = self.resolve vpm vlm
+
+  vpi = i64.const 28688
+  vli = i64.const 4
+  vinst = self.resolve vpi vli
+
+  vpb = i64.const 28704
+  vlb = i64.const 6
+  vbud = self.resolve vpb vlb
+
+  vrec_mod = i64.const 40968
+  i32.store vrec_mod vmod
+
+  vi0 = i64.const 0
+  vsum0 = i64.const 0
+  br 1 (vi0, vsum0)
+}
+block 1 (vi: i64, vsum: i64) {
+  vn = i64.const 200
+  vdone = i64.ge_u vi vn
+  br_if vdone 3 (vsum) 2 (vi, vsum)
+}
+block 2 (vi2: i64, vsum2: i64) {
+  ; Budget.split(fuel=1_000_000, mem=1_048_576, tasks=4) -> child_budget
+  vfuel = i64.const 1000000
+  vmem = i64.const 1048576
+  vtasks = i64.const 4
+  vcb = call.cap 10 0 (i64, i64, i64) -> (i32) vbud (vfuel, vmem, vtasks)
+
+  vrec = i64.const 40960
+  vrec_bud = i64.const 40972
+  i32.store vrec_bud vcb
+
+  vc = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  _st, vv = call.cap 6 1 (i32) -> (i64, i64) vinst (vc)
+  ; Close child budget handle; slot must be reclaimed immediately.
+  _cl = call.cap 10 3 () -> (i64) vcb ()
+
+  vone = i64.const 1
+  vnext_i = i64.add vi2 vone
+  vnext_sum = i64.add vsum2 vv
+  br 1 (vnext_i, vnext_sum)
+}
+block 3 (vres: i64) {
+  return vres
+}
+}
+"#,
+    );
+    push_str(&mut parent, 28672, b"child");
+    push_str(&mut parent, 28688, b"inst");
+    push_str(&mut parent, 28704, b"budget");
+    parent.data.push(Data {
+        offset: 40960,
+        readonly: false,
+        bytes: SpawnRec {
+            size_log2: 16,
+            pager: u32::MAX,
+            modh: 0,
+            budget: 0,
+            grants_ptr: 0,
+            grants_n: 0,
+            args: (0, 0),
+            region: -1,
+            child_off: 0,
+        }
+        .encode(),
+    });
+
+    let run_one = |label: &str, mode: RunMode, cranelift: bool| {
+        let cfg = RunConfig {
+            mode,
+            limits: Limits {
+                mem: 64 * 1024 * 1024,
+                fuel: 100_000_000,
+                tasks: 32,
+                ..Limits::default()
+            },
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(compile_for(&child, cranelift)),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let mut session =
+            DomainSession::new(compile_for(&parent, cranelift), cfg).expect("session");
+        let out = session.call_func(0, &[]);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![200 * 7]),
+            "{label}: 200 sequential split/spawn/join/close cycles must return 1400"
+        );
+        assert_eq!(
+            session.budgets().live_node_count(),
+            1,
+            "{label}: only root BudgetTree node should remain live after 200 cycles"
+        );
+        assert!(
+            session.budgets().slot_capacity() <= 8,
+            "{label}: BudgetTree slot_capacity must stay O(1) across 200 sequential cycles, got {}",
+            session.budgets().slot_capacity()
+        );
+    };
+
+    run_one("BytecodeCoop", RunMode::Cooperative, false);
+    run_one("BytecodePar", RunMode::Parallel, false);
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    run_one("Cranelift", RunMode::Parallel, true);
+}
+
+#[test]
+fn fiber_notify_and_ready_pop_multiplex_across_engines() {
+    // #2497: Single-thread scheduler multiplexes 3 parked guest fibers (including handle 0!)
+    // over one `SharedRegion` `Post` doorbell via `self.fiber_notify` (op 17) and
+    // `self.fiber_ready_pop` (op 18), woken out-of-order by a sibling thread.
+    let module = parse(
+        r#"
+memory 18
+data 32800 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32800
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+
+  ; Empty ready queue must return -1 (distinct from valid handle 0 = (slot=0, gen=0)).
+  vempty = call.cap 4294967295 18 () -> (i64) vh0 ()
+  vm1 = i64.const -1
+  vok_empty = i64.eq vempty vm1
+  ve1 = i64.const -101
+  br_if vok_empty 1 (vas) 9 (ve1)
+}
+block 1 (vas1: i32) {
+  vh0 = i32.const 0
+  v64k = i64.const 65536
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vreg = call.cap 3 4 (i64) -> (i32) vas1 (v64k)
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+  vbadge = i64.const 32
+  vpost = call.cap 4 5 (i64, i64) -> (i32) vreg (vz64, vbadge)
+
+  ; Arm fiber_notify doorbell: `self.fiber_notify(vpost)` (self_op::FIBER_NOTIFY = 17).
+  varm = call.cap 4294967295 17 (i32) -> (i32) vh0 (vpost)
+  vz32 = i32.const 0
+  vok_arm = i32.eq varm vz32
+  ve2 = i64.const -102
+  br_if vok_arm 2 (vpost) 9 (ve2)
+}
+block 2 (vpost2: i32) {
+  ; Spawn 3 fibers (slots 0, 1, 2 -> first handle is 0!) and resume each once so all 3 park.
+  vfref = ref.func 1
+  va0 = i64.const 0
+  va1 = i64.const 1
+  va2 = i64.const 2
+  vf0 = cont.new vfref va0
+  vf1 = cont.new vfref va1
+  vf2 = cont.new vfref va2
+  vz64 = i64.const 0
+  vt0, vr0 = cont.resume vf0 vz64
+  vt1, vr1 = cont.resume vf1 vz64
+  vt2, vr2 = cont.resume vf2 vz64
+  vparked = i32.const 3
+  vp0 = i32.eq vt0 vparked
+  vp1 = i32.eq vt1 vparked
+  vp2 = i32.eq vt2 vparked
+  vp01 = i32.and vp0 vp1
+  vpall = i32.and vp01 vp2
+  ; Also assert handle 0 was actually issued for vf0.
+  vh_is_zero = i64.eq vf0 vz64
+  vok_all = i32.and vpall vh_is_zero
+  ve3 = i64.const -103
+  br_if vok_all 3 (vpost2) 9 (ve3)
+}
+block 3 (vpost3: i32) {
+  ; Spawn helper thread (func 2) that wakes fibers out-of-order: 2, 0, 1.
+  vz64 = i64.const 0
+  vth = thread.spawn 2 vz64 vz64
+  br 4 (vpost3, vth, vz64, vz64)
+}
+block 4 (vpost4: i32, vth4: i32, vdone_n: i64, vsum: i64) {
+  v3 = i64.const 3
+  vall = i64.ge_s vdone_n v3
+  br_if vall 7 (vpost4, vth4, vsum) 5 (vpost4, vth4, vdone_n, vsum)
+}
+block 5 (vpost5: i32, vth5: i32, vdone5: i64, vsum5: i64) {
+  ; Read Post seq before draining ready queue (standard lost-wakeup-free pattern).
+  vseq_addr = i64.const 65544
+  vseq = i32.atomic.load vseq_addr
+  vh0 = i32.const 0
+  vfh = call.cap 4294967295 18 () -> (i64) vh0 ()
+  vz64 = i64.const 0
+  vhas = i64.ge_s vfh vz64
+  br_if vhas 6 (vpost5, vth5, vdone5, vsum5, vfh) 8 (vpost5, vth5, vdone5, vsum5, vseq)
+}
+block 6 (vpost6: i32, vth6: i32, vdone6: i64, vsum6: i64, vfh6: i64) {
+  vz64 = i64.const 0
+  vret_tag = i32.const 1
+  vtag, vval = cont.resume vfh6 vz64
+  vis_done = i32.eq vtag vret_tag
+  vone = i64.const 1
+  vadd_n = select vis_done vone vz64
+  vadd_v = select vis_done vval vz64
+  vdone_next = i64.add vdone6 vadd_n
+  vsum_next = i64.add vsum6 vadd_v
+  br 4 (vpost6, vth6, vdone_next, vsum_next)
+}
+block 7 (vpost7: i32, vth7: i32, vsum7: i64) {
+  vj_st, vj = thread.join vth7
+  ; Verify badge 0x20 was stamped in Post control block at 65536.
+  vbits_addr = i64.const 65536
+  vbits = i64.load vbits_addr
+  v32 = i64.const 32
+  vmasked = i64.and vbits v32
+  vhas_badge = i64.eq vmasked v32
+  ; Clear notifier with -1, close Post, verify spent Post returns -EBADF (-9).
+  vh0 = i32.const 0
+  vm1_32 = i32.const -1
+  vclr = call.cap 4294967295 17 (i32) -> (i32) vh0 (vm1_32)
+  vcls = call.cap 5 1 () -> (i64) vpost7 ()
+  vspent = call.cap 4294967295 17 (i32) -> (i32) vh0 (vpost7)
+  vebadf = i32.const -9
+  vis_ebadf = i32.eq vspent vebadf
+  vok = i32.and vhas_badge vis_ebadf
+  vbad = i64.const -104
+  vres = select vok vsum7 vbad
+  return vres
+}
+block 8 (vpost8: i32, vth8: i32, vdone8: i64, vsum8: i64, vseq8: i32) {
+  vseq_addr = i64.const 65544
+  vinf = i64.const -1
+  vw = i32.atomic.wait vseq_addr vseq8 vinf
+  br 4 (vpost8, vth8, vdone8, vsum8)
+}
+block 9 (verr: i64) {
+  return verr
+}
+}
+
+; Fiber body: arg0 = index k in {0, 1, 2}. Parks on futex word 32768 + k*4 until non-zero,
+; then returns (k+1)*10 + loaded_word.
+func (i64, i64) -> (i64) {
+block 0 (vk: i64, vres_arg: i64) {
+  v4 = i64.const 4
+  voff = i64.mul vk v4
+  vbase = i64.const 32768
+  vaddr = i64.add vbase voff
+  br 1 (vk, vaddr)
+}
+block 1 (vk1: i64, vaddr1: i64) {
+  vcur = i32.atomic.load vaddr1
+  vz32 = i32.const 0
+  vzero = i32.eq vcur vz32
+  br_if vzero 2 (vk1, vaddr1) 3 (vk1, vcur)
+}
+block 2 (vk2: i64, vaddr2: i64) {
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vaddr2 vz32 vinf
+  br 1 (vk2, vaddr2)
+}
+block 3 (vk3: i64, vval3: i32) {
+  vone = i64.const 1
+  vk1 = i64.add vk3 vone
+  vten = i64.const 10
+  vpart = i64.mul vk1 vten
+  vw64 = i64.extend_i32_u vval3
+  vout = i64.add vpart vw64
+  return vout
+}
+}
+
+; Helper thread: wakes fiber 2 (300), fiber 0 (100), fiber 1 (200).
+func (i64, i64) -> (i64) {
+block 0 (varg: i64, varg1: i64) {
+  va2 = i64.const 32776
+  vv2 = i32.const 300
+  vone = i32.const 1
+  i32.atomic.store va2 vv2
+  vn2 = atomic.notify va2 vone
+
+  va0 = i64.const 32768
+  vv0 = i32.const 100
+  i32.atomic.store va0 vv0
+  vn0 = atomic.notify va0 vone
+
+  va1 = i64.const 32772
+  vv1 = i32.const 200
+  i32.atomic.store va1 vv1
+  vn1 = atomic.notify va1 vone
+
+  vz = i64.const 0
+  return vz
+}
+}
+"#,
+    );
+
+    let mk_cfg = |mode: RunMode| RunConfig {
+        mode,
+        initial_grants: vec![InitialGrant {
+            name: "addrspace".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..RunConfig::default()
+    };
+
+    run_all_engines(
+        &module,
+        &[],
+        |mode, _is_jit| mk_cfg(mode),
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![660]),
+                "{label}: self.fiber_notify + self.fiber_ready_pop must multiplex all 3 fibers (incl. handle 0) and return 660"
+            );
+        },
+    );
+
+    // Also verify inside a HeldDomain (`DomainSession::call_func`).
+    for cranelift in {
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        {
+            vec![false, true]
+        }
+        #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+        {
+            vec![false]
+        }
+    } {
+        let mut session = temen_runtime::DomainSession::new(
+            compile_for(&module, cranelift),
+            mk_cfg(RunMode::Parallel),
+        )
+        .expect("held session");
+        let out = session.call_func(0, &[]);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![660]),
+            "Held(cranelift={cranelift}): fiber_notify + fiber_ready_pop must return 660"
+        );
+    }
+
+    // Negative check: passing a non-Post capability (`addrspace`) to `self.fiber_notify` traps `CapFault`.
+    let bad_type = parse(
+        r#"
+memory 18
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  vr = call.cap 4294967295 17 (i32) -> (i32) vh0 (vas)
+  vr64 = i64.extend_i32_s vr
+  return vr64
+}
+}
+"#,
+    );
+    run_all_engines(
+        &bad_type,
+        &[],
+        |mode, _is_jit| mk_cfg(mode),
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::CapFault),
+                "{label}: non-Post handle in self.fiber_notify must trap CapFault"
+            );
+        },
+    );
+}
+
+#[test]
+fn fiber_notify_durable_freeze_thaw_cross_engine() {
+    // #2497 Durability (Invariant 14): freeze while `self.fiber_notify(post)` is armed on a
+    // cut-internal `SharedRegion` and 2 fibers are parked on futexes; thaw across Bytecode and
+    // Cranelift, verify `TAG_FIBER_NOTIFY` survives, thawed parked fibers populate `ready_fibers`
+    // and ring the restored doorbell on thaw (without any extra `memory.notify`!), and both
+    // fibers complete cleanly after their futex words open.
+    let module = parse(
+        r#"
+memory 18
+data 32800 "addrspace"
+data 32816 "trig"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32800
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+  vpt = i64.const 32816
+  vlt = i64.const 4
+  vtrig = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpt, vlt)
+
+  v64k = i64.const 65536
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+  vbadge = i64.const 64
+  vpost = call.cap 4 5 (i64, i64) -> (i32) vreg (vz64, vbadge)
+  varm = call.cap 4294967295 17 (i32) -> (i32) vh0 (vpost)
+
+  ; Spawn 2 fibers and resume both so they park on futexes 32768 and 32772.
+  vfref = ref.func 1
+  va0 = i64.const 0
+  va1 = i64.const 1
+  vf0 = cont.new vfref va0
+  vf1 = cont.new vfref va1
+  vt0, vr0 = cont.resume vf0 vz64
+  vt1, vr1 = cont.resume vf1 vz64
+
+  ; Trigger freeze while `fiber_notify` is armed and both fibers are parked.
+  vfz = call.cap 100 0 () -> (i64) vtrig ()
+
+  ; Post-thaw: open the futex words (NO `memory.notify`!) — thawed parked fibers MUST already
+  ; be in `ready_fibers` and must have stamped badge 0x40 on the restored `Post` doorbell!
+  vw0 = i64.const 32768
+  vv7 = i32.const 7
+  i32.atomic.store vw0 vv7
+  vw1 = i64.const 32772
+  vv35 = i32.const 35
+  i32.atomic.store vw1 vv35
+
+  vbits_addr = i64.const 65536
+  vbits = i64.load vbits_addr
+  v64 = i64.const 64
+  vmasked = i64.and vbits v64
+  vhas_badge = i64.eq vmasked v64
+  br_if vhas_badge 1 (vz64, vz64) 5 ()
+}
+block 1 (vdone_n: i64, vsum: i64) {
+  v2 = i64.const 2
+  vall = i64.ge_s vdone_n v2
+  br_if vall 4 (vsum) 2 (vdone_n, vsum)
+}
+block 2 (vdone2: i64, vsum2: i64) {
+  vh0 = i32.const 0
+  vfh = call.cap 4294967295 18 () -> (i64) vh0 ()
+  vz64 = i64.const 0
+  vhas = i64.ge_s vfh vz64
+  br_if vhas 3 (vdone2, vsum2, vfh) 6 (vdone2)
+}
+block 3 (vdone3: i64, vsum3: i64, vfh3: i64) {
+  vz64 = i64.const 0
+  vret_tag = i32.const 1
+  vtag, vval = cont.resume vfh3 vz64
+  vis_done = i32.eq vtag vret_tag
+  vone = i64.const 1
+  vadd_n = select vis_done vone vz64
+  vadd_v = select vis_done vval vz64
+  vdone_next = i64.add vdone3 vadd_n
+  vsum_next = i64.add vsum3 vadd_v
+  br 1 (vdone_next, vsum_next)
+}
+block 4 (vsum4: i64) {
+  return vsum4
+}
+block 5 () {
+  vbad = i64.const -10
+  return vbad
+}
+block 6 (vd6: i64) {
+  vm20 = i64.const -20
+  vbad = i64.sub vm20 vd6
+  return vbad
+}
+}
+
+func (i64, i64) -> (i64) {
+block 0 (vk: i64, vres_arg: i64) {
+  v4 = i64.const 4
+  voff = i64.mul vk v4
+  vbase = i64.const 32768
+  vaddr = i64.add vbase voff
+  br 1 (vaddr)
+}
+block 1 (vaddr1: i64) {
+  vcur = i32.atomic.load vaddr1
+  vz32 = i32.const 0
+  vzero = i32.eq vcur vz32
+  br_if vzero 2 (vaddr1) 3 (vcur)
+}
+block 2 (vaddr2: i64) {
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vaddr2 vz32 vinf
+  br 1 (vaddr2)
+}
+block 3 (vval3: i32) {
+  vw64 = i64.extend_i32_u vval3
+  return vw64
+}
+}
+"#,
+    );
+
+    let digest = module_digest(&module);
+    let make_freeze_cfg = |mode: RunMode| {
+        let cap = FreezeOnCallCap::new(true);
+        let cap_ctl = Arc::clone(&cap);
+        let mut router = CapRouter::new();
+        router.route_type(100, cap);
+        RunConfig {
+            mode,
+            module_digest: Some(digest),
+            caps: Arc::new(router),
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_ctl.ctl.lock().unwrap() = Some(ctl);
+            })),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: 100,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        }
+    };
+    let make_thaw_cfg = |mode: RunMode| {
+        let mut router = CapRouter::new();
+        router.route_type(100, FreezeOnCallCap::new(false));
+        RunConfig {
+            mode,
+            caps: Arc::new(router),
+            ..RunConfig::default()
+        }
+    };
+
+    let bc_eng = compile_bytecode(&module).expect("compile bc");
+    let frozen_bc = run(
+        bc_eng.clone(),
+        0,
+        &[],
+        make_freeze_cfg(RunMode::Cooperative),
+    );
+    let snap_bc = frozen_bc
+        .snapshot
+        .expect("freeze with armed cut-internal fiber_notify must succeed (R4)");
+    let art = temen_snapshot::runtime::decode_runtime_artifact(&snap_bc).expect("decode");
+    assert!(
+        art.fiber_notify.is_some(),
+        "TAG_FIBER_NOTIFY must be captured in RuntimeArtifact"
+    );
+    assert_eq!(
+        art.fibers.len(),
+        2,
+        "expected 2 fibers in snapshot, got {:?} (frames={:?})",
+        art.fibers,
+        art.context_frames
+            .iter()
+            .map(|c| (c.kind, c.pending_resume, c.frames.len()))
+            .collect::<Vec<_>>()
+    );
+
+    let thawed_bc = thaw(
+        bc_eng.clone(),
+        digest,
+        0,
+        &snap_bc,
+        make_thaw_cfg(RunMode::Cooperative),
+    )
+    .expect("thaw bc -> bc");
+    assert_eq!(
+        thawed_bc.exit,
+        ContextExit::Returned(vec![42]),
+        "Bytecode -> Bytecode thaw must re-derive ready_fibers, ring restored doorbell, and return 42 (fibers={:?}, frames={:?})",
+        art.fibers,
+        art.context_frames
+            .iter()
+            .map(|c| (
+                c.kind,
+                c.pending_resume,
+                c.frames.iter().map(|f| (f.func, f.block, f.inst)).collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>()
+    );
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let clif_eng = compile_cranelift(&module).expect("compile cranelift");
+        let thawed_clif = thaw(
+            clif_eng.clone(),
+            digest,
+            0,
+            &snap_bc,
+            make_thaw_cfg(RunMode::Parallel),
+        )
+        .expect("thaw bc -> cranelift");
+        assert_eq!(
+            thawed_clif.exit,
+            ContextExit::Returned(vec![42]),
+            "Bytecode -> Cranelift thaw must re-derive ready_fibers, ring restored doorbell, and return 42"
+        );
+
+        let frozen_clif = run(clif_eng, 0, &[], make_freeze_cfg(RunMode::Parallel));
+        let snap_clif = frozen_clif
+            .snapshot
+            .expect("Cranelift freeze with armed cut-internal fiber_notify must succeed");
+        let thawed_back = thaw(
+            bc_eng,
+            digest,
+            0,
+            &snap_clif,
+            make_thaw_cfg(RunMode::Cooperative),
+        )
+        .expect("thaw cranelift -> bc");
+        assert_eq!(
+            thawed_back.exit,
+            ContextExit::Returned(vec![42]),
+            "Cranelift -> Bytecode thaw must re-derive ready_fibers, ring restored doorbell, and return 42"
+        );
+    }
+}
+
+/// `#2489`: durable demand-paged §14 child freeze & thaw across Bytecode and Cranelift (including
+/// cross-engine Bytecode <-> Cranelift thaw):
+/// - Child faults page at `20000` before freeze -> parent pager supplies byte `77`.
+/// - Child signals `sync_word = 1` in pre-mapped `SharedRegion` (`65536`) and parks on
+///   `i32.atomic.wait 65536 1 -1` (zero in-flight page faults!).
+/// - Parent serves the 1st fault, waits for `sync_word == 1`, then invokes `FreezeOnCallCap`!
+/// - Snapshot carries `TAG_DEMAND_PAGER` on the nested child artifact.
+/// - After thaw (BC->BC, BC->Clif, Clif->Clif, Clif->BC): parent sets `sync_word = 2`, notifies
+///   the child, loops `svc.wait` until `0`, joins the child, and returns `child_val + serves * 1_000_000`.
+/// - Child re-reads `20000` (must NOT re-fault!) and faults a new unsupplied page `49152` ->
+///   re-linked parent pager supplies byte `85`.
+/// - Exact result `2_777_785` proves 2 serves total (1 pre-freeze + 1 post-thaw), preserved
+///   pre-freeze supplied page, and re-linked pager across same-engine and cross-engine thaw.
+#[test]
+fn durable_demand_paging_freeze_and_cross_engine_thaw() {
+    let child_mod = parse(
+        r#"
+memory 17
+func () -> (i64) {
+block 0 () {
+  vp1 = i64.const 20000
+  vb1 = i32.load8_u vp1
+  vb1_64 = i64.extend_i32_u vb1
+
+  vsync = i64.const 65536
+  vone32 = i32.const 1
+  i32.atomic.store vsync vone32
+  vmn = atomic.notify vsync vone32
+  br 1 (vb1_64)
+}
+block 1 (vb1_64: i64) {
+  vsync = i64.const 65536
+  vcur = i32.atomic.load vsync
+  vtwo32 = i32.const 2
+  vgo = i32.eq vcur vtwo32
+  br_if vgo 3 (vb1_64) 2 (vb1_64)
+}
+block 2 (vb1_64: i64) {
+  vsync = i64.const 65536
+  vone32 = i32.const 1
+  vinf = i64.const -1
+  vw = i32.atomic.wait vsync vone32 vinf
+  br 1 (vb1_64)
+}
+block 3 (vb1_64: i64) {
+  vp1 = i64.const 20000
+  vb1_again = i32.load8_u vp1
+  vb1_again64 = i64.extend_i32_u vb1_again
+
+  vp2 = i64.const 49152
+  vb2 = i32.load8_u vp2
+  vb2_64 = i64.extend_i32_u vb2
+
+  vk10000 = i64.const 10000
+  vk100 = i64.const 100
+  vt1 = i64.mul vb1_64 vk10000
+  vt2 = i64.mul vb1_again64 vk100
+  vt3 = i64.add vt1 vt2
+  vres = i64.add vt3 vb2_64
+  return vres
+}
+}
+"#,
+    );
+
+    let mut parent_mod = parse(
+        r#"
+memory 19
+type 0 func (i64) -> (i64)
+type 1 interface { page: 0 }
+export 0 interface "pager" 1 { page: 1 }
+
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  ; Resolve "instantiator" (12), "budget" (6), "child" (5), "memory" (6), "trig" (4)
+  vinst_p = i64.const 16384
+  vinst_l = i64.const 12
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vinst_p, vinst_l)
+
+  vbud_p = i64.const 16400
+  vbud_l = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vbud_p, vbud_l)
+
+  vchm_p = i64.const 16416
+  vchm_l = i64.const 5
+  vchm = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vchm_p, vchm_l)
+
+  vmem_p = i64.const 16432
+  vmem_l = i64.const 6
+  vmem = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vmem_p, vmem_l)
+
+  vtrig_p = i64.const 16448
+  vtrig_l = i64.const 4
+  vtrig = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vtrig_p, vtrig_l)
+
+  ; Mint a 64 KiB SharedRegion and map it into parent at 131072
+  v64k = i64.const 65536
+  vreg = call.cap 3 4 (i64) -> (i32) vmem (v64k)
+  v128k = i64.const 131072
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v128k, vz64, v64k, vrw)
+
+  ; Write 64-byte SpawnRec at 16640:
+  ;   +0  size_log2 = 0, +4 pager = 0
+  ;   +8  modh = vchm,   +12 budget = vbud
+  ;   +16..+48 = 0
+  ;   +48 region = vreg, +52 pad = 0
+  ;   +56 child_off = 65536
+  vrec = i64.const 16640
+  vz32 = i32.const 0
+  i32.store vrec vz32 offset=0
+  i32.store vrec vz32 offset=4
+  i32.store vrec vchm offset=8
+  i32.store vrec vbud offset=12
+  i64.store vrec vz64 offset=16
+  i64.store vrec vz64 offset=24
+  i64.store vrec vz64 offset=32
+  i64.store vrec vz64 offset=40
+  i32.store vrec vreg offset=48
+  i32.store vrec vz32 offset=52
+  i64.store vrec v64k offset=56
+
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vneg = i32.lt_s vch vz32
+  br_if vneg 6 (vch) 1 ()
+}
+block 1 () {
+  ; Serve the child's first page fault (page at 20000)
+  vz32 = i32.const 0
+  vs1 = svc.wait vz32
+  vzero64 = i64.const 0
+  vdied = i64.eq vs1 vzero64
+  br_if vdied 6 (vz32) 2 (vs1)
+}
+block 2 (vs_pre: i64) {
+  ; Wait until child writes sync_word == 1 (confirming it got page 1 and has no in-flight fault)
+  v128k = i64.const 131072
+  vcur = i32.atomic.load v128k
+  vone32 = i32.const 1
+  vready = i32.eq vcur vone32
+  br_if vready 3 (vs_pre) 7 (vs_pre)
+}
+block 3 (vs_pre: i64) {
+  ; Child has finished page 1 and is parked on sync_word == 1 (no in-flight page fault).
+  ; Trigger host freeze! On thaw, this cap returns 0.
+  vfz = call.cap 100 0 () -> (i64) vtrig ()
+
+  ; Post-thaw: release child with sync_word = 2
+  v128k = i64.const 131072
+  vtwo32 = i32.const 2
+  i32.atomic.store v128k vtwo32
+  vone32 = i32.const 1
+  vn = atomic.notify v128k vone32
+  br 4 (vs_pre)
+}
+block 4 (vs_tot: i64) {
+  vz32 = i32.const 0
+  vs = svc.wait vz32
+  vs_next = i64.add vs_tot vs
+  vzero64 = i64.const 0
+  vdone = i64.eq vs vzero64
+  br_if vdone 5 (vs_next) 4 (vs_next)
+}
+block 5 (vs_fin: i64) {
+  vj_st, vj_val = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+  vmil = i64.const 1000000
+  vscaled = i64.mul vs_fin vmil
+  vres = i64.add vj_val vscaled
+  return vres
+}
+block 6 (verr: i32) {
+  verr64 = i64.extend_i32_s verr
+  vm100 = i64.const -1000
+  vout = i64.add vm100 verr64
+  return vout
+}
+block 7 (vs_pre: i64) {
+  v128k = i64.const 131072
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait v128k vz32 vinf
+  br 2 (vs_pre)
+}
+}
+
+func (i64) -> (i64) {
+block 0 (vaddr: i64) {
+  ; Pager export: supply byte 77 for pages < 32768 and byte 85 for pages >= 32768.
+  ; Copy source lives at 262144 + page_base so distinct pages never overlap.
+  vbase_off = i64.const 262144
+  vsrc = i64.add vaddr vbase_off
+  v32k = i64.const 32768
+  vhi = i64.ge_u vaddr v32k
+  vb77 = i32.const 77
+  vb85 = i32.const 85
+  vb = select vhi vb85 vb77
+  i32.store8 vsrc vb
+  return vsrc
+}
+}
+"#,
+    );
+    parent_mod.data.push(Data {
+        offset: 16384,
+        bytes: b"instantiator\0\0\0\0budget\0\0\0\0\0\0\0\0\0\0child\0\0\0\0\0\0\0\0\0\0\0memory\0\0\0\0\0\0\0\0\0\0trig".to_vec(),
+        readonly: false,
+    });
+
+    let parent_digest = module_digest(&parent_mod);
+    let make_freeze_cfg = |mode: RunMode, child_eng: Engine| {
+        let cap = FreezeOnCallCap::new(true);
+        let cap_ctl = Arc::clone(&cap);
+        let mut router = CapRouter::new();
+        router.route_type(100, cap);
+        RunConfig {
+            mode,
+            durable_run: Some(true),
+            module_digest: Some(parent_digest),
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_ctl.ctl.lock().unwrap() = Some(ctl);
+            })),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "instantiator".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::OwnBudget,
+                },
+                InitialGrant {
+                    name: "memory".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "freeze_auth".into(),
+                    kind: GrantKind::FreezeAuthority,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(child_eng),
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: 100,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            caps: Arc::new(router),
+            ..RunConfig::default()
+        }
+    };
+    let make_thaw_cfg = |mode: RunMode| {
+        let mut router = CapRouter::new();
+        router.route_type(100, FreezeOnCallCap::new(false));
+        RunConfig {
+            mode,
+            durable_run: Some(true),
+            module_digest: Some(parent_digest),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "instantiator".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: 100,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            caps: Arc::new(router),
+            ..RunConfig::default()
+        }
+    };
+
+    let bc_eng = compile_bytecode(&parent_mod).expect("compile bc");
+    let bc_child = compile_bytecode(&child_mod).expect("compile bc child");
+    let frozen_bc = run(
+        bc_eng.clone(),
+        0,
+        &[],
+        make_freeze_cfg(RunMode::Cooperative, bc_child),
+    );
+    let snap_bc = frozen_bc.snapshot.unwrap_or_else(|| {
+        panic!(
+            "Bytecode freeze of durable demand-paged child must succeed (exit={:?}, notes={:?})",
+            frozen_bc.exit, frozen_bc.notes
+        )
+    });
+    let art_bc = temen_snapshot::runtime::decode_runtime_artifact(&snap_bc).expect("decode bc");
+    assert_eq!(art_bc.detached_children.len(), 1);
+    let ch_art_bc = art_bc.detached_children[0]
+        .artifact
+        .as_ref()
+        .expect("live child artifact");
+    assert!(
+        ch_art_bc.demand_pager.is_some(),
+        "child artifact must record TAG_DEMAND_PAGER"
+    );
+
+    let thawed_bc = thaw(
+        bc_eng.clone(),
+        parent_digest,
+        0,
+        &snap_bc,
+        make_thaw_cfg(RunMode::Cooperative),
+    )
+    .expect("thaw bc -> bc");
+    assert_eq!(
+        thawed_bc.exit,
+        ContextExit::Returned(vec![2_777_785]),
+        "Bytecode -> Bytecode durable demand-paging thaw must complete with 2 serves"
+    );
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let clif_eng = compile_cranelift(&parent_mod).expect("compile cranelift");
+        let clif_child = compile_cranelift(&child_mod).expect("compile cranelift child");
+
+        // Cross-engine: Bytecode -> Cranelift
+        let thawed_bc_to_clif = thaw(
+            clif_eng.clone(),
+            parent_digest,
+            0,
+            &snap_bc,
+            make_thaw_cfg(RunMode::Parallel),
+        )
+        .expect("thaw bc -> cranelift");
+        assert_eq!(
+            thawed_bc_to_clif.exit,
+            ContextExit::Returned(vec![2_777_785]),
+            "Bytecode -> Cranelift durable demand-paging thaw must complete with 2 serves"
+        );
+
+        // Same-engine: Cranelift -> Cranelift
+        let frozen_clif = run(
+            clif_eng.clone(),
+            0,
+            &[],
+            make_freeze_cfg(RunMode::Parallel, clif_child),
+        );
+        let snap_clif = frozen_clif
+            .snapshot
+            .expect("Cranelift freeze of durable demand-paged child must succeed");
+        let art_clif =
+            temen_snapshot::runtime::decode_runtime_artifact(&snap_clif).expect("decode clif");
+        assert!(
+            art_clif.detached_children[0]
+                .artifact
+                .as_ref()
+                .expect("live child")
+                .demand_pager
+                .is_some(),
+            "Cranelift child artifact must record TAG_DEMAND_PAGER"
+        );
+
+        let thawed_clif_to_clif = thaw(
+            clif_eng,
+            parent_digest,
+            0,
+            &snap_clif,
+            make_thaw_cfg(RunMode::Parallel),
+        )
+        .expect("thaw cranelift -> cranelift");
+        assert_eq!(
+            thawed_clif_to_clif.exit,
+            ContextExit::Returned(vec![2_777_785]),
+            "Cranelift -> Cranelift durable demand-paging thaw must complete with 2 serves"
+        );
+
+        // Cross-engine: Cranelift -> Bytecode
+        let thawed_clif_to_bc = thaw(
+            bc_eng,
+            parent_digest,
+            0,
+            &snap_clif,
+            make_thaw_cfg(RunMode::Cooperative),
+        )
+        .expect("thaw cranelift -> bc");
+        assert_eq!(
+            thawed_clif_to_bc.exit,
+            ContextExit::Returned(vec![2_777_785]),
+            "Cranelift -> Bytecode durable demand-paging thaw must complete with 2 serves"
+        );
+    }
+}
+
+/// `#2489` / `#2455`: freezing while a demand-paged child has an in-flight/queued page fault in
+/// its parent's `ServeQueue` must fail closed (`NonDurable` — no snapshot emitted) on both
+/// Bytecode and Cranelift. Uses `self.svc_notify` so the test waits deterministically for the
+/// fault to land in `ServeQueue` with zero sleeps.
+#[test]
+fn durable_demand_paging_in_flight_fault_refuses_freeze() {
+    let child_mod = parse(
+        r#"
+memory 17
+func () -> (i64) {
+block 0 () {
+  vp1 = i64.const 20000
+  vb1 = i32.load8_u vp1
+  vb1_64 = i64.extend_i32_u vb1
+  return vb1_64
+}
+}
+"#,
+    );
+
+    let mut parent_mod = parse(
+        r#"
+memory 19
+type 0 func (i64) -> (i64)
+type 1 interface { page: 0 }
+export 0 interface "pager" 1 { page: 1 }
+
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vinst_p = i64.const 16384
+  vinst_l = i64.const 12
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vinst_p, vinst_l)
+
+  vbud_p = i64.const 16400
+  vbud_l = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vbud_p, vbud_l)
+
+  vchm_p = i64.const 16416
+  vchm_l = i64.const 5
+  vchm = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vchm_p, vchm_l)
+
+  vmem_p = i64.const 16432
+  vmem_l = i64.const 6
+  vmem = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vmem_p, vmem_l)
+
+  vtrig_p = i64.const 16448
+  vtrig_l = i64.const 4
+  vtrig = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vtrig_p, vtrig_l)
+
+  ; Arm `self.svc_notify` on a SharedRegion Post so we wake the instant child's PageSink queues!
+  v64k = i64.const 65536
+  vreg = call.cap 3 4 (i64) -> (i32) vmem (v64k)
+  v128k = i64.const 131072
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v128k, vz64, v64k, vrw)
+  vbadge = i64.const 1
+  vpost = call.cap 4 5 (i64, i64) -> (i32) vreg (vz64, vbadge)
+  varm = call.cap 4294967295 16 (i32) -> (i64) vh0 (vpost)
+
+  vrec = i64.const 16640
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  i32.store vrec vz32 offset=0
+  i32.store vrec vz32 offset=4
+  i32.store vrec vchm offset=8
+  i32.store vrec vbud offset=12
+  i64.store vrec vz64 offset=16
+  i64.store vrec vz64 offset=24
+  i64.store vrec vz64 offset=32
+  i64.store vrec vz64 offset=40
+  i32.store vrec vm1 offset=48
+  i32.store vrec vz32 offset=52
+  i64.store vrec vz64 offset=56
+
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  br 1 ()
+}
+block 1 () {
+  ; Wait until `svc_notify` Post seq word at 131072 + 8 becomes nonzero (child fault queued!)
+  vseq_addr = i64.const 131080
+  vseq = i32.atomic.load vseq_addr
+  vz32 = i32.const 0
+  vgot = i32.ne vseq vz32
+  br_if vgot 3 () 2 ()
+}
+block 2 () {
+  vseq_addr = i64.const 131080
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vseq_addr vz32 vinf
+  br 1 ()
+}
+block 3 () {
+  ; Child's PageSink is now guaranteed queued in our ServeQueue; attempt freeze!
+  vfz = call.cap 100 0 () -> (i64) vtrig ()
+  return vfz
+}
+}
+
+func (i64) -> (i64) {
+block 0 (vaddr: i64) {
+  vbase_off = i64.const 262144
+  vsrc = i64.add vaddr vbase_off
+  return vsrc
+}
+}
+"#,
+    );
+    parent_mod.data.push(Data {
+        offset: 16384,
+        bytes: b"instantiator\0\0\0\0budget\0\0\0\0\0\0\0\0\0\0child\0\0\0\0\0\0\0\0\0\0\0memory\0\0\0\0\0\0\0\0\0\0trig".to_vec(),
+        readonly: false,
+    });
+
+    let parent_digest = module_digest(&parent_mod);
+    let make_cfg = |mode: RunMode, child_eng: Engine| {
+        let cap = FreezeOnCallCap::new(true);
+        let cap_ctl = Arc::clone(&cap);
+        let mut router = CapRouter::new();
+        router.route_type(100, cap);
+        RunConfig {
+            mode,
+            durable_run: Some(true),
+            module_digest: Some(parent_digest),
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_ctl.ctl.lock().unwrap() = Some(ctl);
+            })),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "instantiator".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::OwnBudget,
+                },
+                InitialGrant {
+                    name: "memory".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "freeze_auth".into(),
+                    kind: GrantKind::FreezeAuthority,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(child_eng),
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: 100,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            caps: Arc::new(router),
+            ..RunConfig::default()
+        }
+    };
+
+    let bc_eng = compile_bytecode(&parent_mod).expect("compile bc");
+    let bc_child = compile_bytecode(&child_mod).expect("compile bc child");
+    let out_bc = run(bc_eng, 0, &[], make_cfg(RunMode::Cooperative, bc_child));
+    assert_ne!(
+        out_bc.exit,
+        ContextExit::Trapped(Trap::CapFault),
+        "Bytecode: test must reach freeze rather than CapFault"
+    );
+    assert!(
+        out_bc.snapshot.is_none(),
+        "Bytecode: freeze with queued demand-pager PageSink must fail closed (#2455)"
+    );
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let clif_eng = compile_cranelift(&parent_mod).expect("compile cranelift");
+        let clif_child = compile_cranelift(&child_mod).expect("compile cranelift child");
+        let out_clif = run(clif_eng, 0, &[], make_cfg(RunMode::Parallel, clif_child));
+        assert_ne!(
+            out_clif.exit,
+            ContextExit::Trapped(Trap::CapFault),
+            "Cranelift: test must reach freeze rather than CapFault"
+        );
+        assert!(
+            out_clif.snapshot.is_none(),
+            "Cranelift: freeze with queued demand-pager PageSink must fail closed (#2455)"
+        );
+    }
+}

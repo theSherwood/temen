@@ -1320,7 +1320,13 @@ pub fn est_emitted_size(f: &Func) -> usize {
                 .insts_of(b)
                 .iter()
                 .map(|i| match i {
-                    Inst::Load { .. } | Inst::Store { .. } => 128,
+                    Inst::Load {
+                        op: LoadOp::V128, ..
+                    }
+                    | Inst::Store {
+                        op: StoreOp::V128, ..
+                    } => 128,
+                    Inst::Load { .. } | Inst::Store { .. } => 28,
                     Inst::MemCopy { .. } | Inst::MemFill { .. } => 256,
                     _ => 24,
                 })
@@ -1599,26 +1605,66 @@ fn serves_or_calls_a_server(f: &Func, include_ifaces: bool) -> bool {
     })
 }
 
+/// Distinct `FuncType` signatures invoked by `CallIndirect` / `ReturnCallIndirect` in `f`.
+fn func_indirect_sigs(m: &Module, f: &Func) -> Vec<FuncType> {
+    let mut isigs: Vec<FuncType> = Vec::new();
+    for b in &f.blocks {
+        for inst in f.insts_of(b) {
+            if let Inst::CallIndirect { ty, .. } = inst {
+                let ft = sig_of(&m.types, *ty);
+                if !isigs.contains(ft) {
+                    isigs.push(ft.clone());
+                }
+            }
+        }
+        if let Terminator::ReturnCallIndirect { ty, .. } = &b.term {
+            let ft = sig_of(&m.types, *ty);
+            if !isigs.contains(ft) {
+                isigs.push(ft.clone());
+            }
+        }
+    }
+    isigs
+}
+
 /// `out[i]` ⇔ function `i` can transitively reach a function satisfying `seed`: through a direct
-/// call, or — once any function is a seed — through any `call.dyn` (fail-closed on indirect reach,
-/// the posture [`analyze_from`] takes).
+/// call, or through a `call.dyn` whose signature matches a bad function (`IndirectCallType`
+/// prevents any cross-signature dispatch on both wasm and the bytecode interpreter, `INVARIANTS.md`
+/// #9).
 fn reaches(m: &Module, seed: impl Fn(&Func) -> bool) -> Vec<bool> {
     let n = m.funcs.len();
     let mut bad: Vec<bool> = m.funcs.iter().map(seed).collect();
+    let sigs: Vec<FuncType> = m
+        .funcs
+        .iter()
+        .map(|f| FuncType {
+            params: f.params.clone(),
+            results: f.results.clone(),
+        })
+        .collect();
+    let indirect_sigs: Vec<Vec<FuncType>> =
+        m.funcs.iter().map(|f| func_indirect_sigs(m, f)).collect();
+    let callees: Vec<Vec<u32>> = m.funcs.iter().map(func_callees).collect();
+    let mut bad_sigs: std::collections::HashSet<&FuncType> = std::collections::HashSet::new();
+    for i in 0..n {
+        if bad[i] {
+            bad_sigs.insert(&sigs[i]);
+        }
+    }
     // Monotone (only sets), so it converges in ≤ n passes.
     loop {
         let mut changed = false;
-        let any_bad = bad.iter().any(|&b| b);
         for i in 0..n {
             if bad[i] {
                 continue;
             }
-            let reaches_bad = (any_bad && func_uses_indirect(&m.funcs[i]))
-                || func_callees(&m.funcs[i])
+            let reaches_bad = indirect_sigs[i].iter().any(|ft| bad_sigs.contains(ft))
+                || callees[i]
                     .iter()
                     .any(|&c| (c as usize) < n && bad[c as usize]);
             if reaches_bad {
                 bad[i] = true;
+                bad_sigs.insert(&sigs[i]);
                 changed = true;
             }
         }
@@ -2783,33 +2829,59 @@ fn compile_module_tierup_inner(
                 }
         })
         .collect();
-    let all_in_subset = in_subset.iter().all(|&s| s);
     let base = IMPORTED_FUNCS;
 
-    let mut emit: Vec<bool> = (0..n)
-        .map(|i| {
-            !gc_veto
-                && in_subset[i]
-                && (reserved_table_log2.is_some()
-                    || all_in_subset
-                    || !func_uses_indirect(&m.funcs[i]))
-        })
-        .collect();
-    // Fixpoint: drop any candidate that directly calls a function which is neither still a candidate
-    // nor a cross-tier leaf — its emitted body would have an unroutable `Call`.
+    let mut emit: Vec<bool> = (0..n).map(|i| !gc_veto && in_subset[i]).collect();
+    let local_table = reserved_table_log2.is_none();
+    let sigs: Vec<FuncType> = if local_table {
+        m.funcs
+            .iter()
+            .map(|f| FuncType {
+                params: f.params.clone(),
+                results: f.results.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let indirect_sigs: Vec<Vec<FuncType>> = if local_table {
+        m.funcs.iter().map(|f| func_indirect_sigs(m, f)).collect()
+    } else {
+        Vec::new()
+    };
+    let callees: Vec<Vec<u32>> = m.funcs.iter().map(func_callees).collect();
+    let mut unroutable_sigs: std::collections::HashSet<&FuncType> =
+        std::collections::HashSet::new();
+    if local_table {
+        for j in 0..n {
+            if !emit[j] && !leaf[j] {
+                unroutable_sigs.insert(&sigs[j]);
+            }
+        }
+    }
+    // Fixpoint: drop any candidate that directly calls an unroutable function (`!emit && !leaf`),
+    // or (under a local table) performs `CallIndirect` with a signature matching any unroutable
+    // function (which would land on the local table's trap stub instead of the oracle target).
     loop {
         let mut changed = false;
         for i in 0..n {
             if !emit[i] {
                 continue;
             }
-            for c in func_callees(&m.funcs[i]) {
+            let direct_bad = callees[i].iter().any(|&c| {
                 let c = c as usize;
-                if c >= n || (!emit[c] && !leaf[c]) {
-                    emit[i] = false;
-                    changed = true;
-                    break;
+                c >= n || (!emit[c] && !leaf[c])
+            });
+            let indirect_bad = local_table
+                && indirect_sigs[i]
+                    .iter()
+                    .any(|ft| unroutable_sigs.contains(ft));
+            if direct_bad || indirect_bad {
+                emit[i] = false;
+                if local_table && !leaf[i] {
+                    unroutable_sigs.insert(&sigs[i]);
                 }
+                changed = true;
             }
         }
         if !changed {
@@ -3176,23 +3248,8 @@ pub(crate) fn emit_module_inner(
         }
     }
 
-    let softmmu_helpers = emitted
-        .iter()
-        .any(|&fi| touches_memory_in(m, &m.funcs[fi], shared_memory))
-        .then(|| {
-            let next_widx = IMPORTED_FUNCS + emitted.len() as u32 + extra_bodies.len() as u32;
-            softmmu::append_softmmu_helpers(
-                &mut types,
-                &mut extra_type_idx,
-                &mut extra_bodies,
-                next_widx,
-                page_log2,
-                assume_aligned,
-            )
-        });
-
     // #1120 Slice 2b: plan the intra-function splits. A split function's group functions take wasm indices
-    // *after* all normal functions and the trampoline/trap-stub/SoftMMU extras.
+    // *after* all normal functions and the trampoline/trap-stub extras; lazily-emitted SoftMMU helpers follow.
     let first_widx = IMPORTED_FUNCS;
     let mut fn_splits: Vec<FnSplit> = Vec::new();
     let mut next_group_widx = first_widx + emitted.len() as u32 + extra_bodies.len() as u32;
@@ -3218,9 +3275,14 @@ pub(crate) fn emit_module_inner(
         }
     }
 
+    let mut softmmu_pool = emitted
+        .iter()
+        .any(|&fi| touches_memory_in(m, &m.funcs[fi], shared_memory))
+        .then(|| softmmu::SoftMmuPool::new(&mut types, next_group_widx, page_log2, assume_aligned));
+
     let group_body_count: usize = fn_splits.iter().map(|s| s.group_blocks.len()).sum();
     let mut bodies: Vec<Vec<u8>> =
-        Vec::with_capacity(emitted.len() + extra_bodies.len() + group_body_count);
+        Vec::with_capacity(emitted.len() + extra_bodies.len() + group_body_count + 16);
     for &fi in emitted {
         if let Some(fs) = fn_splits.iter().find(|s| s.fi == fi) {
             // Split function: its normal slot is the entry wrapper; the K groups are appended below.
@@ -3241,7 +3303,7 @@ pub(crate) fn emit_module_inner(
                 cross_module,
                 gc_reach,
                 ref_slots,
-                softmmu_helpers,
+                softmmu_pool.as_mut(),
                 pic,
             )?);
         }
@@ -3268,11 +3330,14 @@ pub(crate) fn emit_module_inner(
                 table_size,
                 shared_memory,
                 gc_reach,
-                softmmu_helpers,
+                softmmu_pool.as_mut(),
             )?);
             group_type_idx.push(fs.group_type);
         }
     }
+    let (softmmu_type_idx, softmmu_bodies) =
+        softmmu_pool.map_or_else(Default::default, |p| p.into_parts());
+    bodies.extend(softmmu_bodies);
 
     // ---- assemble the module ----
     let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]; // \0asm v1
@@ -3319,15 +3384,17 @@ pub(crate) fn emit_module_inner(
     }
     section(&mut out, 2, &sec);
 
-    let mut sec = Vec::new(); // function section (3): emitted, then trampolines + trap stub + SoftMMU helpers, then split groups
+    let mut sec = Vec::new(); // function section (3): emitted, trampolines/trap stub, split groups, SoftMMU helpers
     uleb(
         &mut sec,
-        (fn_type_idx.len() + extra_type_idx.len() + group_type_idx.len()) as u64,
+        (fn_type_idx.len() + extra_type_idx.len() + group_type_idx.len() + softmmu_type_idx.len())
+            as u64,
     );
     for ti in fn_type_idx
         .iter()
         .chain(&extra_type_idx)
         .chain(&group_type_idx)
+        .chain(&softmmu_type_idx)
     {
         uleb(&mut sec, *ti as u64);
     }
@@ -4109,7 +4176,6 @@ struct FnCtx {
     ea32_l: u32,
     pte_l: u32,
     off_l: u32,
-    softmmu: Option<softmmu::SoftMmuHelpers>,
 }
 
 impl FnCtx {
@@ -4145,7 +4211,7 @@ fn emit_func(
     cross_module: &[bool],
     gc_reach: &[bool],
     ref_slots: &[u32],
-    softmmu: Option<softmmu::SoftMmuHelpers>,
+    mut softmmu: Option<&mut softmmu::SoftMmuPool>,
     pic: Option<&pic::PicEmitCtx<'_>>,
 ) -> Result<Vec<u8>, Error> {
     let n_params = 2 + f.params.len() as u32; // win, env, then the Temen params
@@ -4207,7 +4273,6 @@ fn emit_func(
         ea32_l,
         pte_l,
         off_l,
-        softmmu,
     };
 
     let mut code = Vec::new();
@@ -4279,6 +4344,7 @@ fn emit_func(
                     cross_module,
                     None, // monolithic emit: no block-group split
                     gc_reach,
+                    softmmu.as_deref_mut(),
                     pic,
                 )?;
             }
@@ -4332,7 +4398,7 @@ fn emit_split_group(
     table_size: u32,
     shared: bool,
     gc_reach: &[bool],
-    softmmu: Option<softmmu::SoftMmuHelpers>,
+    mut softmmu: Option<&mut softmmu::SoftMmuPool>,
 ) -> Result<Vec<u8>, Error> {
     let n_params = 3u32; // win, env, entry
     let nblocks = f.blocks.len();
@@ -4394,7 +4460,6 @@ fn emit_split_group(
         ea32_l,
         pte_l,
         off_l,
-        softmmu,
     };
 
     let mut code = Vec::new();
@@ -4484,6 +4549,7 @@ fn emit_split_group(
             &[],
             Some(split),
             gc_reach,
+            softmmu.as_deref_mut(),
             None,
         )?;
     }
@@ -4541,7 +4607,6 @@ fn emit_split_wrapper(f: &Func, entry_ord0: u32, group0_widx: u32) -> Result<Vec
         ea32_l: 0,
         pte_l: 0,
         off_l: 0,
-        softmmu: None,
     };
     let mut code = Vec::new();
     emit_fuel_check(&mut cx, &mut code); // the single function-entry safepoint
@@ -4829,23 +4894,14 @@ pub fn compile_split_fn(
         }
     };
 
-    let mut extra_type_idx: Vec<u32> = Vec::new();
-    let mut extra_bodies: Vec<Vec<u8>> = Vec::new();
-    let softmmu_helpers = m.funcs.iter().any(touches_memory).then(|| {
+    let mut softmmu_pool = m.funcs.iter().any(touches_memory).then(|| {
         let next_widx = group_base + k as u32;
-        softmmu::append_softmmu_helpers(
-            &mut types,
-            &mut extra_type_idx,
-            &mut extra_bodies,
-            next_widx,
-            default_softmmu_page_log2(),
-            false,
-        )
+        softmmu::SoftMmuPool::new(&mut types, next_widx, default_softmmu_page_log2(), false)
     });
 
     // Bodies in wasm-index order: one per function (`fidx` is its wrapper), then the k group functions,
-    // then the optional SoftMMU helper functions.
-    let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(n_funcs + k + extra_bodies.len());
+    // then the lazily-emitted SoftMMU helper functions.
+    let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(n_funcs + k + 12);
     for (j, func) in m.funcs.iter().enumerate() {
         if j == fidx {
             bodies.push(emit_split_wrapper(
@@ -4865,7 +4921,7 @@ pub fn compile_split_fn(
                 &[],
                 &[],
                 &[],
-                softmmu_helpers,
+                softmmu_pool.as_mut(),
                 None,
             )?);
         }
@@ -4883,9 +4939,11 @@ pub fn compile_split_fn(
             1,
             shared_memory,
             &[],
-            softmmu_helpers,
+            softmmu_pool.as_mut(),
         )?);
     }
+    let (extra_type_idx, extra_bodies) =
+        softmmu_pool.map_or_else(Default::default, |p| p.into_parts());
     bodies.extend(extra_bodies);
 
     // ---- assemble the module ----
@@ -5186,14 +5244,12 @@ fn emit_softmmu_atomic_addr(
     offset: u64,
     width: u64,
     write: bool,
+    helpers: &softmmu::SoftMmuPool,
 ) {
     debug_assert!(
         cx.touches_mem,
         "`touches_memory` misses a confined instruction"
     );
-    let helpers = cx
-        .softmmu
-        .expect("SoftMMU helpers present whenever function touches memory");
     softmmu::emit_softmmu_translate_prefix(
         cx, code, addr_local, offset, width, true, write, helpers,
     );
@@ -5591,6 +5647,7 @@ fn emit_block_body(
     cross_module: &[bool],
     split: Option<&SplitCtx>,
     gc_reach: &[bool],
+    mut softmmu: Option<&mut softmmu::SoftMmuPool>,
     pic: Option<&pic::PicEmitCtx<'_>>,
 ) -> Result<(), Error> {
     let is_xmod = |i: usize| cross_module.get(i).copied().unwrap_or(false);
@@ -5679,6 +5736,141 @@ fn emit_block_body(
                 code.push(OP_SELECT);
                 set_result(cx, code, k, &mut next_val);
             }
+            // Scalar 64×64→128 wide integer arithmetic (#3528): pure core-wasm 1.0 lowering
+            // (no browser wide_arithmetic proposal dependency). All operand reads complete
+            // before either destination local is written so operand/result slot reuse cannot alias.
+            Inst::WideMul { signed, a, b: rb } => {
+                let dst_lo = cx.local_of[next_val];
+                let dst_hi = cx.local_of[next_val + 1];
+                let ea = cx.ea_l;
+                let push_i64 = |code: &mut Vec<u8>, c: i64| {
+                    code.push(OP_I64_CONST);
+                    sleb64(code, c);
+                };
+                let lo32 = |code: &mut Vec<u8>, v: u32| {
+                    get(code, cx, v);
+                    push_i64(code, 0xFFFF_FFFF);
+                    code.push(0x83); // i64.and
+                };
+                let hi32 = |code: &mut Vec<u8>, v: u32| {
+                    get(code, cx, v);
+                    push_i64(code, 32);
+                    code.push(0x88); // i64.shr_u
+                };
+                // 1. hh = (a >> 32) * (b >> 32)
+                hi32(code, *a);
+                hi32(code, *rb);
+                code.push(0x7e); // i64.mul
+                                 // 2. lh = (a & lo) * (b >> 32); stack: [hh + (lh >> 32)], ea = lh
+                lo32(code, *a);
+                hi32(code, *rb);
+                code.push(0x7e); // i64.mul
+                code.push(OP_LOCAL_TEE);
+                uleb(code, ea as u64);
+                push_i64(code, 32);
+                code.push(0x88); // i64.shr_u
+                code.push(0x7c); // i64.add
+                                 // 3. cross = (lh & lo) + ((a & lo)*(b & lo) >> 32) + (hl & lo)
+                code.push(OP_LOCAL_GET);
+                uleb(code, ea as u64);
+                push_i64(code, 0xFFFF_FFFF);
+                code.push(0x83); // i64.and
+                lo32(code, *a);
+                lo32(code, *rb);
+                code.push(0x7e); // i64.mul
+                push_i64(code, 32);
+                code.push(0x88); // i64.shr_u
+                code.push(0x7c); // i64.add
+                hi32(code, *a);
+                lo32(code, *rb);
+                code.push(0x7e); // i64.mul
+                code.push(OP_LOCAL_TEE);
+                uleb(code, ea as u64); // ea = hl
+                push_i64(code, 0xFFFF_FFFF);
+                code.push(0x83); // i64.and
+                code.push(0x7c); // i64.add
+                push_i64(code, 32);
+                code.push(0x88); // i64.shr_u -> cross >> 32
+                code.push(0x7c); // i64.add
+                                 // 4. + (hl >> 32) -> umulhi(a, b)
+                code.push(OP_LOCAL_GET);
+                uleb(code, ea as u64);
+                push_i64(code, 32);
+                code.push(0x88); // i64.shr_u
+                code.push(0x7c); // i64.add
+                                 // 5. signed adjustment: smulhi = umulhi - ((a >>s 63) & b) - ((b >>s 63) & a)
+                if *signed {
+                    get(code, cx, *a);
+                    push_i64(code, 63);
+                    code.push(0x87); // i64.shr_s
+                    get(code, cx, *rb);
+                    code.push(0x83); // i64.and
+                    code.push(0x7d); // i64.sub
+                    get(code, cx, *rb);
+                    push_i64(code, 63);
+                    code.push(0x87); // i64.shr_s
+                    get(code, cx, *a);
+                    code.push(0x83); // i64.and
+                    code.push(0x7d); // i64.sub
+                }
+                // 6. lo = a * b (after all operand reads), then store lo and hi.
+                get(code, cx, *a);
+                get(code, cx, *rb);
+                code.push(0x7e); // i64.mul
+                code.push(OP_LOCAL_SET);
+                uleb(code, dst_lo as u64);
+                code.push(OP_LOCAL_SET);
+                uleb(code, dst_hi as u64);
+                next_val += 2;
+            }
+            Inst::WideAddSub {
+                sub,
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+            } => {
+                let dst_lo = cx.local_of[next_val];
+                let dst_hi = cx.local_of[next_val + 1];
+                let ea = cx.ea_l;
+                if !*sub {
+                    // lo = a_lo + b_lo; carry = (lo <u a_lo); hi = a_hi + b_hi + carry
+                    get(code, cx, *a_lo);
+                    get(code, cx, *b_lo);
+                    code.push(0x7c); // i64.add
+                    code.push(OP_LOCAL_TEE);
+                    uleb(code, ea as u64);
+                    get(code, cx, *a_lo);
+                    code.push(0x54); // i64.lt_u
+                    code.push(0xad); // i64.extend_i32_u
+                    get(code, cx, *a_hi);
+                    get(code, cx, *b_hi);
+                    code.push(0x7c); // i64.add
+                    code.push(0x7c); // i64.add
+                } else {
+                    // lo = a_lo - b_lo; borrow = (a_lo <u b_lo); hi = a_hi - b_hi - borrow
+                    get(code, cx, *a_lo);
+                    get(code, cx, *b_lo);
+                    code.push(0x7d); // i64.sub
+                    code.push(OP_LOCAL_SET);
+                    uleb(code, ea as u64);
+                    get(code, cx, *a_hi);
+                    get(code, cx, *b_hi);
+                    code.push(0x7d); // i64.sub
+                    get(code, cx, *a_lo);
+                    get(code, cx, *b_lo);
+                    code.push(0x54); // i64.lt_u
+                    code.push(0xad); // i64.extend_i32_u
+                    code.push(0x7d); // i64.sub
+                }
+                code.push(OP_LOCAL_SET);
+                uleb(code, dst_hi as u64);
+                code.push(OP_LOCAL_GET);
+                uleb(code, ea as u64);
+                code.push(OP_LOCAL_SET);
+                uleb(code, dst_lo as u64);
+                next_val += 2;
+            }
             // Standalone fence: a pure ordering barrier with no data effect. Over a shared memory it
             // orders this agent's accesses against the others' (`atomic.fence`); over an unshared one
             // there are no others, so it is observably a no-op and emits nothing (#2608).
@@ -5707,9 +5899,9 @@ fn emit_block_body(
             Inst::Load {
                 op, addr, offset, ..
             } => {
-                let helpers = cx
-                    .softmmu
-                    .expect("SoftMMU helpers present whenever function touches memory");
+                let helpers = softmmu
+                    .as_deref_mut()
+                    .expect("SoftMMU pool present whenever function touches memory");
                 if *op == LoadOp::V128 {
                     let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, 16);
                     softmmu::emit_softmmu_v128_load(
@@ -5742,9 +5934,9 @@ fn emit_block_body(
                 offset,
                 ..
             } => {
-                let helpers = cx
-                    .softmmu
-                    .expect("SoftMMU helpers present whenever function touches memory");
+                let helpers = softmmu
+                    .as_deref_mut()
+                    .expect("SoftMMU pool present whenever function touches memory");
                 if *op == StoreOp::V128 {
                     let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, 16);
                     softmmu::emit_softmmu_v128_store(
@@ -5785,6 +5977,9 @@ fn emit_block_body(
                     *offset,
                     width,
                     false, // read
+                    softmmu
+                        .as_deref()
+                        .expect("SoftMMU pool present whenever function touches memory"),
                 );
                 match cx.shared {
                     true => emit_atomic(code, 0x10, *ty), // i32.atomic.load
@@ -5807,6 +6002,9 @@ fn emit_block_body(
                     *offset,
                     width,
                     true, // write
+                    softmmu
+                        .as_deref()
+                        .expect("SoftMMU pool present whenever function touches memory"),
                 );
                 get(code, cx, *value);
                 match cx.shared {
@@ -5831,6 +6029,9 @@ fn emit_block_body(
                     *offset,
                     width,
                     true, // write (RMW/cmpxchg may store)
+                    softmmu
+                        .as_deref()
+                        .expect("SoftMMU pool present whenever function touches memory"),
                 );
                 if cx.shared {
                     get(code, cx, *value);
@@ -5878,6 +6079,9 @@ fn emit_block_body(
                     *offset,
                     width,
                     true, // write (RMW/cmpxchg may store)
+                    softmmu
+                        .as_deref()
+                        .expect("SoftMMU pool present whenever function touches memory"),
                 );
                 if cx.shared {
                     get(code, cx, *expected);
@@ -5912,28 +6116,30 @@ fn emit_block_body(
             }
             // ---- bulk memory (D62 / #3446): page-chunked SoftMMU helpers ----
             Inst::MemFill { dst, val, len } => {
-                let helpers = cx
-                    .softmmu
-                    .expect("SoftMMU helpers present whenever function touches memory");
+                let memfill = softmmu
+                    .as_deref_mut()
+                    .expect("SoftMMU pool present whenever function touches memory")
+                    .memfill();
                 code.push(OP_LOCAL_GET);
                 uleb(code, 1); // env
                 get(code, cx, *dst);
                 get(code, cx, *val);
                 get(code, cx, *len);
                 code.push(OP_CALL);
-                uleb(code, helpers.memfill as u64);
+                uleb(code, memfill as u64);
             }
             Inst::MemCopy { dst, src, len } => {
-                let helpers = cx
-                    .softmmu
-                    .expect("SoftMMU helpers present whenever function touches memory");
+                let memcopy = softmmu
+                    .as_deref_mut()
+                    .expect("SoftMMU pool present whenever function touches memory")
+                    .memcopy();
                 code.push(OP_LOCAL_GET);
                 uleb(code, 1); // env
                 get(code, cx, *dst);
                 get(code, cx, *src);
                 get(code, cx, *len);
                 code.push(OP_CALL);
-                uleb(code, helpers.memcopy as u64);
+                uleb(code, memcopy as u64);
             }
             // ---- scalar floats (all 1:1 with core wasm) ----
             Inst::ConstF32(bits) => {
@@ -6072,7 +6278,7 @@ fn emit_block_body(
                         // JS/Rust bounce, and fall through to `env.call_interp` only when genuinely
                         // parking on `WaitIndex` (preserving Invariant #6 cancellation and bytecode
                         // interoperability).
-                        let wait_fast = if cx.shared && cx.softmmu.is_some() && args.len() == 3 {
+                        let wait_fast = if cx.shared && softmmu.is_some() && args.len() == 3 {
                             outlined_memory_wait_ty(callee)
                         } else {
                             None
@@ -6087,6 +6293,9 @@ fn emit_block_body(
                                 0,
                                 width,
                                 false, // read
+                                softmmu.as_deref().expect(
+                                    "SoftMMU pool present whenever function touches memory",
+                                ),
                             );
                             emit_atomic(code, 0x10, ty); // i32/i64.atomic.load
                             get(code, cx, args[1]); // expected

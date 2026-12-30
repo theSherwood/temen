@@ -26,6 +26,9 @@ pub struct ProgramEmit {
     /// `#750` paged tier-up: the emitted code carries a per-access page check, so an
     /// unrepresentable window surfaces with the reserved size instead of declining.
     pub page_checked: bool,
+    /// `#3534` — true when the host driver runs this program's emitted frames under suspending
+    /// bounces (JSPI), so `CoopPump::bounce` may park a bounce and later surface `PumpStep::Resume`.
+    pub parks: bool,
     /// `#2474` — hotness rule gating crossings for eligible functions.
     pub hot: Hotness,
 }

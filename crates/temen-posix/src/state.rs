@@ -29,9 +29,10 @@
 
 use super::*;
 
-/// The format's own version: bumped on any change, and a mismatch fails the restore. v2 (#1688):
-/// each live fork twin's process rides after the root's.
-const VERSION: u8 = 2;
+/// The format's own version: bumped on any change, and a mismatch fails the restore. v3 (`#2900`):
+/// deduplicated `MemFile` inodes shared between `World::files` and open (including unlinked)
+/// `OpenFile` descriptions, plus `OpenFile::append`.
+const VERSION: u8 = 3;
 
 /// Why a restore refused the bytes: they are not this format, or not well formed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,24 +41,30 @@ pub struct StateError;
 /// The descriptions the processes' fd tables share, in first-appearance order across them.
 #[derive(Default)]
 struct Descriptions {
+    inodes: Vec<Arc<Mutex<MemFile>>>,
     files: Vec<Arc<Mutex<OpenFile>>>,
     pipes: Vec<PipeBuf>,
     tokens: Vec<Arc<CorePipeToken>>,
 }
 
 impl Descriptions {
+    fn index<T: ?Sized>(table: &mut Vec<Arc<T>>, a: &Arc<T>) -> u64 {
+        match table.iter().position(|x| Arc::ptr_eq(x, a)) {
+            Some(i) => i as u64,
+            None => {
+                table.push(Arc::clone(a));
+                (table.len() - 1) as u64
+            }
+        }
+    }
+
+    fn inode(&mut self, file: &Arc<Mutex<MemFile>>) -> u64 {
+        Self::index(&mut self.inodes, file)
+    }
+
     /// `p`'s fd table as `(tag, description index)`, numbering the descriptions it is the first to
     /// name.
     fn fds(&mut self, p: &Proc) -> Vec<(u8, u64)> {
-        fn index<T: ?Sized>(table: &mut Vec<Arc<T>>, a: &Arc<T>) -> u64 {
-            match table.iter().position(|x| Arc::ptr_eq(x, a)) {
-                Some(i) => i as u64,
-                None => {
-                    table.push(Arc::clone(a));
-                    (table.len() - 1) as u64
-                }
-            }
-        }
         p.fds
             .iter()
             .map(|e| match e {
@@ -65,10 +72,14 @@ impl Descriptions {
                 Some(FdEntry::Stdin) => (1, 0),
                 Some(FdEntry::Stdout) => (2, 0),
                 Some(FdEntry::Stderr) => (3, 0),
-                Some(FdEntry::File(f)) => (4, index(&mut self.files, f)),
-                Some(FdEntry::PipeRead(q)) => (5, index(&mut self.pipes, q)),
-                Some(FdEntry::PipeWrite(q)) => (6, index(&mut self.pipes, q)),
-                Some(FdEntry::CorePipe(t)) => (7, index(&mut self.tokens, t)),
+                Some(FdEntry::File(f)) => {
+                    let inode_arc = Arc::clone(&f.lock().unwrap_or_else(|e| e.into_inner()).file);
+                    let _ = self.inode(&inode_arc);
+                    (4, Self::index(&mut self.files, f))
+                }
+                Some(FdEntry::PipeRead(q)) => (5, Self::index(&mut self.pipes, q)),
+                Some(FdEntry::PipeWrite(q)) => (6, Self::index(&mut self.pipes, q)),
+                Some(FdEntry::CorePipe(t)) => (7, Self::index(&mut self.tokens, t)),
                 // A socket's other end is outside the cut: it comes back closed.
                 Some(FdEntry::NetSock(_) | FdEntry::NetStream(_) | FdEntry::NetListener(_)) => {
                     (0, 0)
@@ -78,12 +89,24 @@ impl Descriptions {
     }
 
     fn write(&self, b: &mut Writer) {
+        b.uleb(self.inodes.len() as u64);
+        for inode in &self.inodes {
+            let f = inode.lock().unwrap_or_else(|e| e.into_inner());
+            b.bytes(&f.bytes);
+            b.ileb(f.mtime);
+        }
         b.uleb(self.files.len() as u64);
         for f in &self.files {
             let f = f.lock().unwrap_or_else(|e| e.into_inner());
-            b.str(&f.path);
+            let inode_idx = self
+                .inodes
+                .iter()
+                .position(|x| Arc::ptr_eq(x, &f.file))
+                .expect("every OpenFile inode registered") as u64;
+            b.uleb(inode_idx);
             b.uleb(f.pos as u64);
             b.bool(f.writable);
+            b.bool(f.append);
         }
         b.uleb(self.pipes.len() as u64);
         for q in &self.pipes {
@@ -102,15 +125,38 @@ impl Descriptions {
 pub(crate) fn capture(w: &World, p: &Proc) -> Vec<u8> {
     let mut b = Writer(vec![VERSION]);
 
+    // Register linked files in sorted path order so inode indices are canonical.
+    let mut d = Descriptions::default();
+    let mut files: Vec<(&String, u64)> = w.files.keys().map(|path| (path, 0)).collect();
+    files.sort_by(|a, b| a.0.cmp(b.0));
+    for (path, idx) in &mut files {
+        *idx = d.inode(&w.files[*path]);
+    }
+
+    // The live fork twins, in pid order (#1688).
+    let mut twins: Vec<(i32, Arc<Mutex<Proc>>)> = w
+        .procs
+        .iter()
+        .filter_map(|(&pid, e)| match e {
+            ProcEntry::Live(t) if pid != p.pid => Some((pid, Arc::clone(t))),
+            _ => None,
+        })
+        .collect();
+    twins.sort_by_key(|(pid, _)| *pid);
+    fn lock(t: &Mutex<Proc>) -> std::sync::MutexGuard<'_, Proc> {
+        t.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Collect shared descriptions across root + twins (including any detached unlinked inodes).
+    let root_fds = d.fds(p);
+    let twin_fds: Vec<Vec<(u8, u64)>> = twins.iter().map(|(_, t)| d.fds(&lock(t))).collect();
+
     // The world.
     b.bytes(&w.stdin[w.stdin_pos.min(w.stdin.len())..]);
-    let mut files: Vec<(&String, &MemFile)> = w.files.iter().collect();
-    files.sort_by(|a, b| a.0.cmp(b.0));
     b.uleb(files.len() as u64);
-    for (path, f) in files {
+    for (path, inode_idx) in files {
         b.str(path);
-        b.bytes(&f.bytes);
-        b.ileb(f.mtime);
+        b.uleb(inode_idx);
     }
     b.ileb(w.fs_clock);
     let mut dirs: Vec<&String> = w.explicit_dirs.iter().collect();
@@ -135,24 +181,7 @@ pub(crate) fn capture(w: &World, p: &Proc) -> Vec<u8> {
     b.ileb(w.next_pid as i64);
     b.ileb(w.fg_pgid as i64);
 
-    // The live fork twins, in pid order (#1688).
-    let mut twins: Vec<(i32, Arc<Mutex<Proc>>)> = w
-        .procs
-        .iter()
-        .filter_map(|(&pid, e)| match e {
-            ProcEntry::Live(t) if pid != p.pid => Some((pid, Arc::clone(t))),
-            _ => None,
-        })
-        .collect();
-    twins.sort_by_key(|(pid, _)| *pid);
-    fn lock(t: &Mutex<Proc>) -> std::sync::MutexGuard<'_, Proc> {
-        t.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    // The descriptions every fd table shares, then each process.
-    let mut d = Descriptions::default();
-    let root_fds = d.fds(p);
-    let twin_fds: Vec<Vec<(u8, u64)>> = twins.iter().map(|(_, t)| d.fds(&lock(t))).collect();
+    // The descriptions every fd table shares (inodes, open files, pipes, tokens), then each process.
     d.write(&mut b);
     write_proc(&mut b, p, &root_fds);
     b.uleb(twins.len() as u64);
@@ -251,12 +280,11 @@ pub(crate) fn restore(w: &mut World, p: &mut Proc, bytes: &[u8]) -> Result<(), S
 
     // The world, into locals first: nothing changes unless the whole of it decodes.
     let stdin = r.bytes()?;
-    let mut files = HashMap::new();
+    let mut file_links = Vec::new();
     for _ in 0..r.len()? {
         let path = r.str()?;
-        let bytes = HostBuffer::forced(w.payer(), r.bytes()?);
-        let mtime = r.ileb()?;
-        files.insert(path, MemFile { bytes, mtime });
+        let inode_idx = r.uleb()? as usize;
+        file_links.push((path, inode_idx));
     }
     let fs_clock = r.ileb()?;
     let explicit_dirs: HashSet<String> = r.strs()?.into_iter().collect();
@@ -269,15 +297,29 @@ pub(crate) fn restore(w: &mut World, p: &mut Proc, bytes: &[u8]) -> Result<(), S
     let next_pid = r.i32()?;
     let fg_pgid = r.i32()?;
 
+    let mut inodes_d = Vec::new();
+    for _ in 0..r.len()? {
+        let bytes = HostBuffer::forced(w.payer(), r.bytes()?);
+        let mtime = r.ileb()?;
+        inodes_d.push(Arc::new(Mutex::new(MemFile { bytes, mtime })));
+    }
+    let mut files = HashMap::new();
+    for (path, inode_idx) in file_links {
+        let inode = inodes_d.get(inode_idx).ok_or(StateError)?;
+        files.insert(path, Arc::clone(inode));
+    }
     let mut files_d = Vec::new();
     for _ in 0..r.len()? {
-        let path = r.str()?;
+        let inode_idx = r.uleb()? as usize;
+        let inode = inodes_d.get(inode_idx).ok_or(StateError)?;
         let pos = r.uleb()? as usize;
         let writable = r.bool()?;
+        let append = r.bool()?;
         files_d.push(Arc::new(Mutex::new(OpenFile {
-            path,
+            file: Arc::clone(inode),
             pos,
             writable,
+            append,
         })));
     }
     let mut pipes_d: Vec<PipeBuf> = Vec::new();
@@ -710,17 +752,28 @@ mod tests {
     /// ends are two fds, an environment, a heap block, and a socket.
     fn seeded() -> Posix {
         let posix = new_posix(4096, 8192, b"input".to_vec());
-        {
+        let a_inode = {
             let mut w = posix.world.lock().unwrap();
             w.file_put("/a".into(), b"hello".to_vec());
             w.explicit_dirs.insert("/d".into());
             w.stdin_pos = 2;
-        }
+            Arc::clone(&w.files["/a"])
+        };
         let mut p = posix.root.lock().unwrap();
         let file = Arc::new(Mutex::new(OpenFile {
-            path: "/a".into(),
+            file: a_inode,
             pos: 3,
             writable: true,
+            append: true,
+        }));
+        let detached = Arc::new(Mutex::new(OpenFile {
+            file: Arc::new(Mutex::new(MemFile {
+                bytes: HostBuffer::forced(None, b"ghost".to_vec()),
+                mtime: 7,
+            })),
+            pos: 1,
+            writable: true,
+            append: false,
         }));
         let pipe: PipeBuf = Arc::new(Mutex::new(HostBuffer::forced(None, b"xy".to_vec())));
         p.fds.push(Some(FdEntry::File(Arc::clone(&file))));
@@ -729,6 +782,7 @@ mod tests {
         p.fds.push(Some(FdEntry::PipeWrite(pipe)));
         let (sock, _) = mem_pair(NetAddr::loopback(1), NetAddr::loopback(2), None);
         p.fds.push(Some(FdEntry::NetSock(sock)));
+        p.fds.push(Some(FdEntry::File(detached)));
         super::Env::set(&mut p.env, None, true, "K".into(), "v".into());
         p.cwd = "/d".into();
         p.allocated.insert(4096, 16);
@@ -749,6 +803,7 @@ mod tests {
         );
         assert_eq!(back.read_file("/a"), Some(b"hello".to_vec()));
         assert_eq!(back.cwd(), "/d");
+        let a_inode = Arc::clone(&back.world.lock().unwrap().files["/a"]);
         let p = back.root.lock().unwrap();
         match (&p.fds[3], &p.fds[4], &p.fds[5], &p.fds[6]) {
             (
@@ -758,13 +813,30 @@ mod tests {
                 Some(FdEntry::PipeWrite(w)),
             ) => {
                 assert!(Arc::ptr_eq(a, b), "a dup'd file still shares its offset");
-                assert_eq!(a.lock().unwrap().pos, 3);
+                let ag = a.lock().unwrap();
+                assert!(
+                    Arc::ptr_eq(&ag.file, &a_inode),
+                    "linked open fd still shares its World::files inode"
+                );
+                assert_eq!(ag.pos, 3);
+                assert!(ag.append, "O_APPEND survives state round-trip");
                 assert!(Arc::ptr_eq(r, w), "a pipe's two ends share one buffer");
                 assert_eq!(r.lock().unwrap().len(), 2);
             }
             other => panic!("unexpected fds {:?}", other.0.is_some()),
         }
         assert!(p.fds[7].is_none(), "a socket comes back closed");
+        match &p.fds[8] {
+            Some(FdEntry::File(det)) => {
+                let dg = det.lock().unwrap();
+                assert_eq!(dg.pos, 1);
+                assert!(!dg.append);
+                let mf = dg.file.lock().unwrap();
+                assert_eq!(&*mf.bytes, b"ghost");
+                assert_eq!(mf.mtime, 7);
+            }
+            _ => panic!("detached unlinked file fd did not survive round-trip"),
+        }
         assert_eq!(p.heap_next, 4112);
         assert_eq!(p.allocated.get(&4096), Some(&16));
         drop(p);

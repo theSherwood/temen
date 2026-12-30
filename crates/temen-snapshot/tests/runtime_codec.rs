@@ -50,6 +50,8 @@ fn minimal_artifact() -> RuntimeArtifact {
         pending_calls: vec![],
         pending_passive: vec![],
         va_reservations: vec![],
+        fiber_notify: None,
+        demand_pager: None,
     }
 }
 

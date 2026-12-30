@@ -99,6 +99,8 @@ const TAG_PENDING_SVC_REQS: u64 = 15;
 const TAG_PENDING_CALLS: u64 = 16;
 const TAG_PENDING_PASSIVE: u64 = 17;
 const TAG_VA_RESERVATIONS: u64 = 18;
+const TAG_FIBER_NOTIFY: u64 = 19;
+const TAG_DEMAND_PAGER: u64 = 20;
 
 const FVAL_I32: u8 = 0;
 const FVAL_I64: u8 = 1;
@@ -644,6 +646,20 @@ pub struct RuntimeArtifact {
     pub pending_passive: Vec<PendingPassiveCallSnap>,
     /// Uncommitted `PROT_NONE` virtual-address reservations (`TAG_VA_RESERVATIONS`, `#3444`).
     pub va_reservations: Vec<VaReservationSnap>,
+    /// Cut-internal `self.fiber_notify` doorbell (`TAG_FIBER_NOTIFY`, `#2497`).
+    pub fiber_notify: Option<SvcNotifySnap>,
+    /// §2.2 demand-pager binding on a paged §14 child (`TAG_DEMAND_PAGER`, `#2489`).
+    pub demand_pager: Option<DemandPagerSnap>,
+}
+
+/// §2.2 demand-pager binding on a paged §14 child domain (`TAG_DEMAND_PAGER`, `#2489`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DemandPagerSnap {
+    /// Pager export index on the spawner (parent) domain.
+    pub pager_export: u32,
+    /// Child-relative byte ceiling below which unsupplied (`PageProt::None`) pages fault to
+    /// the pager (`> 0`).
+    pub demand_limit: u64,
 }
 
 impl RuntimeArtifact {
@@ -1475,6 +1491,23 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         });
     }
 
+    // Section 19 — Cut-internal `self.fiber_notify` doorbell (`TAG_FIBER_NOTIFY`, `#2497`).
+    if let Some(ref fn_snap) = art.fiber_notify {
+        put_section(&mut out, TAG_FIBER_NOTIFY, |b| {
+            put_uleb(b, u64::from(fn_snap.region_idx));
+            put_uleb(b, u64::from(fn_snap.off));
+            put_u64(b, fn_snap.badge);
+        });
+    }
+
+    // Section 20 — §2.2 demand-pager binding on a paged §14 child (`TAG_DEMAND_PAGER`, `#2489`).
+    if let Some(dp) = art.demand_pager {
+        put_section(&mut out, TAG_DEMAND_PAGER, |b| {
+            put_uleb(b, u64::from(dp.pager_export));
+            put_uleb(b, dp.demand_limit);
+        });
+    }
+
     out
 }
 
@@ -1641,10 +1674,12 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut pending_calls = Vec::new();
     let mut pending_passive = Vec::new();
     let mut va_reservations = Vec::new();
+    let mut fiber_notify: Option<SvcNotifySnap> = None;
+    let mut demand_pager: Option<DemandPagerSnap> = None;
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_VA_RESERVATIONS || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_DEMAND_PAGER || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -2356,6 +2391,33 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 }
                 va_reservations = decode_va_reservations_section(&mut sr, reserved_log2)?;
             }
+            TAG_FIBER_NOTIFY => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "fiber_notify before header",
+                    ));
+                }
+                fiber_notify = Some(decode_svc_notify_section(&mut sr)?);
+            }
+            TAG_DEMAND_PAGER => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "demand_pager before header",
+                    ));
+                }
+                let pager_export = u32::try_from(sr.uleb()?)
+                    .map_err(|_| RuntimeSnapshotError::Malformed("pager_export overflow"))?;
+                let demand_limit = sr.uleb()?;
+                if !sr.at_end() || demand_limit == 0 {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "malformed demand_pager section",
+                    ));
+                }
+                demand_pager = Some(DemandPagerSnap {
+                    pager_export,
+                    demand_limit,
+                });
+            }
             _ => unreachable!(),
         }
     }
@@ -2522,6 +2584,8 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         pending_calls,
         pending_passive,
         va_reservations,
+        fiber_notify,
+        demand_pager,
     })
 }
 
@@ -3765,6 +3829,8 @@ fn encode_with_pages(
         pending_calls: template.pending_calls.clone(),
         pending_passive: template.pending_passive.clone(),
         va_reservations: template.va_reservations.clone(),
+        fiber_notify: template.fiber_notify.clone(),
+        demand_pager: template.demand_pager,
     };
     encode_runtime_artifact(&art)
 }
@@ -4306,6 +4372,15 @@ mod tests {
                 start: 1 << 17,
                 len: 1 << 16,
             }],
+            fiber_notify: Some(SvcNotifySnap {
+                region_idx: 0,
+                off: 32,
+                badge: 0x20,
+            }),
+            demand_pager: Some(DemandPagerSnap {
+                pager_export: 0,
+                demand_limit: 65536,
+            }),
         };
 
         let bytes = encode_runtime_artifact(&art);

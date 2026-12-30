@@ -86,6 +86,21 @@ pub(crate) struct CutPlan {
     pub passive_domains: Vec<(Arc<DomainWorld>, OfferPolicy)>,
     /// Cut-external `SharedRegion` ids revoked at the cut boundary (`#3548`).
     pub revoked_region_ids: HashSet<u64>,
+    /// Compacted, topologically sorted budget snapshots (`0..K`, `#2391`).
+    pub budget_snaps: Vec<BudgetNodeSnap>,
+    /// Mapping from live generational [`BudgetId`]s to dense `0..K` snapshot IDs (`#2391`).
+    pub budget_remap: HashMap<BudgetId, BudgetId>,
+}
+
+impl CutPlan {
+    #[inline]
+    pub(crate) fn remap_budget(&self, id: BudgetId) -> u32 {
+        self.budget_remap
+            .get(&id)
+            .copied()
+            .unwrap_or(BudgetId::ROOT)
+            .0
+    }
 }
 
 /// Canonical 32-byte digest of a verified [`Module`], bound into durable snapshot artifacts so
@@ -393,6 +408,36 @@ pub(crate) fn validate_durable_cut_with_options(
                 .or_insert_with(|| (Arc::clone(&notifier.region), 0));
             e.1 += 1;
         }
+        // Cut-internal `self.fiber_notify` doorbell (`#2497`): same R4 closure rule as `svc_notify`.
+        {
+            let post_guard = w
+                .fiber_notify_post
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref notifier) = *post_guard {
+                if is_passive_inner {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "live fiber_notify hook inside passive domain",
+                    ));
+                }
+                if notifier.region.outside_writers() {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "SharedRegion has outside writers",
+                    ));
+                }
+                if notifier.region.is_write_sealed() {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "fiber_notify on sealed region",
+                    ));
+                }
+                // `w.fiber_notify_post` and `w.domain` share the single `Arc<RegionPostNotifier>`
+                // which owns one `Arc<RuntimeSharedRegion>`.
+                let e = regs
+                    .entry(notifier.region.region_id())
+                    .or_insert_with(|| (Arc::clone(&notifier.region), 0));
+                e.1 += 1;
+            }
+        }
         // Check caller-side `pending_live_calls`: cut-internal `AwaitingReply` with a live
         // `ServeQueue` `CallId` is durable (`#3374`); external targets, held-domain deferred
         // calls, and fork-twin handoffs/reaps fail closed.
@@ -461,6 +506,18 @@ pub(crate) fn validate_durable_cut_with_options(
                         }
                     }
                 }
+            }
+        }
+        if let Some((pager_world, _)) = w.pager_target() {
+            if is_passive_inner {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "demand pager attached to passive domain",
+                ));
+            }
+            if !domain_indices.contains_key(&world_key(&pager_world)) {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "demand-paged child pager outside cut",
+                ));
             }
         }
         // Check `ServeQueue` in-flight & unread queued requests: cut-internal RPCs are durable
@@ -803,16 +860,35 @@ pub(crate) fn validate_durable_cut_with_options(
             ));
         }
     }
+    let (raw_snaps, budget_remap) = world.budgets.snapshot_compacted();
+    let budget_snaps = raw_snaps
+        .into_iter()
+        .map(|s| BudgetNodeSnap {
+            id: s.id.0,
+            parent: s.parent.map(|p| p.0),
+            mem_cap: s.limits.mem,
+            mem_used: s.used_mem,
+            channel_cap: s.limits.mem,
+            channel_used: 0,
+            spawn_cap: s.limits.tasks.min(u64::from(u32::MAX)) as u32,
+            spawn_used: s.used_tasks.min(u64::from(u32::MAX)) as u32,
+            fuel_cap: s.limits.fuel,
+            fuel_used: s.used_fuel,
+            lane_cap: s.limits.lanes,
+        })
+        .collect();
     Ok(CutPlan {
         domain_indices,
         passive_domains,
         revoked_region_ids,
+        budget_snaps,
+        budget_remap,
     })
 }
 
 /// Register all cut-internal [`RuntimeSharedRegion`]s referenced by `world` (either from prior
-/// `cut_regions`, live `SharedRegion`/`RegionPost` handles, or armed `svc_notify`) into the
-/// single cut-wide table, skipping any region ids in `revoked`.
+/// `cut_regions`, live `SharedRegion`/`RegionPost` handles, or armed `svc_notify`/`fiber_notify`)
+/// into the single cut-wide table, skipping any region ids in `revoked`.
 pub(crate) fn collect_world_regions(
     world: &DomainWorld,
     cut_regions: &mut Vec<RegionSnap>,
@@ -830,22 +906,20 @@ pub(crate) fn collect_world_regions(
             idx
         });
     }
-    if let Some(ref notifier) = *world
-        .svc_notify_post
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-    {
-        let r = &notifier.region;
-        if !revoked.contains(&r.region_id()) {
-            region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
-                let idx = cut_regions.len() as u32;
-                cut_regions.push(RegionSnap {
-                    id: r.region_id(),
-                    bytes: r.snapshot_bytes(),
-                    sealed_write: r.is_write_sealed(),
+    for post_slot in [&world.svc_notify_post, &world.fiber_notify_post] {
+        if let Some(ref notifier) = *post_slot.lock().unwrap_or_else(|e| e.into_inner()) {
+            let r = &notifier.region;
+            if !revoked.contains(&r.region_id()) {
+                region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
+                    let idx = cut_regions.len() as u32;
+                    cut_regions.push(RegionSnap {
+                        id: r.region_id(),
+                        bytes: r.snapshot_bytes(),
+                        sealed_write: r.is_write_sealed(),
+                    });
+                    idx
                 });
-                idx
-            });
+            }
         }
     }
     let pb = world.powerbox.lock_read();
@@ -965,7 +1039,9 @@ pub(crate) fn capture_domain_artifact(
                     }
                 }
                 CapKind::FreezeAuthority => DurableHandleKind::FreezeAuthority,
-                CapKind::Budget(bid) => DurableHandleKind::Budget { budget_id: bid.0 },
+                CapKind::Budget(bid) => DurableHandleKind::Budget {
+                    budget_id: cut_plan.remap_budget(bid.id()),
+                },
                 CapKind::PipeEnd(end) => {
                     let pipe = end.pipe();
                     let pidx = *pipe_id_to_idx.entry(pipe.id).or_insert_with(|| {
@@ -1107,7 +1183,7 @@ pub(crate) fn capture_domain_artifact(
         None => (0, Vec::new(), 0, Vec::new()),
     };
     let budgets = if is_root {
-        snapshot_budget_tree(&world.budgets)
+        cut_plan.budget_snaps.clone()
     } else {
         Vec::new()
     };
@@ -1159,6 +1235,20 @@ pub(crate) fn capture_domain_artifact(
     // caller-side `PendingLiveCall` links, and parked `PendingPassiveCall` frames (`#3374`, `#3375`).
     let svc_notify = world
         .svc_notify_post
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|notifier| {
+            region_id_to_idx
+                .get(&notifier.region.region_id())
+                .map(|&region_idx| SvcNotifySnap {
+                    region_idx,
+                    off: notifier.off,
+                    badge: notifier.badge,
+                })
+        });
+    let fiber_notify = world
+        .fiber_notify_post
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -1296,6 +1386,14 @@ pub(crate) fn capture_domain_artifact(
         pending_calls,
         pending_passive,
         va_reservations,
+        fiber_notify,
+        demand_pager: world.pager_target().and_then(|(_, pager_export)| {
+            let demand_limit = world.demand_limit();
+            (demand_limit > 0).then_some(temen_snapshot::runtime::DemandPagerSnap {
+                pager_export,
+                demand_limit,
+            })
+        }),
     }
 }
 

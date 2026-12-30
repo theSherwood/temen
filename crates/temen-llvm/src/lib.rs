@@ -885,15 +885,37 @@ fn translate_impl(
     let need_eh_unwind = need_eh;
     // i128 `udiv`/`sdiv`/`urem`/`srem` lower to the synthesized 128÷128 long-division helper.
     let need_idiv128 = uses_i128_divrem(m);
-    // Helper indices are assigned in a fixed order after the defined functions (and `_start`):
-    // memcpy, sbrk, utoa, strlen, … — each present only if needed. The append order below must match.
-    let mut next_helper = base + defined.len() as u32;
-    let mut take = |needed: bool| {
-        needed.then(|| {
-            let i = next_helper;
-            next_helper += 1;
-            i
-        })
+    // #922: the module type section, accumulated across the whole translation. Every call site
+    // (`call.dyn`/`call.cap`/`call.import`) interns its `FuncType` here and stores the returned
+    // index; the import shapes intern into the same table at finalize (below), so a `call.import`'s
+    // sig dedups to its import's declared entry. Threaded like `taken` into each function's lowering.
+    // Built before `HelperBuilder` so `eh_destroy` can intern its destructor signature in-place.
+    let sig_types: RefCell<Vec<temen_ir::TypeEntry>> = RefCell::new(Vec::new());
+    // Single source of truth for synthesized helper indices and bodies (#2882): every `add` assigns
+    // the next function index and records its body in the exact same call, so the two orders can
+    // never drift apart (previously `errno_stub` and `localeconv` were swapped between passes).
+    struct HelperBuilder {
+        next_idx: u32,
+        bodies: Vec<temen_ir::Func>,
+    }
+    impl HelperBuilder {
+        fn add(&mut self, needed: bool, build: impl FnOnce() -> temen_ir::Func) -> Option<u32> {
+            needed.then(|| {
+                let idx = self.next_idx;
+                self.next_idx += 1;
+                self.bodies.push(build());
+                idx
+            })
+        }
+        fn take_slot(&mut self) -> u32 {
+            let idx = self.next_idx;
+            self.next_idx += 1;
+            idx
+        }
+    }
+    let mut hb = HelperBuilder {
+        next_idx: base + defined.len() as u32,
+        bodies: Vec::new(),
     };
     // The fixed low-window **reserves** stack up above the data stack in order — float scratch, then
     // the C++ EH region — each present only if needed. One cursor places both, so adding a reserve
@@ -917,52 +939,132 @@ fn translate_impl(
         reserve_top = b + serve::SERVE_STACK_SIZE;
         b
     });
+    let memcpy = hb.add(need_memcpy, synth_memcpy);
+    let utoa = hb.add(need_printf || need_snprintf, synth_utoa);
+    // `%s` needs a runtime strlen (synthesized alongside `utoa` for any `printf`); a direct
+    // `strlen` call also routes here — `need_strlen` covers both (see above).
+    let strlen = hb.add(need_strlen, synth_strlen);
+    let getenv = hb.add(need_getenv, || synth_getenv(scratch));
+    // The bignum float family: the formatters depend on the primitives' / `dtoa_digits`'s indices.
+    let big_zero = hb.add(need_dtoa, synth_big_zero);
+    let big_copy = hb.add(need_dtoa, synth_big_copy);
+    let big_cmp = hb.add(need_dtoa, synth_big_cmp);
+    let big_sub = hb.add(need_dtoa, synth_big_sub);
+    let big_mul = hb.add(need_dtoa, synth_big_mul_small);
+    let big_shl = hb.add(need_dtoa, synth_big_shl_bits);
+    let big_shr1 = hb.add(need_dtoa, synth_big_shr1);
+    let big_inc = hb.add(need_dtoa, synth_big_inc);
+    let big_divmod = hb.add(need_dtoa, synth_big_divmod10);
+    let big_iszero = hb.add(need_dtoa, synth_big_is_zero);
+    let dtoa_digits = hb.add(need_dtoa, || {
+        synth_dtoa_digits(
+            big_zero.unwrap(),
+            big_copy.unwrap(),
+            big_cmp.unwrap(),
+            big_sub.unwrap(),
+            big_mul.unwrap(),
+            big_shl.unwrap(),
+        )
+    });
+    let dtoa_sci = hb.add(need_dtoa, || synth_dtoa_sci(dtoa_digits.unwrap()));
+    let dtoa_gen = hb.add(need_dtoa, || synth_dtoa_gen(dtoa_digits.unwrap()));
+    let dtoa_fix = hb.add(need_dtoa, || {
+        synth_dtoa_fix_big(
+            big_zero.unwrap(),
+            big_mul.unwrap(),
+            big_shl.unwrap(),
+            big_shr1.unwrap(),
+            big_inc.unwrap(),
+            big_divmod.unwrap(),
+            big_iszero.unwrap(),
+        )
+    });
+    // Narrow-atomic CAS-loop helpers.
+    let atomic_rmw_narrow = hb.add(need_narrow_atomic, synth_atomic_rmw_narrow);
+    let atomic_cas_narrow = hb.add(need_narrow_atomic, synth_atomic_cas_narrow);
+    let memcmp = hb.add(need_memcmp, synth_memcmp);
+    let memchr = hb.add(need_memchr, synth_memchr);
+    let eh_destroy = hb.add(need_eh_destroy, || {
+        // #922: the destructor funcref's `(i64 dtor_sp, i64 this) -> ()` shape.
+        let dtor_sig = intern_sig(
+            &sig_types,
+            temen_ir::FuncType {
+                params: vec![ValType::I64, ValType::I64],
+                results: vec![],
+            },
+        );
+        synth_eh_destroy(dtor_sig)
+    });
+    let eh_unwind = hb.add(need_eh_unwind, synth_eh_unwind);
+    let udivmod128 = hb.add(need_idiv128, synth_udivmod128);
+    // The libc string / math / stub batch.
+    let strcmp = hb.add(need_strcmp, synth_strcmp);
+    let strncmp = hb.add(need_strncmp, synth_strncmp);
+    let strchr = hb.add(need_strchr, synth_strchr);
+    let strcpy = hb.add(need_strcpy, synth_strcpy);
+    let strspn = hb.add(need_strspn, synth_strspn);
+    let strcspn = hb.add(need_strcspn, synth_strcspn);
+    let strrchr = hb.add(need_strrchr, synth_strrchr);
+    let strpbrk = hb.add(need_strpbrk, synth_strpbrk);
+    let ldexp = hb.add(need_ldexp, synth_ldexp);
+    let pow_stub = hb.add(need_pow, || {
+        synth_trap_stub(vec![ValType::F64, ValType::F64], vec![ValType::F64])
+    });
+    let fmod = hb.add(need_fmod, synth_fmod);
+    let frexp = hb.add(need_frexp, synth_frexp);
+    let strtod_stub = hb.add(need_strtod, || {
+        // strtod(const char*, char**) -> double.
+        synth_trap_stub(vec![ValType::I64, ValType::I64], vec![ValType::F64])
+    });
+    let errno_stub = hb.add(need_errno, || {
+        // __errno_location(void) -> int*.
+        synth_trap_stub(vec![], vec![ValType::I64])
+    });
+    let localeconv = hb.add(need_localeconv, || {
+        // localeconv(void) -> struct lconv* — return the address of the synthesized C-locale struct.
+        let addr = locale_addr.expect("locale data built when need_localeconv");
+        synth_const_i64(vec![], addr as i64)
+    });
+    let time_zero = hb.add(need_time, || {
+        // time(time_t*) -> time_t — returns 0 (seed value is result-irrelevant; see synth_const_i64).
+        synth_const_i64(vec![ValType::I64], 0)
+    });
+    let snprintf_rt = hb.add(need_snprintf, || {
+        // Fail-closed trap for a non-constant-format snprintf (string.format) — takes no args → i32.
+        synth_trap_stub(vec![], vec![ValType::I32])
+    });
     let helpers = Helpers {
-        memcpy: take(need_memcpy),
-        utoa: take(need_printf || need_snprintf),
-        // `%s` needs a runtime strlen (synthesized alongside `utoa` for any `printf`); a direct
-        // `strlen` call also routes here — `need_strlen` covers both (see above).
-        strlen: take(need_strlen),
-        getenv: take(need_getenv),
-        big_zero: take(need_dtoa),
-        big_copy: take(need_dtoa),
-        big_cmp: take(need_dtoa),
-        big_sub: take(need_dtoa),
-        big_mul: take(need_dtoa),
-        big_shl: take(need_dtoa),
-        big_shr1: take(need_dtoa),
-        big_inc: take(need_dtoa),
-        big_divmod: take(need_dtoa),
-        big_iszero: take(need_dtoa),
-        dtoa_digits: take(need_dtoa),
-        dtoa_sci: take(need_dtoa),
-        dtoa_gen: take(need_dtoa),
-        dtoa_fix: take(need_dtoa),
-        atomic_rmw_narrow: take(need_narrow_atomic),
-        atomic_cas_narrow: take(need_narrow_atomic),
-        memcmp: take(need_memcmp),
-        memchr: take(need_memchr),
-        eh_destroy: take(need_eh_destroy),
-        eh_unwind: take(need_eh_unwind),
-        udivmod128: take(need_idiv128),
-        // The libc string batch — appended last; the matching `funcs.push` order below mirrors this.
-        strcmp: take(need_strcmp),
-        strncmp: take(need_strncmp),
-        strchr: take(need_strchr),
-        strcpy: take(need_strcpy),
-        strspn: take(need_strspn),
-        strcspn: take(need_strcspn),
-        strrchr: take(need_strrchr),
-        strpbrk: take(need_strpbrk),
-        ldexp: take(need_ldexp),
-        pow_stub: take(need_pow),
-        fmod: take(need_fmod),
-        frexp: take(need_frexp),
-        strtod_stub: take(need_strtod),
-        errno_stub: take(need_errno),
-        localeconv: take(need_localeconv),
-        time_zero: take(need_time),
-        snprintf_rt: take(need_snprintf),
+        memcpy,
+        utoa,
+        strlen,
+        getenv,
+        dtoa_sci,
+        dtoa_gen,
+        dtoa_fix,
+        atomic_rmw_narrow,
+        atomic_cas_narrow,
+        memcmp,
+        memchr,
+        eh_destroy,
+        eh_unwind,
+        udivmod128,
+        strcmp,
+        strncmp,
+        strchr,
+        strcpy,
+        strspn,
+        strcspn,
+        strrchr,
+        strpbrk,
+        ldexp,
+        pow_stub,
+        fmod,
+        frexp,
+        strtod_stub,
+        errno_stub,
+        localeconv,
+        time_zero,
+        snprintf_rt,
         float_scratch: float_scratch_base,
         ctype_b_loc: ctype.b_loc,
         ctype_tolower_loc: ctype.tolower_loc,
@@ -984,19 +1086,16 @@ fn translate_impl(
     let mut dispatch_map: HashMap<DispatchKey, u32> = HashMap::new();
     let mut dispatch_plans: Vec<(DispatchKey, u32)> = Vec::new();
     for key in dispatch_shapes {
-        let idx = take(true).expect("dispatcher index");
+        let idx = hb.take_slot();
         dispatch_map.insert(key.clone(), idx);
         dispatch_plans.push((key, idx));
     }
+    let next_helper = hb.next_idx;
+    let helper_bodies = hb.bodies;
     // The address-taken set the dispatcher arms draw from: funcrefs baked into global initializers
     // (function-pointer tables in data) now, plus every `RefFunc` the per-function translation
     // emits (recorded at the lowering itself).
     let taken: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
-    // #922: the module type section, accumulated across the whole translation. Every call site
-    // (`call.dyn`/`call.cap`/`call.import`) interns its `FuncType` here and stores the returned
-    // index; the import shapes intern into the same table at finalize (below), so a `call.import`'s
-    // sig dedups to its import's declared entry. Threaded like `taken` into each function's lowering.
-    let sig_types: RefCell<Vec<temen_ir::TypeEntry>> = RefCell::new(Vec::new());
     if !dispatch_plans.is_empty() {
         let mut t = taken.borrow_mut();
         for g in &m.global_vars {
@@ -1198,154 +1297,14 @@ fn translate_impl(
         );
         funcs.insert(0, start);
     }
-    // Append the synthesized helpers in index order (memcpy, utoa, …) — matching the
-    // indices assigned above.
-    if need_memcpy {
-        funcs.push(synth_memcpy());
-    }
-    if need_printf || need_snprintf {
-        funcs.push(synth_utoa());
-    }
-    if need_strlen {
-        funcs.push(synth_strlen());
-    }
-    if need_getenv {
-        funcs.push(synth_getenv(scratch));
-    }
-    if need_dtoa {
-        // The bignum float family, appended in `Helpers` order; the formatters are built against the
-        // primitives' / `dtoa_digits`'s indices (all interdependent).
-        funcs.push(synth_big_zero());
-        funcs.push(synth_big_copy());
-        funcs.push(synth_big_cmp());
-        funcs.push(synth_big_sub());
-        funcs.push(synth_big_mul_small());
-        funcs.push(synth_big_shl_bits());
-        funcs.push(synth_big_shr1());
-        funcs.push(synth_big_inc());
-        funcs.push(synth_big_divmod10());
-        funcs.push(synth_big_is_zero());
-        funcs.push(synth_dtoa_digits(
-            helpers.big_zero.unwrap(),
-            helpers.big_copy.unwrap(),
-            helpers.big_cmp.unwrap(),
-            helpers.big_sub.unwrap(),
-            helpers.big_mul.unwrap(),
-            helpers.big_shl.unwrap(),
-        ));
-        funcs.push(synth_dtoa_sci(helpers.dtoa_digits.unwrap()));
-        funcs.push(synth_dtoa_gen(helpers.dtoa_digits.unwrap()));
-        funcs.push(synth_dtoa_fix_big(
-            helpers.big_zero.unwrap(),
-            helpers.big_mul.unwrap(),
-            helpers.big_shl.unwrap(),
-            helpers.big_shr1.unwrap(),
-            helpers.big_inc.unwrap(),
-            helpers.big_divmod.unwrap(),
-            helpers.big_iszero.unwrap(),
-        ));
-    }
-    // Narrow-atomic CAS-loop helpers (appended after the bignum family — matches the `take` order so
-    // the recorded indices line up). Self-contained: they touch only the passed window addresses.
-    if need_narrow_atomic {
-        funcs.push(synth_atomic_rmw_narrow());
-        funcs.push(synth_atomic_cas_narrow());
-    }
-    // `__temen_memcmp` (after the atomics — matches the `take` order). Self-contained: it touches only
-    // the two passed window addresses.
-    if need_memcmp {
-        funcs.push(synth_memcmp());
-    }
-    if need_memchr {
-        funcs.push(synth_memchr());
-    }
-    // `__temen_eh_destroy` (after `__temen_memchr` — matches the `take` order). Self-contained: it reads
-    // only its arguments and indirect-calls the passed destructor funcref.
-    if need_eh_destroy {
-        // #922: the destructor funcref's `(i64 dtor_sp, i64 this) -> ()` shape.
-        let dtor_sig = intern_sig(
-            &sig_types,
-            temen_ir::FuncType {
-                params: vec![ValType::I64, ValType::I64],
-                results: vec![],
-            },
-        );
-        funcs.push(synth_eh_destroy(dtor_sig));
-    }
-    // `__temen_eh_unwind` (after `__temen_eh_destroy` — matches the `take` order). Self-contained: it
-    // touches only the EH region addressed off the passed `base` and the handler checkpoints.
-    if need_eh_unwind {
-        funcs.push(synth_eh_unwind());
-    }
-    // `__temen_udivmod128` (after `__temen_eh_unwind` — matches the `take` order). Self-contained: it
-    // touches no memory, only its four i64 operands.
-    if need_idiv128 {
-        funcs.push(synth_udivmod128());
-    }
-    // The libc string batch — appended last, mirroring the `take()` order in `Helpers` above.
-    if need_strcmp {
-        funcs.push(synth_strcmp());
-    }
-    if need_strncmp {
-        funcs.push(synth_strncmp());
-    }
-    if need_strchr {
-        funcs.push(synth_strchr());
-    }
-    if need_strcpy {
-        funcs.push(synth_strcpy());
-    }
-    if need_strspn {
-        funcs.push(synth_strspn());
-    }
-    if need_strcspn {
-        funcs.push(synth_strcspn());
-    }
-    if need_strrchr {
-        funcs.push(synth_strrchr());
-    }
-    if need_strpbrk {
-        funcs.push(synth_strpbrk());
-    }
-    if need_ldexp {
-        funcs.push(synth_ldexp());
-    }
-    if need_pow {
-        funcs.push(synth_trap_stub(
-            vec![ValType::F64, ValType::F64],
-            vec![ValType::F64],
-        ));
-    }
-    if need_fmod {
-        funcs.push(synth_fmod());
-    }
-    if need_frexp {
-        funcs.push(synth_frexp());
-    }
-    if need_strtod {
-        // strtod(const char*, char**) -> double.
-        funcs.push(synth_trap_stub(
-            vec![ValType::I64, ValType::I64],
-            vec![ValType::F64],
-        ));
-    }
-    if need_localeconv {
-        // localeconv(void) -> struct lconv* — return the address of the synthesized C-locale struct.
-        let addr = locale_addr.expect("locale data built when need_localeconv");
-        funcs.push(synth_const_i64(vec![], addr as i64));
-    }
-    if need_errno {
-        // __errno_location(void) -> int*.
-        funcs.push(synth_trap_stub(vec![], vec![ValType::I64]));
-    }
-    if need_time {
-        // time(time_t*) -> time_t — returns 0 (seed value is result-irrelevant; see synth_const_i64).
-        funcs.push(synth_const_i64(vec![ValType::I64], 0));
-    }
-    if need_snprintf {
-        // Fail-closed trap for a non-constant-format snprintf (string.format) — takes no args → i32.
-        funcs.push(synth_trap_stub(vec![], vec![ValType::I32]));
-    }
+    // Append the synthesized helpers built by `HelperBuilder` above — index and body order are
+    // coupled by construction (#2882).
+    debug_assert_eq!(
+        funcs.len() as u32 + helper_bodies.len() as u32 + dispatch_plans.len() as u32,
+        next_helper,
+        "helper body count drift"
+    );
+    funcs.extend(helper_bodies);
     // §varargs / old-C indirect drift (#802): the static dispatchers, appended after the helpers at
     // their pre-minted indices. Bodies are built HERE — after every function is translated — because
     // only now is the address-taken set complete (initializer funcrefs + every emitted `RefFunc`).
@@ -2700,6 +2659,22 @@ fn i128_pair(ty: &Type) -> Option<Vec<ValType>> {
         .then(|| vec![ValType::I64, ValType::I64])
 }
 
+/// Lane count `N` for a fixed-width `<N x i128>` vector (LLVM's SLP vectorizer packs scalar `i128`s
+/// into `<2 x i128>` to vectorize `trunc <2 x i128> to <2 x i64>/<2 x i32>` in 128-bit limb math),
+/// held lane-wise as `2 * N` `i64` scalars `[lo_0, hi_0, ...]` in `agg`.
+fn i128_vector_lanes(ty: &Type) -> Option<usize> {
+    match ty {
+        Type::VectorType {
+            element_type,
+            num_elements,
+            scalable: false,
+        } if matches!(element_type.as_ref(), Type::IntegerType { bits: 128 }) => {
+            Some(*num_elements)
+        }
+        _ => None,
+    }
+}
+
 /// The Temen **signature slots** of one LLVM parameter/argument type. An `i128` takes two `i64`
 /// slots `(lo, hi)` — the pair it is held as ([`i128_pair`]), and exactly the `(i64, i64)` coercion
 /// clang ≤21 applied itself on x86-64; LLVM 22's clang passes `__int128` params/returns as a bare
@@ -3715,6 +3690,13 @@ fn scan_func(f: &Function, types: &Types) -> Result<Scan, Error> {
                             Type::IntegerType { bits } if (65..=128).contains(bits)) =>
                     {
                         s.agg_layout.insert(id, vec![ValType::I64, ValType::I64]);
+                        ValType::I64
+                    }
+                    // `<N x i128>` (LLVM SLP packs scalar i128s before a vector `trunc`): held lane-wise
+                    // as `[lo_0, hi_0, ..., lo_{N-1}, hi_{N-1}]` in `agg_layout`.
+                    Err(_) if i128_vector_lanes(ty.as_ref()).is_some() => {
+                        let n = i128_vector_lanes(ty.as_ref()).unwrap();
+                        s.agg_layout.insert(id, vec![ValType::I64; n * 2]);
                         ValType::I64
                     }
                     // An `i256` result is held as a 4×`i64` limb vector — the tier-3 `lower_i256` idiom
@@ -5549,21 +5531,8 @@ struct Helpers {
     /// remainder (I14). Present only when the module has an i128 `udiv`/`sdiv`/`urem`/`srem`; signed
     /// div/rem reuse it (the lowering abs-es the operands and re-signs the result).
     udivmod128: Option<u32>,
-    /// The bignum float-formatter helper family (all of `%f`/`%e`/`%g`): the ten big-integer
-    /// primitives, the `dtoa_digits` engine, and the three formatters (`dtoa_sci`/`dtoa_gen`/
-    /// `dtoa_fix`). Indices are interdependent (`dtoa_digits` calls the primitives; the formatters
-    /// call `dtoa_digits` / the primitives), so they are appended as one block in this order.
-    big_zero: Option<u32>,
-    big_copy: Option<u32>,
-    big_cmp: Option<u32>,
-    big_sub: Option<u32>,
-    big_mul: Option<u32>,
-    big_shl: Option<u32>,
-    big_shr1: Option<u32>,
-    big_inc: Option<u32>,
-    big_divmod: Option<u32>,
-    big_iszero: Option<u32>,
-    dtoa_digits: Option<u32>,
+    /// The three bignum float formatters (`%e`/`%g`/`%f`), whose helper primitives and
+    /// `dtoa_digits` engine are wired up inline inside `HelperBuilder`.
     dtoa_sci: Option<u32>,
     /// `__temen_dtoa_gen(bits, prec, width, flags, scratch) -> i64` — the `%g`/`%G` formatter.
     dtoa_gen: Option<u32>,
@@ -12900,6 +12869,29 @@ fn lower_vm_builtin(
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
+        // #2497 — `int __vm_fiber_notify(int post_handle)` registers (or clears with `-1`) a
+        // `cap_id::POST` doorbell signalled whenever any parked guest fiber wakes.
+        "__vm_fiber_notify" => {
+            let post_h = ctx.operand_i32(vm_arg(c, 0)?)?;
+            let sig = temen_ir::FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            };
+            let r = ctx.cap_self_call(temen_ir::self_op::FIBER_NOTIFY, sig, vec![post_h], 1)[0];
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
+        // #2497 — `int64_t __vm_fiber_ready_pop(void)` pops one deduplicated `WakeReady` guest
+        // fiber handle, or returns `-1` when empty.
+        "__vm_fiber_ready_pop" => {
+            let sig = temen_ir::FuncType {
+                params: vec![],
+                results: vec![ValType::I64],
+            };
+            let r = ctx.cap_self_call(temen_ir::self_op::FIBER_READY_POP, sig, vec![], 1)[0];
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
         // #2961 — `int __vm_serve_grant(const char *descriptor)`: the grant-record handle that names
         // this module's served interface `descriptor` (its `__temen_iface__<name>`) as a live offer
         // its serve loop answers, `GRANT_SERVE_LIVE_TAG | export`. Decided here, so the source never
@@ -17944,6 +17936,16 @@ impl<'a> BlockCtx<'a> {
 
     /// Fold a constant expression operand ([`const_reloc`]), as a relocation in a link unit.
     fn const_reloc(&self, c: &Constant) -> Result<CVal, Error> {
+        // #2308: keep a bare function pointer (through ptrtoint/inttoptr/bitcast) symbolic even
+        // in whole-module mode so `const_at` emits `Inst::RefFunc` instead of a hardcoded
+        // `i64.const` index — then `synth_manifest_start` / `synth_manifest_child_start` shift it
+        // cleanly when inserting `_start` at index 0.
+        if let Some(name) = func_leaf(c, self.name2idx) {
+            return Ok(CVal {
+                base: Some(CBase::Func(name)),
+                off: 0,
+            });
+        }
         let link = self.link.map(|l| &l.extern_data);
         const_reloc(c, self.globals, self.name2idx, self.types, link)
     }
@@ -19133,51 +19135,20 @@ fn i128_icmp(
     bin32(ctx, BinOp::Or, hi_strict, lo_and)
 }
 
-/// Emit an inline unsigned 64×64→64 **high-half multiply** (`umulhi`) via the 32×32 schoolbook
-/// expansion: with `a = ah·2³² + al`, `b = bh·2³² + bl`, the high word of `a·b` is
-/// `ah·bh + (al·bh)>>32 + (ah·bl)>>32 + cross>>32` where `cross = (al·bl)>>32 + (al·bh & lo) + (ah·bl & lo)`.
-/// The engine has no scalar high-multiply primitive, so the i128 mulhi idiom lowers to this. Returns the
-/// block-local index holding the high 64 bits of `a*b`.
-fn emit_umulhi(ctx: &mut BlockCtx, a: ValIdx, b: ValIdx) -> ValIdx {
-    let mask = ctx.const_i64(0xFFFF_FFFF);
-    let sh = ctx.const_i64(32);
-    fn ibin(ctx: &mut BlockCtx, op: BinOp, a: ValIdx, b: ValIdx) -> ValIdx {
-        ctx.push(Inst::IntBin {
-            ty: IntTy::I64,
-            op,
+/// Emit an unsigned 64×64→128 widening multiply via `Inst::WideMul` (`#3528`), returning
+/// `(lo, hi)` block-local value indices.
+fn emit_mul_wide_u(ctx: &mut BlockCtx, a: ValIdx, b: ValIdx) -> (ValIdx, ValIdx) {
+    let rs = ctx.push_multi(
+        Inst::WideMul {
+            signed: false,
             a,
             b,
-        })
-    }
-    let al = ibin(ctx, BinOp::And, a, mask);
-    let ah = ibin(ctx, BinOp::ShrU, a, sh);
-    let bl = ibin(ctx, BinOp::And, b, mask);
-    let bh = ibin(ctx, BinOp::ShrU, b, sh);
-    let ll = ibin(ctx, BinOp::Mul, al, bl);
-    let lh = ibin(ctx, BinOp::Mul, al, bh);
-    let hl = ibin(ctx, BinOp::Mul, ah, bl);
-    let hh = ibin(ctx, BinOp::Mul, ah, bh);
-    // cross = (ll >> 32) + (lh & lo) + (hl & lo) — bounded by 3·(2³²−1) < 2³⁴, so it cannot overflow i64.
-    let ll_hi = ibin(ctx, BinOp::ShrU, ll, sh);
-    let lh_lo = ibin(ctx, BinOp::And, lh, mask);
-    let hl_lo = ibin(ctx, BinOp::And, hl, mask);
-    let c1 = ibin(ctx, BinOp::Add, ll_hi, lh_lo);
-    let cross = ibin(ctx, BinOp::Add, c1, hl_lo);
-    // hi = hh + (lh >> 32) + (hl >> 32) + (cross >> 32)
-    let lh_hi = ibin(ctx, BinOp::ShrU, lh, sh);
-    let hl_hi = ibin(ctx, BinOp::ShrU, hl, sh);
-    let cross_hi = ibin(ctx, BinOp::ShrU, cross, sh);
-    let s1 = ibin(ctx, BinOp::Add, hh, lh_hi);
-    let s2 = ibin(ctx, BinOp::Add, s1, hl_hi);
-    ibin(ctx, BinOp::Add, s2, cross_hi)
+        },
+        2,
+    );
+    (rs[0], rs[1])
 }
 
-/// I14 tier 2 — recognize the i128 **widening-multiply** idiom and lower it without ever materializing a
-/// 128-bit value. `-O2` clang emits `zext i64 → mul i128 → lshr 64 → trunc i64` for `(u128)a*b >> 64`
-/// (a 64×64→128 mulhi; the low half is a plain `mul i64`). Each i128 SSA value is tracked symbolically
-/// ([`I128Sym`]); a concrete i64 op is emitted only at the `trunc` — the source for a `zext`'s low half,
-/// `mul` for a product's low half, an inline [`emit_umulhi`] for its high half. Any i128 use outside this
-/// idiom fails closed (`Unsupported`) — never a miscompile. `Ok(true)` ⇒ handled an i128 idiom op.
 /// Which double-word shift to lower.
 #[derive(Clone, Copy)]
 enum I128ShiftKind {
@@ -19275,16 +19246,214 @@ fn i128_shift(
     Ok(true)
 }
 
+/// Read a `<N x i128>` operand as `N` `(lo, hi)` `i64` value pairs (stored flat as `2 * N` scalars
+/// in `ctx.agg`, matching the `agg_layout` registered in `Scan`).
+fn i128_vec_parts(
+    ctx: &mut BlockCtx,
+    op: &Operand,
+    n: usize,
+) -> Result<Vec<(ValIdx, ValIdx)>, Error> {
+    match op {
+        Operand::LocalOperand { name, .. } => {
+            let vid = *ctx
+                .s
+                .name2id
+                .get(name)
+                .ok_or_else(|| Error::Unsupported(format!("unresolved local {name:?}")))?;
+            let flat = ctx.agg.get(&vid).ok_or_else(|| {
+                Error::Unsupported(format!("<{n} x i128> value {vid} not available in block"))
+            })?;
+            if flat.len() != n * 2 {
+                return unsup(format!(
+                    "<{n} x i128> value {vid} has {} parts (expected {})",
+                    flat.len(),
+                    n * 2
+                ));
+            }
+            Ok(flat.chunks_exact(2).map(|c| (c[0], c[1])).collect())
+        }
+        Operand::ConstantOperand(c) => match c.as_ref() {
+            Constant::Vector(elems) if elems.len() == n => {
+                let mut out = Vec::with_capacity(n);
+                for e in elems {
+                    let (lo, hi) = match e.as_ref() {
+                        Constant::Int { bits: 128, value } => (
+                            ctx.const_i64(*value as u64 as i64),
+                            ctx.const_i64((*value >> 64) as u64 as i64),
+                        ),
+                        Constant::Undef(_) | Constant::Poison(_) => {
+                            let z = ctx.const_i64(0);
+                            (z, z)
+                        }
+                        other => {
+                            return unsup(format!(
+                                "unsupported <{n} x i128> lane constant {other:?}"
+                            ))
+                        }
+                    };
+                    out.push((lo, hi));
+                }
+                Ok(out)
+            }
+            Constant::AggregateZero(_) | Constant::Undef(_) | Constant::Poison(_) => {
+                let z = ctx.const_i64(0);
+                Ok(vec![(z, z); n])
+            }
+            other => unsup(format!("unsupported <{n} x i128> constant {other:?}")),
+        },
+        Operand::MetadataOperand => unsup("metadata <N x i128> operand"),
+    }
+}
+
+/// Bind a `<N x i128>` destination to its `N` `(lo, hi)` `i64` pairs in `ctx.agg`.
+fn set_i128_vec(ctx: &mut BlockCtx, dest: &Name, lanes: &[(ValIdx, ValIdx)]) {
+    if let Some(&vid) = ctx.s.name2id.get(dest) {
+        let mut flat = Vec::with_capacity(lanes.len() * 2);
+        for &(lo, hi) in lanes {
+            flat.push(lo);
+            flat.push(hi);
+        }
+        ctx.agg.insert(vid, flat);
+    }
+}
+
 /// I14 tier 3 — general i128 legalization: every i128 SSA value is a materialized `(lo, hi)` i64 pair
 /// (the unified `agg`-pair representation, shared with `load i128` / `icmp i128`), and each i128 op
 /// lowers to 64-bit ops over the parts. Covers `zext`/`sext`/`trunc`, `and`/`or`/`xor`, `add`/`sub`
-/// (carry/borrow chains), `mul` (the schoolbook 64×64 expansion), and double-word `shl`/`lshr`/`ashr`.
-/// Cross-block i128 values (no `agg` entry in the new block), i128 call args/results, and wide/negative
-/// i128 constants fail closed — never a miscompile. `Ok(true)` ⇒ handled an i128 op.
+/// (carry/borrow chains), `mul` (the schoolbook 64×64 expansion), double-word `shl`/`lshr`/`ashr`,
+/// and SLP-packed `<N x i128>` vectors (`insertelement`/`extractelement`/`shufflevector`/`trunc`/
+/// `zext`/`sext`/`freeze`). Cross-block i128 values without `agg_layout` fail closed — never a
+/// miscompile. `Ok(true)` ⇒ handled an i128 op.
 fn lower_i128(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<bool, Error> {
     use Instruction as I;
     let is_i128 = |o: &Operand| int_bits(o.get_type(types).as_ref()) == Some(128);
     match instr {
+        // `<N x i128>` vector pack/unpack/truncate (LLVM SLP vectorizes consecutive `trunc i128`
+        // lanes in 128-bit crypto limb math into `insertelement <2 x i128>` + `trunc <2 x i128>`).
+        I::InsertElement(ie) if i128_vector_lanes(ie.vector.get_type(types).as_ref()).is_some() => {
+            let n = i128_vector_lanes(ie.vector.get_type(types).as_ref()).unwrap();
+            let k = const_int(&ie.index).ok_or_else(|| {
+                Error::Unsupported("<N x i128> insertelement: dynamic lane".into())
+            })? as usize;
+            if k >= n {
+                return unsup("<N x i128> insertelement: lane out of range");
+            }
+            let mut lanes = i128_vec_parts(ctx, &ie.vector, n)?;
+            lanes[k] = i128_parts(ctx, &ie.element)?;
+            set_i128_vec(ctx, &ie.dest, &lanes);
+            Ok(true)
+        }
+        I::ExtractElement(ee)
+            if i128_vector_lanes(ee.vector.get_type(types).as_ref()).is_some() =>
+        {
+            let n = i128_vector_lanes(ee.vector.get_type(types).as_ref()).unwrap();
+            let k = const_int(&ee.index).ok_or_else(|| {
+                Error::Unsupported("<N x i128> extractelement: dynamic lane".into())
+            })? as usize;
+            if k >= n {
+                return unsup("<N x i128> extractelement: lane out of range");
+            }
+            let lanes = i128_vec_parts(ctx, &ee.vector, n)?;
+            set_i128(ctx, &ee.dest, lanes[k].0, lanes[k].1);
+            Ok(true)
+        }
+        I::ShuffleVector(sv)
+            if i128_vector_lanes(sv.operand0.get_type(types).as_ref()).is_some() =>
+        {
+            let n = i128_vector_lanes(sv.operand0.get_type(types).as_ref()).unwrap();
+            let a = i128_vec_parts(ctx, &sv.operand0, n)?;
+            let b = i128_vec_parts(ctx, &sv.operand1, n)?;
+            let mask = extract_shuffle_mask(sv.mask.as_ref())?;
+            let mut out = Vec::with_capacity(mask.len());
+            for &mr in &mask {
+                let idx = if mr < 0 { 0 } else { mr as usize };
+                out.push(if idx < n {
+                    a[idx]
+                } else if idx < 2 * n {
+                    b[idx - n]
+                } else {
+                    a[0]
+                });
+            }
+            set_i128_vec(ctx, &sv.dest, &out);
+            Ok(true)
+        }
+        I::Trunc(x) if i128_vector_lanes(x.operand.get_type(types).as_ref()).is_some() => {
+            let n = i128_vector_lanes(x.operand.get_type(types).as_ref()).unwrap();
+            let to_bits = vec_int_lane_bits(x.to_type.as_ref()).ok_or_else(|| {
+                Error::Unsupported("<N x i128> trunc to non-integer vector".into())
+            })?;
+            let lanes = i128_vec_parts(ctx, &x.operand, n)?;
+            let mut out = Vec::with_capacity(n);
+            for (lo, _hi) in lanes {
+                out.push(if to_bits == 64 {
+                    lo
+                } else {
+                    emit_trunc(ctx, lo, 64, to_bits)
+                });
+            }
+            vec_implode(ctx, &x.dest, &out, x.to_type.as_ref(), types)?;
+            Ok(true)
+        }
+        I::ZExt(x) if i128_vector_lanes(x.to_type.as_ref()).is_some() => {
+            let n = i128_vector_lanes(x.to_type.as_ref()).unwrap();
+            let from_ty = x.operand.get_type(types);
+            let (lanes_in, from_bits) = if i1_vector_lanes(from_ty.as_ref()).is_some() {
+                (mask_operand(ctx, &x.operand, n)?, 1)
+            } else {
+                let fb = vec_int_lane_bits(from_ty.as_ref()).ok_or_else(|| {
+                    Error::Unsupported("zext to <N x i128> from non-integer vector".into())
+                })?;
+                (vec_explode(ctx, &x.operand, types, false)?, fb)
+            };
+            let zero = ctx.const_i64(0);
+            let out: Vec<(ValIdx, ValIdx)> = lanes_in
+                .into_iter()
+                .map(|v| {
+                    let lo = if from_bits == 64 {
+                        v
+                    } else {
+                        emit_ext(ctx, v, from_bits, 64, false)
+                    };
+                    (lo, zero)
+                })
+                .collect();
+            set_i128_vec(ctx, &x.dest, &out);
+            Ok(true)
+        }
+        I::SExt(x) if i128_vector_lanes(x.to_type.as_ref()).is_some() => {
+            let n = i128_vector_lanes(x.to_type.as_ref()).unwrap();
+            let from_ty = x.operand.get_type(types);
+            let (lanes_in, from_bits) = if i1_vector_lanes(from_ty.as_ref()).is_some() {
+                (mask_operand(ctx, &x.operand, n)?, 1)
+            } else {
+                let fb = vec_int_lane_bits(from_ty.as_ref()).ok_or_else(|| {
+                    Error::Unsupported("sext to <N x i128> from non-integer vector".into())
+                })?;
+                (vec_explode(ctx, &x.operand, types, false)?, fb)
+            };
+            let c63 = ctx.const_i64(63);
+            let out: Vec<(ValIdx, ValIdx)> = lanes_in
+                .into_iter()
+                .map(|v| {
+                    let lo = if from_bits == 64 {
+                        v
+                    } else {
+                        emit_ext(ctx, v, from_bits, 64, true)
+                    };
+                    let hi = i64bin(ctx, BinOp::ShrS, lo, c63);
+                    (lo, hi)
+                })
+                .collect();
+            set_i128_vec(ctx, &x.dest, &out);
+            Ok(true)
+        }
+        I::Freeze(x) if i128_vector_lanes(x.operand.get_type(types).as_ref()).is_some() => {
+            let n = i128_vector_lanes(x.operand.get_type(types).as_ref()).unwrap();
+            let lanes = i128_vec_parts(ctx, &x.operand, n)?;
+            set_i128_vec(ctx, &x.dest, &lanes);
+            Ok(true)
+        }
         // `llvm.bswap.i128` (SHA-512's 128-bit length counter, #2146): each half byte-swapped,
         // and the halves exchanged.
         I::Call(c) if callee_name(c).as_deref() == Some("llvm.bswap.i128") => {
@@ -19392,34 +19561,45 @@ fn lower_i128(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
         I::Xor(x) if is_i128(&x.operand0) => {
             i128_bitwise(ctx, &x.operand0, &x.operand1, &x.dest, BinOp::Xor)
         }
-        // add: lo = alo + blo; hi = ahi + bhi + carry, where carry = (lo <u alo).
+        // add: `(alo, ahi) + (blo, bhi)` via native `i64.add128` (#3528).
         I::Add(x) if is_i128(&x.operand0) => {
             let (alo, ahi) = i128_parts(ctx, &x.operand0)?;
             let (blo, bhi) = i128_parts(ctx, &x.operand1)?;
-            let lo = i64bin(ctx, BinOp::Add, alo, blo);
-            let carry = i64cmp_ext(ctx, CmpOp::LtU, lo, alo);
-            let hi0 = i64bin(ctx, BinOp::Add, ahi, bhi);
-            let hi = i64bin(ctx, BinOp::Add, hi0, carry);
-            set_i128(ctx, &x.dest, lo, hi);
+            let rs = ctx.push_multi(
+                Inst::WideAddSub {
+                    sub: false,
+                    a_lo: alo,
+                    a_hi: ahi,
+                    b_lo: blo,
+                    b_hi: bhi,
+                },
+                2,
+            );
+            set_i128(ctx, &x.dest, rs[0], rs[1]);
             Ok(true)
         }
-        // sub: lo = alo - blo; hi = ahi - bhi - borrow, where borrow = (alo <u blo).
+        // sub: `(alo, ahi) - (blo, bhi)` via native `i64.sub128` (#3528).
         I::Sub(x) if is_i128(&x.operand0) => {
             let (alo, ahi) = i128_parts(ctx, &x.operand0)?;
             let (blo, bhi) = i128_parts(ctx, &x.operand1)?;
-            let lo = i64bin(ctx, BinOp::Sub, alo, blo);
-            let borrow = i64cmp_ext(ctx, CmpOp::LtU, alo, blo);
-            let hi0 = i64bin(ctx, BinOp::Sub, ahi, bhi);
-            let hi = i64bin(ctx, BinOp::Sub, hi0, borrow);
-            set_i128(ctx, &x.dest, lo, hi);
+            let rs = ctx.push_multi(
+                Inst::WideAddSub {
+                    sub: true,
+                    a_lo: alo,
+                    a_hi: ahi,
+                    b_lo: blo,
+                    b_hi: bhi,
+                },
+                2,
+            );
+            set_i128(ctx, &x.dest, rs[0], rs[1]);
             Ok(true)
         }
-        // mul: lo = alo·blo; hi = umulhi(alo,blo) + alo·bhi + ahi·blo (mod 2⁶⁴).
+        // mul: `(lo, mh) = i64.mul_wide_u(alo, blo); hi = mh + alo·bhi + ahi·blo (mod 2⁶⁴)` (#3528).
         I::Mul(x) if is_i128(&x.operand0) => {
             let (alo, ahi) = i128_parts(ctx, &x.operand0)?;
             let (blo, bhi) = i128_parts(ctx, &x.operand1)?;
-            let lo = i64bin(ctx, BinOp::Mul, alo, blo);
-            let mh = emit_umulhi(ctx, alo, blo);
+            let (lo, mh) = emit_mul_wide_u(ctx, alo, blo);
             let ab = i64bin(ctx, BinOp::Mul, alo, bhi);
             let cd = i64bin(ctx, BinOp::Mul, ahi, blo);
             let t = i64bin(ctx, BinOp::Add, mh, ab);
@@ -19537,18 +19717,12 @@ fn lower_i256(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
         I::Mul(x) if is_i256(&x.operand0) => {
             let a = i256_parts(ctx, &x.operand0)?;
             let b = i256_parts(ctx, &x.operand1)?;
-            let p00l = i64bin(ctx, BinOp::Mul, a[0], b[0]);
-            let p00h = emit_umulhi(ctx, a[0], b[0]);
-            let p01l = i64bin(ctx, BinOp::Mul, a[0], b[1]);
-            let p01h = emit_umulhi(ctx, a[0], b[1]);
-            let p10l = i64bin(ctx, BinOp::Mul, a[1], b[0]);
-            let p10h = emit_umulhi(ctx, a[1], b[0]);
-            let p02l = i64bin(ctx, BinOp::Mul, a[0], b[2]);
-            let p02h = emit_umulhi(ctx, a[0], b[2]);
-            let p11l = i64bin(ctx, BinOp::Mul, a[1], b[1]);
-            let p11h = emit_umulhi(ctx, a[1], b[1]);
-            let p20l = i64bin(ctx, BinOp::Mul, a[2], b[0]);
-            let p20h = emit_umulhi(ctx, a[2], b[0]);
+            let (p00l, p00h) = emit_mul_wide_u(ctx, a[0], b[0]);
+            let (p01l, p01h) = emit_mul_wide_u(ctx, a[0], b[1]);
+            let (p10l, p10h) = emit_mul_wide_u(ctx, a[1], b[0]);
+            let (p02l, p02h) = emit_mul_wide_u(ctx, a[0], b[2]);
+            let (p11l, p11h) = emit_mul_wide_u(ctx, a[1], b[1]);
+            let (p20l, p20h) = emit_mul_wide_u(ctx, a[2], b[0]);
             let p03l = i64bin(ctx, BinOp::Mul, a[0], b[3]);
             let p12l = i64bin(ctx, BinOp::Mul, a[1], b[2]);
             let p21l = i64bin(ctx, BinOp::Mul, a[2], b[1]);

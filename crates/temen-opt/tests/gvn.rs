@@ -433,3 +433,89 @@ fn randomized_branchy_dags_preserve_behavior() {
         "expected the optimizer to fire on many DAGs, only {fired}"
     );
 }
+
+#[test]
+fn diamond_join_redundant_wide_mul_and_wide_add_sub_eliminated_3543() {
+    // b0(c, a, b): compute WideMul(a, b) and WideAddSub(a, b, a, b); branch on c to b1/b2 -> b3.
+    // b3(x, y): recompute WideMul(y, x) and WideAddSub(y, x, x, y) (commuted).
+    // GVN must prove congruence across the diamond and thread both results, eliminating duplicates.
+    let mut f = Func::new(
+        vec![ValType::I32, ValType::I64, ValType::I64],
+        vec![ValType::I64],
+    );
+    let t0 = f.br_if(0, 1, &[1, 2], 2, &[1, 2]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I64, ValType::I64],
+        &[
+            Inst::WideMul {
+                signed: true,
+                a: 1,
+                b: 2,
+            }, // v3, v4
+            Inst::WideAddSub {
+                sub: false,
+                a_lo: 3,
+                a_hi: 4,
+                b_lo: 1,
+                b_hi: 2,
+            }, // v5, v6
+        ],
+        t0,
+    );
+    let t1 = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[], t1);
+    let t2 = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[], t2);
+    let t3 = f.ret(&[6]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[
+            Inst::WideMul {
+                signed: true,
+                a: 1,
+                b: 0,
+            }, // v2, v3 (commuted congruent)
+            Inst::WideAddSub {
+                sub: false,
+                a_lo: 0,
+                a_hi: 1,
+                b_lo: 2,
+                b_hi: 3,
+            }, // v4, v5 (commuted congruent)
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Xor,
+                a: 4,
+                b: 5,
+            }, // v6
+        ],
+        t3,
+    );
+    let m = module(f);
+    assert_eq!(count(&m, |i| matches!(i, Inst::WideMul { .. })), 2);
+    assert_eq!(count(&m, |i| matches!(i, Inst::WideAddSub { .. })), 2);
+    let opt = check_equiv(
+        &m,
+        &[
+            vec![Value::I32(0), Value::I64(i64::MIN), Value::I64(-1)],
+            vec![Value::I32(1), Value::I64(i64::MAX), Value::I64(19)],
+            vec![
+                Value::I32(1),
+                Value::I64(-7),
+                Value::I64(0x1234_5678_9abc_def0),
+            ],
+        ],
+    );
+    assert_eq!(
+        count(&opt, |i| matches!(i, Inst::WideMul { .. })),
+        1,
+        "join WideMul recomputation must be eliminated by GVN"
+    );
+    assert_eq!(
+        count(&opt, |i| matches!(i, Inst::WideAddSub { .. })),
+        1,
+        "join WideAddSub recomputation must be eliminated by GVN"
+    );
+}

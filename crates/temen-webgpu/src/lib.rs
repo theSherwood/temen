@@ -31,6 +31,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(feature = "cap")]
 use std::sync::atomic::AtomicU64 as CapAtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+#[cfg(feature = "cap")]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 
 use temen_gpu::command::*;
@@ -39,9 +41,11 @@ use temen_gpu::{errno, Backend, Fault, Id, Readback, SurfaceInfo};
 #[cfg(feature = "cap")]
 use temen_gpu::{op, tex_op};
 #[cfg(feature = "cap")]
-use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem};
+use temen_kernel::{
+    CapOutcome, ContextId, DomainControl, DomainId, GuestMem, WaitKey, WaitableId, WakeReason,
+};
 #[cfg(feature = "cap")]
-use temen_runtime::{CapHandler, CapResult};
+use temen_runtime::{CapHandler, CapResult, OpParks};
 
 /// Resource and work ceilings enforced on every host (`#2330` B, `#2839`).
 pub use temen_gpu::GpuLimits;
@@ -164,6 +168,129 @@ pub struct WebGpuHub {
     inner: Arc<HubInner>,
 }
 
+/// Distinct waitable namespace for `temen-webgpu` parking readback waits (`#2838`, disjoint from
+/// `temen-posix`'s `1 << 48`, `StdPowerbox`'s `1 << 50`, and `temen-runtime`'s `1 << 62`).
+#[cfg(feature = "cap")]
+static NEXT_WEBGPU_WAITABLE: CapAtomicU64 = CapAtomicU64::new(1u64 << 51);
+
+#[cfg(feature = "cap")]
+struct ReadbackWait {
+    waitable: WaitableId,
+    key: WaitKey,
+    ctl: Mutex<Option<DomainControl>>,
+}
+
+#[cfg(feature = "cap")]
+impl ReadbackWait {
+    fn new() -> Self {
+        let waitable = WaitableId(NEXT_WEBGPU_WAITABLE.fetch_add(1, Ordering::Relaxed));
+        ReadbackWait {
+            waitable,
+            key: WaitKey::Object(waitable),
+            ctl: Mutex::new(None),
+        }
+    }
+
+    fn set_ctl(&self, ctl: DomainControl) {
+        *self.ctl.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctl);
+    }
+
+    fn notify_all(&self) {
+        let ctl = self.ctl.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(ctl) = ctl {
+            ctl.notify_object_all(self.waitable, WakeReason::Ready);
+        }
+    }
+}
+
+#[cfg(feature = "cap")]
+struct PollerState {
+    device: Option<wgpu::Device>,
+    pokes: u64,
+    shutdown: bool,
+}
+
+/// Lazy single background thread per [`WebGpuHub`] that calls `wgpu::Device::poll(Maintain::Wait)`
+/// only while at least one guest context is parked on `op::WAIT` (`#2838`). Never holds `WgpuCap`'s
+/// mutex while polling, sleeps on a `Condvar` when idle, and joins cleanly on hub drop.
+#[cfg(feature = "cap")]
+struct DevicePoller {
+    shared: Arc<(Mutex<PollerState>, Condvar)>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(feature = "cap")]
+impl Default for DevicePoller {
+    fn default() -> Self {
+        DevicePoller {
+            shared: Arc::new((
+                Mutex::new(PollerState {
+                    device: None,
+                    pokes: 0,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            thread: Mutex::new(None),
+        }
+    }
+}
+
+#[cfg(feature = "cap")]
+impl DevicePoller {
+    fn poke(&self, device: wgpu::Device) {
+        {
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.device = Some(device);
+            st.pokes = st.pokes.wrapping_add(1);
+            self.shared.1.notify_one();
+        }
+        let mut handle = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if handle.is_none() {
+            let shared = Arc::clone(&self.shared);
+            if let Ok(jh) = std::thread::Builder::new()
+                .name("temen-wgpu-poll".into())
+                .spawn(move || {
+                    let mut seen = 0u64;
+                    loop {
+                        let dev = {
+                            let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while !st.shutdown && st.pokes == seen {
+                                st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if st.shutdown {
+                                break;
+                            }
+                            seen = st.pokes;
+                            st.device.clone()
+                        };
+                        if let Some(dev) = dev {
+                            let _ = dev.poll(wgpu::Maintain::Wait);
+                        }
+                    }
+                })
+            {
+                *handle = Some(jh);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cap")]
+impl Drop for DevicePoller {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.device = None;
+            self.shared.1.notify_all();
+        }
+        if let Some(jh) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = jh.join();
+        }
+    }
+}
+
 struct HubInner {
     /// Optional window handle used to select a presentation-compatible adapter on first open.
     preferred_window: Option<Arc<dyn WindowHandle>>,
@@ -178,6 +305,9 @@ struct HubInner {
     staged: Mutex<HashMap<(u64, u64), Arc<ExportedTexture>>>,
     #[cfg(feature = "cap")]
     next_ticket: CapAtomicU64,
+    /// Lazy background poller driving `map_async` completion callbacks for `op::WAIT` (`#2838`).
+    #[cfg(feature = "cap")]
+    poller: DevicePoller,
 }
 
 impl Default for HubInner {
@@ -191,6 +321,8 @@ impl Default for HubInner {
             staged: Mutex::new(HashMap::new()),
             #[cfg(feature = "cap")]
             next_ticket: CapAtomicU64::new(1),
+            #[cfg(feature = "cap")]
+            poller: DevicePoller::default(),
         }
     }
 }
@@ -349,15 +481,147 @@ impl WebGpuHub {
     /// device (for direct `CapRouter` wiring or `temen_run::webgpu::webgpu_cap`).
     #[cfg(feature = "cap")]
     pub fn cap_handler(&self, surface: Surface) -> Arc<dyn CapHandler> {
-        Arc::new(WgpuCap(Mutex::new(temen_gpu::Gpu::with_limits(
-            Wgpu::new_in_hub(self.clone(), surface),
-            self.inner.limits,
-        ))))
+        Arc::new(WgpuCap {
+            gpu: Mutex::new(temen_gpu::Gpu::with_limits(
+                Wgpu::new_in_hub(self.clone(), surface),
+                self.inner.limits,
+            )),
+            ctls: Mutex::new(HashMap::new()),
+            default_ctl: Mutex::new(None),
+            active_waits: Mutex::new(HashMap::new()),
+        })
     }
 }
 
 #[cfg(feature = "cap")]
-struct WgpuCap(Mutex<temen_gpu::Gpu<Wgpu>>);
+struct WgpuCap {
+    gpu: Mutex<temen_gpu::Gpu<Wgpu>>,
+    ctls: Mutex<HashMap<DomainId, DomainControl>>,
+    default_ctl: Mutex<Option<DomainControl>>,
+    /// Active `op::WAIT` keys mapped to `(domain, readback_state_atomic)` so `still_waiting` and
+    /// `has_in_flight_for_domain` never touch `self.gpu` (`#2838`).
+    active_waits: Mutex<HashMap<WaitKey, (DomainId, Arc<AtomicU8>)>>,
+}
+
+#[cfg(feature = "cap")]
+impl WgpuCap {
+    fn ctl_for(&self, domain: DomainId) -> Option<DomainControl> {
+        if let Some(c) = self
+            .ctls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&domain)
+            .cloned()
+        {
+            return Some(c);
+        }
+        self.default_ctl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn wait_readback(&self, domain: DomainId, args: &[i64]) -> CapOutcome {
+        let raw_buf = args.first().copied().unwrap_or(-1);
+        if !(0..=u32::MAX as i64).contains(&raw_buf) {
+            return CapOutcome::Ready(vec![errno::EINVAL]);
+        }
+        let buf = raw_buf as Id;
+        let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = gpu.backend.pending.iter().position(|p| p.buffer == buf) else {
+            return CapOutcome::Ready(vec![errno::ENOENT]);
+        };
+        if let Some(Ok(d)) = &gpu.backend.device {
+            let _ = d.device.poll(wgpu::Maintain::Poll);
+        }
+        let state_now = gpu.backend.pending[i].state.load(Ordering::Acquire);
+        if state_now == 1 {
+            let key = gpu.backend.pending[i].wait.key;
+            self.active_waits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            return CapOutcome::Ready(vec![0]);
+        }
+        if state_now != 0 {
+            let p = gpu.backend.pending.remove(i);
+            self.active_waits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&p.wait.key);
+            gpu.backend
+                .error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(|| format!("the readback of buffer {buf} failed"));
+            gpu.session.complete_readback(buf);
+            return CapOutcome::Ready(vec![errno::ENOENT]);
+        }
+        // Still pending (`state == 0`): park if a `DomainControl` is bound, otherwise fall back
+        // to blocking `Maintain::Wait` (standalone non-runtime `call`).
+        let key = gpu.backend.pending[i].wait.key;
+        let state_arc = Arc::clone(&gpu.backend.pending[i].state);
+        if let Some(ctl) = self.ctl_for(domain) {
+            gpu.backend.pending[i].wait.set_ctl(ctl);
+            self.active_waits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, (domain, Arc::clone(&state_arc)));
+            let post = state_arc.load(Ordering::Acquire);
+            if post == 1 {
+                self.active_waits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                return CapOutcome::Ready(vec![0]);
+            }
+            if post != 0 {
+                let p = gpu.backend.pending.remove(i);
+                self.active_waits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&p.wait.key);
+                gpu.backend
+                    .error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(|| format!("the readback of buffer {buf} failed"));
+                gpu.session.complete_readback(buf);
+                return CapOutcome::Ready(vec![errno::ENOENT]);
+            }
+            let dev_and_hub = gpu
+                .backend
+                .device
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|d| (d.device.clone(), Arc::clone(&gpu.backend.hub.inner)));
+            drop(gpu);
+            if let Some((dev, hub)) = dev_and_hub {
+                hub.poller.poke(dev);
+            }
+            return CapOutcome::Park {
+                key,
+                deadline: None,
+                interruptible: true,
+            };
+        }
+        let dev = gpu
+            .backend
+            .device
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|d| d.device.clone());
+        drop(gpu);
+        if let Some(dev) = dev {
+            let _ = dev.poll(wgpu::Maintain::Wait);
+        }
+        if state_arc.load(Ordering::Acquire) == 1 {
+            CapOutcome::Ready(vec![0])
+        } else {
+            CapOutcome::Ready(vec![errno::ENOENT])
+        }
+    }
+}
 
 #[cfg(feature = "cap")]
 struct GpuTextureCap(Arc<ExportedTexture>);
@@ -424,18 +688,21 @@ impl CapHandler for GpuTextureCap {
 impl CapHandler for WgpuCap {
     fn call(
         &self,
-        _domain: DomainId,
+        domain: DomainId,
         _ctx: ContextId,
         _handle: i32,
         _type_id: u32,
-        op: u32,
+        op_code: u32,
         args: &[i64],
         mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
-        let mut gpu = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if op_code == op::WAIT {
+            return self.wait_readback(domain, args);
+        }
+        let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         let r = match mem {
-            Some(m) => gpu.call(op, args, Some(&mut Window(m))),
-            None => gpu.call(op, args, None),
+            Some(m) => gpu.call(op_code, args, Some(&mut Window(m))),
+            None => gpu.call(op_code, args, None),
         };
         CapOutcome::Ready(vec![r])
     }
@@ -450,8 +717,11 @@ impl CapHandler for WgpuCap {
         args: &[i64],
         mem: Option<&dyn GuestMem>,
     ) -> CapResult {
+        if op_code == op::WAIT {
+            return CapResult::Kernel(self.wait_readback(domain, args));
+        }
         let a = |i: usize| args.get(i).copied().unwrap_or(0);
-        let mut gpu = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         match op_code {
             op::EXPORT_TEXTURE => {
                 let raw_id = a(0);
@@ -552,6 +822,43 @@ impl CapHandler for WgpuCap {
                 CapResult::ready1(r)
             }
         }
+    }
+
+    fn bind_control(&self, domain: DomainId, ctl: DomainControl) {
+        self.ctls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(domain, ctl.clone());
+        let mut def = self.default_ctl.lock().unwrap_or_else(|e| e.into_inner());
+        if def.is_none() {
+            *def = Some(ctl);
+        }
+    }
+
+    fn still_waiting(&self, key: WaitKey) -> bool {
+        let waits = self.active_waits.lock().unwrap_or_else(|e| e.into_inner());
+        match waits.get(&key) {
+            Some((_, state)) => state.load(Ordering::Acquire) == 0,
+            None => true,
+        }
+    }
+
+    fn has_in_flight_for_domain(&self, domain: DomainId) -> bool {
+        let mut waits = self.active_waits.lock().unwrap_or_else(|e| e.into_inner());
+        waits.retain(|_, (_, state)| state.load(Ordering::Acquire) == 0);
+        waits.values().any(|(d, _)| *d == domain)
+    }
+
+    fn handler_parks(&self, _handle: i32, _type_id: u32) -> OpParks {
+        OpParks::OnHost
+    }
+
+    fn cap_op_parks(&self, _type_id: u32, op_code: u32) -> Option<OpParks> {
+        Some(if op_code == op::WAIT {
+            OpParks::OnHost
+        } else {
+            OpParks::Never
+        })
     }
 }
 
@@ -777,6 +1084,8 @@ struct Pending {
     buffer: Id,
     staging: wgpu::Buffer,
     state: Arc<AtomicU8>,
+    #[cfg(feature = "cap")]
+    wait: Arc<ReadbackWait>,
 }
 
 /// The [`Backend`] over wgpu, bound to a [`Surface`]. [`webgpu_cap`] grants one to each guest. A
@@ -1423,15 +1732,33 @@ impl Wgpu {
                 d.queue.submit(Some(e.finish()));
                 let state = Arc::new(AtomicU8::new(0));
                 let s = Arc::clone(&state);
+                #[cfg(feature = "cap")]
+                let wait = Arc::new(ReadbackWait::new());
+                #[cfg(feature = "cap")]
+                let w_cb = Arc::clone(&wait);
                 staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
                     s.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release);
+                    #[cfg(feature = "cap")]
+                    w_cb.notify_all();
                 });
-                // A newer readback of the same buffer replaces an older one not yet read.
-                self.pending.retain(|p| p.buffer != *buffer);
+                // A newer readback of the same buffer replaces an older one not yet read; wake any
+                // waiter parked on the superseded entry so it re-executes against the new state.
+                self.pending.retain(|p| {
+                    if p.buffer == *buffer {
+                        p.state.store(2, Ordering::Release);
+                        #[cfg(feature = "cap")]
+                        p.wait.notify_all();
+                        false
+                    } else {
+                        true
+                    }
+                });
                 self.pending.push(Pending {
                     buffer: *buffer,
                     staging,
                     state,
+                    #[cfg(feature = "cap")]
+                    wait,
                 });
             }
             Command::Present { texture, view } => {
@@ -1454,7 +1781,16 @@ impl Wgpu {
                     Obj::ImportedTexture(_) => {}
                     _ => {}
                 }
-                self.pending.retain(|p| p.buffer != *id);
+                self.pending.retain(|p| {
+                    if p.buffer == *id {
+                        p.state.store(2, Ordering::Release);
+                        #[cfg(feature = "cap")]
+                        p.wait.notify_all();
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
             c => panic!("{} on the queue", c.name()),
         }

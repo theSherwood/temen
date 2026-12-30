@@ -15,10 +15,16 @@ pub mod foreign_mem {
         temen_mem::wasm_foreign::register_slots(slot0)
     }
 
-    /// A fresh foreign memory id, for `registerForeign` in `web/foreign-mem.js`.
+    /// A fresh (or recycled) foreign memory id, for `registerForeign` in `web/foreign-mem.js`.
     #[no_mangle]
     pub extern "C" fn temen_foreign_next_id() -> u32 {
         temen_mem::wasm_foreign::next_id()
+    }
+
+    /// Return a retired foreign memory id to the cross-agent free list (`#2651` Part 2).
+    #[no_mangle]
+    pub extern "C" fn temen_foreign_recycle_id(id: u32) {
+        temen_mem::wasm_foreign::recycle_id(id);
     }
 
     /// Mint a window memory in this agent (#1286, #1414 5d) through the audited
