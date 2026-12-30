@@ -229,6 +229,12 @@ export function emittedTier(ex, memory, x) {
   const spillOff = ex.temen_wasmjit_spill_sp_off();
   const faultOff = ex.temen_wasmjit_fault_off();
   const tlsOff = ex.temen_wasmjit_tls_off();
+  const freezeStateOff = ex.temen_wasmjit_freeze_state_off ? ex.temen_wasmjit_freeze_state_off() : -1;
+  const freezeCurOff = ex.temen_wasmjit_freeze_cur_off ? ex.temen_wasmjit_freeze_cur_off() : -1;
+  const freezeEndOff = ex.temen_wasmjit_freeze_end_off ? ex.temen_wasmjit_freeze_end_off() : -1;
+  const FREEZE_BUF_BYTES = 65536;
+  let ownedFreezeBuf = 0;
+  let lastFreezeBase = 0;
   // #1068: cache the DataView over `memory.buffer` (invalidated automatically if non-shared memory
   // grows and replaces its ArrayBuffer) to avoid 3 DataView allocations on every cross-tier bounce.
   let dvCache = null;
@@ -308,11 +314,42 @@ export function emittedTier(ex, memory, x) {
   // event's entry resets it (`armEnv`); `0` — no `env.trap` — is a native wasm trap (`nativeTrap`).
   let lastTrap = 0;
   const recordTrap = (code) => { lastTrap = code; };
+  const armFreeze = () => {
+    if (freezeStateOff < 0 || freezeCurOff < 0 || freezeEndOff < 0) return false;
+    let base = 0;
+    let bytes = 0;
+    if (x.freezeBuf) {
+      [base, bytes] = x.freezeBuf();
+    } else {
+      if (ownedFreezeBuf === 0) ownedFreezeBuf = Number(ex.temen_alloc(FREEZE_BUF_BYTES));
+      base = ownedFreezeBuf;
+      bytes = FREEZE_BUF_BYTES;
+    }
+    if (!base || bytes === 0) return false;
+    lastFreezeBase = base;
+    const dv = dvOf();
+    dv.setInt32(envCell + freezeStateOff, 1 /* FREEZE_STATE_UNWINDING */, true);
+    dv.setUint32(envCell + freezeCurOff, base >>> 0, true);
+    dv.setUint32(envCell + freezeEndOff, (base + bytes) >>> 0, true);
+    resetFuelArmed();
+    return true;
+  };
+  const takeFreezeBytes = () => {
+    if (freezeStateOff < 0 || !lastFreezeBase) return null;
+    const dv = dvOf();
+    if (dv.getInt32(envCell + freezeStateOff, true) !== 1) return null;
+    const cur = dv.getUint32(envCell + freezeCurOff, true);
+    dv.setInt32(envCell + freezeStateOff, 0, true);
+    const len = cur > lastFreezeBase ? cur - lastFreezeBase : 0;
+    return len > 0 ? { base: lastFreezeBase, len, foreign: Boolean(x.freezeBuf) } : null;
+  };
   // The `env.trap` every instance made here imports. Emitted code calls it with `OUT_OF_FUEL` when
-  // its fuel runs out, and runs on if the counter was refilled.
+  // its fuel runs out, and runs on if the counter was refilled — or unwinds cooperatively if a
+  // freeze is pending (#3547).
   const trap = (x.refillFuel || x.fuelOut)
     ? (code) => {
       if (code !== 11 /* temen_ir::trap_code::OUT_OF_FUEL */) return recordTrap(code);
+      if (x.freezeRequested?.() === 1 && armFreeze()) return;
       const more = refillOnTrap();
       if (more === undefined || more < 0n) return recordTrap(code);
       armFuelExact(more);
@@ -325,6 +362,7 @@ export function emittedTier(ex, memory, x) {
     lastWin = null;
     const dv = dvOf();
     dv.setBigInt64(envCell, fuelActive ? fuelArmed : (1n << 61n), true);
+    if (freezeStateOff >= 0) dv.setInt32(envCell + freezeStateOff, 0, true);
     if (spillBase) {
       dv.setUint32(envCell + spillOff, spillBase, true);
       dv.setUint32(envCell + spillOff + 4, spillBase + spillBytes, true);
@@ -621,7 +659,7 @@ export function emittedTier(ex, memory, x) {
     memory, imports, register, mappedGlobals, fuelGlobals, pagestateGlobals, envCell: baseEnvCell,
     getEnvCell: () => envCell,
     setEnvCell: (c) => { envCell = c; },
-    armEnv, saveTls, bounce,
+    armEnv, saveTls, bounce, armFreeze, takeFreezeBytes,
     afterBounce, callInterp, trap, recordTrap, trapOf, unitFor, unitForSync, syncTable, syncTableSync,
     needsSyncTable: () => x.tableGen() !== syncedGen,
     armFuel, armFuelExact, commitFuel, resetFuelArmed, resetFuelSpent, takeFuelSpent, refillOnTrap,
@@ -632,6 +670,10 @@ export function emittedTier(ex, memory, x) {
       register(exports);
     },
     free: () => {
+      if (ownedFreezeBuf !== 0) {
+        ex.temen_dealloc(ownedFreezeBuf, FREEZE_BUF_BYTES);
+        ownedFreezeBuf = 0;
+      }
       if (!placed) ex.temen_dealloc(baseEnvCell, envBytes);
     },
   };
@@ -788,6 +830,10 @@ export function windowTier(ex, memory, windowMemory, x) {
     winPtr: () => h.base,
     spillBytes: () => spillBytes,
     spillPtr: () => spillAt,
+    freezeBuf: () => {
+      const eb = ex.temen_wasmjit_env_bytes();
+      return h.spillBytes > 0 ? [spillAt, h.spillBytes] : [env + eb, h.stride - eb];
+    },
   });
   const setProgram = (exports) => {
     slotCache.clear();
@@ -927,6 +973,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     },
     tls: () => ex.temen_coop_tls(),
     setTls: (v) => ex.temen_coop_set_tls(v),
+    freezeRequested: () => (ex.temen_coop_freeze_requested ? ex.temen_coop_freeze_requested() : 0),
   };
   let engine = session?.host;
   const engineTier = () => {
@@ -987,6 +1034,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
   const leafTrap = (tier) => (suspendsLeaves && !session)
     ? new WebAssembly.Suspending((code) => {
       if (code !== 11 /* temen_ir::trap_code::OUT_OF_FUEL */) return tier.recordTrap(code);
+      if (ex.temen_coop_freeze_requested?.() === 1 && tier.armFreeze()) return;
       const more = tier.refillOnTrap(leafSliceCap);
       if (more === undefined) return tier.recordTrap(code);
       const afterSlice = () => {
@@ -1225,6 +1273,19 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     }
     return p;
   };
+  const deliverFreeze = (tier) => {
+    const fz = tier.takeFreezeBytes();
+    if (!fz) return false;
+    if (!fz.foreign) {
+      ex.temen_coop_deliver_freeze(fz.base, fz.len);
+      return true;
+    }
+    const tmp = Number(ex.temen_alloc(fz.len));
+    new Uint8Array(memory.buffer, tmp, fz.len).set(new Uint8Array(tier.memory.buffer, fz.base, fz.len));
+    ex.temen_coop_deliver_freeze(tmp, fz.len);
+    ex.temen_dealloc(tmp, fz.len);
+    return true;
+  };
   // Resolves to `true` when the embedder stopped the run at one of the leaf's budget checkpoints.
   const settle = async (task, tier, go, rtypes = null) => {
     const parks = new Promise((r) => { parked = r; });
@@ -1250,7 +1311,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       tier.saveTls();
       const work = tier.takeFuelSpent();
       if (work > 0n) ex.temen_coop_set_emitted_work(work);
-      deliver(end.ret, rtypes);
+      if (!deliverFreeze(tier)) deliver(end.ret, rtypes);
     }
     return false;
   };
@@ -1480,7 +1541,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         // #2474: the work the call did, for the run's tier-up profile.
         const work = tier.takeFuelSpent();
         if (work > 0n) ex.temen_coop_set_emitted_work(work);
-        deliver(ret, rtypes);
+        if (!deliverFreeze(tier)) deliver(ret, rtypes);
       } catch (e) {
         tier.commitFuel();
         tier.saveTls();

@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**337 exports** in 39 families — 307 referenced from JS, 30 referenced by nothing, 71 behind a `cfg`.
+**342 exports** in 39 families — 312 referenced from JS, 30 referenced by nothing, 71 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -12,7 +12,7 @@
 | `bash` | 7 | 7 | 0 |
 | `callprof` | 4 | 4 | 4 |
 | `compat` | 1 | 1 | 0 |
-| `coop` | 92 | 86 | 0 |
+| `coop` | 94 | 88 | 0 |
 | `dap` | 8 | 8 | 0 |
 | `dealloc` | 1 | 1 | 0 |
 | `durable` | 4 | 4 | 0 |
@@ -42,7 +42,7 @@
 | `stdout` | 2 | 2 | 0 |
 | `trap` | 2 | 2 | 0 |
 | `warm` | 5 | 5 | 0 |
-| `wasmjit` | 12 | 12 | 0 |
+| `wasmjit` | 15 | 15 | 0 |
 | `webgpu` | 1 | 1 | 1 |
 | `x2` | 40 | 40 | 40 |
 
@@ -110,9 +110,11 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_deliver`
 - `temen_coop_deliver_cap`
 - `temen_coop_deliver_fault_addr`
+- `temen_coop_deliver_freeze`
 - `temen_coop_deliver_jit`
 - `temen_coop_deliver_jit_trap`
 - `temen_coop_deliver_trap`
+- `temen_coop_freeze_requested`
 - `temen_coop_fs_image`
 - `temen_coop_fs_ptr`
 - `temen_coop_fuel_draw`
@@ -451,6 +453,9 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_wasmjit_compile_full`
 - `temen_wasmjit_env_bytes`
 - `temen_wasmjit_fault_off`
+- `temen_wasmjit_freeze_cur_off`
+- `temen_wasmjit_freeze_end_off`
+- `temen_wasmjit_freeze_state_off`
 - `temen_wasmjit_init_window`
 - `temen_wasmjit_len`
 - `temen_wasmjit_ptr`

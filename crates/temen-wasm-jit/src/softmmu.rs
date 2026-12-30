@@ -31,6 +31,8 @@ pub const SOFTMMU_PTE_READ: u32 = 1;
 pub const SOFTMMU_PTE_WRITE: u32 = 2;
 /// PTE read+write permission bits.
 pub const SOFTMMU_PTE_RW: u32 = SOFTMMU_PTE_READ | SOFTMMU_PTE_WRITE;
+/// PTE dirty bit (`#3547`, bit 2 = `4`), set lazily on the first write to a clean page.
+pub const SOFTMMU_PTE_DIRTY: u32 = 4;
 /// Default 64 KiB PTE physical-frame base mask.
 pub const SOFTMMU_PTE_ADDR_MASK: u32 = 0xFFFF_0000;
 
@@ -99,6 +101,7 @@ pub(crate) struct SoftMmuPool {
     base_widx: u32,
     pub page_log2: u8,
     pub assume_aligned: bool,
+    pub shared: bool,
     ti_fault: u32,
     ti_load_split: u32,
     ti_store_split: u32,
@@ -126,6 +129,7 @@ impl SoftMmuPool {
         base_widx: u32,
         page_log2: u8,
         assume_aligned: bool,
+        shared: bool,
     ) -> Self {
         debug_assert!((12..=16).contains(&page_log2));
         let ti_fault = intern_type(types, (vec![0x7f, 0x7e], vec![]));
@@ -141,6 +145,7 @@ impl SoftMmuPool {
             base_widx,
             page_log2,
             assume_aligned,
+            shared,
             ti_fault,
             ti_load_split,
             ti_store_split,
@@ -213,7 +218,7 @@ impl SoftMmuPool {
         let fault = self.fault();
         let w = self.push_helper(
             self.ti_store_split,
-            emit_softmmu_store_split_body(self.page_log2, fault),
+            emit_softmmu_store_split_body(self.page_log2, fault, self.shared),
         );
         self.store_split_slot = Some(w);
         w
@@ -226,7 +231,7 @@ impl SoftMmuPool {
         let fault = self.fault();
         let w = self.push_helper(
             self.ti_memfill,
-            emit_softmmu_memfill_body(self.page_log2, fault),
+            emit_softmmu_memfill_body(self.page_log2, fault, self.shared),
         );
         self.memfill_slot = Some(w);
         w
@@ -239,7 +244,7 @@ impl SoftMmuPool {
         let fault = self.fault();
         let w = self.push_helper(
             self.ti_memcopy,
-            emit_softmmu_memcopy_body(self.page_log2, fault),
+            emit_softmmu_memcopy_body(self.page_log2, fault, self.shared),
         );
         self.memcopy_slot = Some(w);
         w
@@ -309,6 +314,7 @@ impl SoftMmuPool {
             store_split,
             fault,
             aligned,
+            self.shared,
         );
         let w = self.push_helper(ti, body);
         self.scalar_st[slot] = Some(w);
@@ -555,6 +561,164 @@ pub(crate) fn emit_softmmu_paddr(cx: &FnCtx, code: &mut Vec<u8>, helpers: &SoftM
     code.push(OP_LOCAL_GET);
     uleb(code, cx.off_l as u64);
     code.push(0x72); // i32.or
+}
+
+/// Lazily set [`SOFTMMU_PTE_DIRTY`] on the PTE for `cx.ea32_l` (`#3547`).
+///
+/// Cold-guarded by `(cx.pte_l & SOFTMMU_PTE_DIRTY) == 0` so already-dirty pages incur zero memory
+/// stores. Uses `i32.atomic.rmw.or` when `helpers.shared` is true (parallel workers) and a plain
+/// `i32.store` on single-threaded linear memory.
+pub(crate) fn emit_softmmu_mark_dirty_inline(
+    cx: &FnCtx,
+    code: &mut Vec<u8>,
+    helpers: &SoftMmuPool,
+) {
+    code.push(OP_LOCAL_GET);
+    uleb(code, cx.pte_l as u64);
+    code.push(OP_I32_CONST);
+    sleb32(code, SOFTMMU_PTE_DIRTY as i32);
+    code.push(0x71); // i32.and
+    code.push(0x45); // i32.eqz
+    code.push(OP_IF);
+    code.push(BLOCKTYPE_VOID);
+    code.push(OP_LOCAL_GET);
+    uleb(code, cx.ea32_l as u64);
+    code.push(OP_I32_CONST);
+    sleb32(code, helpers.page_log2 as i32);
+    code.push(0x76); // i32.shr_u
+    code.push(OP_I32_CONST);
+    sleb32(code, 2);
+    code.push(0x74); // i32.shl
+    code.push(OP_LOCAL_GET);
+    uleb(code, cx.table_l as u64);
+    code.push(0x6a); // i32.add -> pte_addr
+    if helpers.shared {
+        code.push(OP_I32_CONST);
+        sleb32(code, SOFTMMU_PTE_DIRTY as i32);
+        code.extend_from_slice(&[0xfe, 0x33, 0x02, 0x00]); // i32.atomic.rmw.or align=4 offset=0
+        code.push(0x1a); // drop
+    } else {
+        code.push(OP_LOCAL_GET);
+        uleb(code, cx.pte_l as u64);
+        code.push(OP_I32_CONST);
+        sleb32(code, SOFTMMU_PTE_DIRTY as i32);
+        code.push(0x72); // i32.or
+        code.extend_from_slice(&[0x36, 0x02, 0x00]); // i32.store align=4 offset=0
+    }
+    code.push(OP_END);
+}
+
+/// Emit `if (pte & SOFTMMU_PTE_DIRTY) == 0 { mark_dirty(pte_addr) }` inside a standalone SoftMMU
+/// helper where `emit_pte_addr` pushes `pte_addr: i32` and `pte_local` holds the loaded PTE.
+fn emit_helper_mark_pte_dirty(
+    body: &mut Vec<u8>,
+    pte_local: u32,
+    shared: bool,
+    mut emit_pte_addr: impl FnMut(&mut Vec<u8>),
+) {
+    push_u32_local_get(body, pte_local);
+    push_i32_const(body, SOFTMMU_PTE_DIRTY as i32);
+    body.push(0x71); // i32.and
+    body.push(0x45); // i32.eqz
+    body.push(OP_IF);
+    body.push(BLOCKTYPE_VOID);
+    emit_pte_addr(body);
+    if shared {
+        push_i32_const(body, SOFTMMU_PTE_DIRTY as i32);
+        body.extend_from_slice(&[0xfe, 0x33, 0x02, 0x00]); // i32.atomic.rmw.or align=4 offset=0
+        body.push(0x1a); // drop
+    } else {
+        push_u32_local_get(body, pte_local);
+        push_i32_const(body, SOFTMMU_PTE_DIRTY as i32);
+        body.push(0x72); // i32.or
+        body.extend_from_slice(&[0x36, 0x02, 0x00]); // i32.store align=4 offset=0
+    }
+    body.push(OP_END);
+}
+
+/// Emit a dirty-bit marking loop over `[addr_local, addr_local + len_local)` in `memfill`/`memcopy`
+/// after all fault checks have succeeded (preserving fault-before-mutation semantics, `#2677`).
+#[allow(clippy::too_many_arguments)]
+fn emit_helper_mark_span_dirty(
+    body: &mut Vec<u8>,
+    pt_local: u32,
+    addr_local: u32,
+    len_local: u32,
+    pg_local: u32,
+    last_pg_local: u32,
+    page_log2: u8,
+    shared: bool,
+) {
+    // pg = (addr as i32) >>> page_log2
+    push_u32_local_get(body, addr_local);
+    body.push(0xa7);
+    push_i32_const(body, page_log2 as i32);
+    body.push(0x76);
+    push_u32_local_set(body, pg_local);
+    // last_pg = ((addr + len - 1) as i32) >>> page_log2
+    push_u32_local_get(body, addr_local);
+    push_u32_local_get(body, len_local);
+    body.push(0x7c);
+    body.push(OP_I64_CONST);
+    sleb64(body, 1);
+    body.push(0x7d);
+    body.push(0xa7);
+    push_i32_const(body, page_log2 as i32);
+    body.push(0x76);
+    push_u32_local_set(body, last_pg_local);
+
+    body.push(OP_BLOCK);
+    body.push(BLOCKTYPE_VOID);
+    body.push(OP_LOOP);
+    body.push(BLOCKTYPE_VOID);
+    push_u32_local_get(body, pg_local);
+    push_u32_local_get(body, last_pg_local);
+    body.push(0x4b); // pg > last_pg
+    body.push(OP_BR_IF);
+    uleb(body, 1);
+
+    // Load PTE; if (pte & SOFTMMU_PTE_DIRTY) == 0, set SOFTMMU_PTE_DIRTY.
+    push_u32_local_get(body, pt_local);
+    push_u32_local_get(body, pg_local);
+    push_i32_const(body, 2);
+    body.push(0x74);
+    body.push(0x6a);
+    body.extend_from_slice(&[0x28, 0x02, 0x00]); // i32.load
+    push_i32_const(body, SOFTMMU_PTE_DIRTY as i32);
+    body.push(0x71);
+    body.push(0x45); // (pte & DIRTY) == 0
+    body.push(OP_IF);
+    body.push(BLOCKTYPE_VOID);
+    push_u32_local_get(body, pt_local);
+    push_u32_local_get(body, pg_local);
+    push_i32_const(body, 2);
+    body.push(0x74);
+    body.push(0x6a);
+    if shared {
+        push_i32_const(body, SOFTMMU_PTE_DIRTY as i32);
+        body.extend_from_slice(&[0xfe, 0x33, 0x02, 0x00]); // i32.atomic.rmw.or
+        body.push(0x1a);
+    } else {
+        push_u32_local_get(body, pt_local);
+        push_u32_local_get(body, pg_local);
+        push_i32_const(body, 2);
+        body.push(0x74);
+        body.push(0x6a);
+        body.extend_from_slice(&[0x28, 0x02, 0x00]);
+        push_i32_const(body, SOFTMMU_PTE_DIRTY as i32);
+        body.push(0x72);
+        body.extend_from_slice(&[0x36, 0x02, 0x00]); // i32.store
+    }
+    body.push(OP_END);
+
+    push_u32_local_get(body, pg_local);
+    push_i32_const(body, 1);
+    body.push(0x6a);
+    push_u32_local_set(body, pg_local);
+    body.push(OP_BR);
+    uleb(body, 0);
+    body.push(OP_END);
+    body.push(OP_END);
 }
 
 /// Compute `ea = addr + offset` when `offset != 0`, trapping via the caller's fault block with
@@ -807,6 +971,7 @@ fn emit_softmmu_scalar_store_body(
     store_split_widx: u32,
     fault_widx: u32,
     aligned: bool,
+    shared: bool,
 ) -> Vec<u8> {
     let page_size = 1u64 << page_log2;
     let page_mask = (page_size - 1) as i32;
@@ -889,6 +1054,21 @@ fn emit_softmmu_scalar_store_body(
         body.push(OP_END);
         push_u32_local_get(&mut body, OFF);
     }
+
+    // Mark PTE dirty lazily on first write to a clean page (#3547).
+    // Stack currently holds `off: i32`; stash in OFF around the cold dirty check.
+    push_u32_local_set(&mut body, OFF);
+    emit_helper_mark_pte_dirty(&mut body, PTE, shared, |b| {
+        push_u32_local_get(b, EA32);
+        push_i32_const(b, page_log2 as i32);
+        b.push(0x76); // i32.shr_u
+        push_i32_const(b, 2);
+        b.push(0x74); // i32.shl
+        b.push(OP_GLOBAL_GET);
+        uleb(b, PAGESTATE_GLOBAL_IDX as u64);
+        b.push(0x6a); // i32.add
+    });
+    push_u32_local_get(&mut body, OFF);
 
     push_u32_local_get(&mut body, PTE);
     push_i32_const(&mut body, addr_mask);
@@ -1014,6 +1194,7 @@ pub(crate) fn emit_softmmu_v128_store(
 ) {
     emit_softmmu_translate_prefix(cx, code, addr_local, offset, 16, false, true, helpers);
     if provably_aligned || helpers.assume_aligned {
+        emit_softmmu_mark_dirty_inline(cx, code, helpers);
         emit_softmmu_paddr(cx, code, helpers);
         code.push(OP_LOCAL_GET);
         uleb(code, val_local as u64);
@@ -1061,6 +1242,7 @@ pub(crate) fn emit_softmmu_v128_store(
     code.push(OP_CALL);
     uleb(code, store_split as u64);
     code.push(OP_ELSE);
+    emit_softmmu_mark_dirty_inline(cx, code, helpers);
     emit_softmmu_paddr(cx, code, helpers);
     code.push(OP_LOCAL_GET);
     uleb(code, val_local as u64);
@@ -1278,13 +1460,13 @@ fn emit_softmmu_load_split_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
 }
 
 /// Emit `$softmmu_store_split(env: i32, ea: i64, val: i64, width: i32) -> ()`.
-fn emit_softmmu_store_split_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
+fn emit_softmmu_store_split_body(page_log2: u8, fault_widx: u32, shared: bool) -> Vec<u8> {
     let page_size = 1i32 << page_log2;
     let page_mask = page_size - 1;
     let addr_mask = softmmu_pte_addr_mask(page_log2) as i32;
     // Params: 0 = env(i32), 1 = ea(i64), 2 = val(i64), 3 = width(i32)
-    // Locals: 1 × i64 (4: va_limit), 8 × i32 (5: pt_base, 6: ea32, 7: off, 8: first_n,
-    //         9: p0, 10: p1, 11: i, 12: vpn)
+    // Locals: 1 × i64 (4: va_limit), 10 × i32 (5: pt_base, 6: ea32, 7: off, 8: first_n,
+    //         9: p0, 10: p1, 11: i, 12: vpn, 13: pte0_raw, 14: pte1_raw)
     const ENV: u32 = 0;
     const EA: u32 = 1;
     const VAL: u32 = 2;
@@ -1298,12 +1480,14 @@ fn emit_softmmu_store_split_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
     const P1: u32 = 10;
     const I: u32 = 11;
     const VPN: u32 = 12;
+    const PTE0_RAW: u32 = 13;
+    const PTE1_RAW: u32 = 14;
 
     let mut body = Vec::new();
     uleb(&mut body, 2);
     uleb(&mut body, 1);
     body.push(0x7e); // i64
-    uleb(&mut body, 8);
+    uleb(&mut body, 10);
     body.push(0x7f); // i32
 
     body.push(OP_BLOCK);
@@ -1356,13 +1540,13 @@ fn emit_softmmu_store_split_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
     body.push(0x74);
     body.push(0x6a);
     body.extend_from_slice(&[0x28, 0x02, 0x00]);
-    push_u32_local_tee(&mut body, P0);
+    push_u32_local_tee(&mut body, PTE0_RAW);
     push_i32_const(&mut body, SOFTMMU_PTE_WRITE as i32);
     body.push(0x71);
     body.push(0x45);
     body.push(OP_BR_IF);
     uleb(&mut body, 0);
-    push_u32_local_get(&mut body, P0);
+    push_u32_local_get(&mut body, PTE0_RAW);
     push_i32_const(&mut body, addr_mask);
     body.push(0x71);
     push_u32_local_set(&mut body, P0);
@@ -1381,16 +1565,40 @@ fn emit_softmmu_store_split_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
     body.push(0x74);
     body.push(0x6a);
     body.extend_from_slice(&[0x28, 0x02, 0x00]);
-    push_u32_local_tee(&mut body, P1);
+    push_u32_local_tee(&mut body, PTE1_RAW);
     push_i32_const(&mut body, SOFTMMU_PTE_WRITE as i32);
     body.push(0x71);
     body.push(0x45);
     body.push(OP_BR_IF);
     uleb(&mut body, 1); // $fault
-    push_u32_local_get(&mut body, P1);
+    push_u32_local_get(&mut body, PTE1_RAW);
     push_i32_const(&mut body, addr_mask);
     body.push(0x71);
     push_u32_local_set(&mut body, P1);
+    body.push(OP_END);
+
+    // Both pages validated: mark p0 (and p1 when crossing) dirty before storing bytes (#3547).
+    emit_helper_mark_pte_dirty(&mut body, PTE0_RAW, shared, |b| {
+        push_u32_local_get(b, PT);
+        push_u32_local_get(b, VPN);
+        push_i32_const(b, 2);
+        b.push(0x74);
+        b.push(0x6a);
+    });
+    push_u32_local_get(&mut body, WIDTH);
+    push_u32_local_get(&mut body, FIRST_N);
+    body.push(0x4b);
+    body.push(OP_IF);
+    body.push(BLOCKTYPE_VOID);
+    emit_helper_mark_pte_dirty(&mut body, PTE1_RAW, shared, |b| {
+        push_u32_local_get(b, PT);
+        push_u32_local_get(b, VPN);
+        push_i32_const(b, 1);
+        b.push(0x6a);
+        push_i32_const(b, 2);
+        b.push(0x74);
+        b.push(0x6a);
+    });
     body.push(OP_END);
 
     // Store width little-endian bytes.
@@ -1454,7 +1662,7 @@ fn emit_softmmu_store_split_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
 ///
 /// Validates bounds + write permission on every touched 64 KiB page before mutating any byte, then
 /// fills up to 64 KiB per iteration using native wasm `memory.fill`.
-fn emit_softmmu_memfill_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
+fn emit_softmmu_memfill_body(page_log2: u8, fault_widx: u32, shared: bool) -> Vec<u8> {
     let page_size = 1i32 << page_log2;
     let page_mask = page_size - 1;
     let addr_mask = softmmu_pte_addr_mask(page_log2) as i32;
@@ -1562,6 +1770,9 @@ fn emit_softmmu_memfill_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
     body.push(OP_END);
     body.push(OP_END);
 
+    // All destination pages validated writable: mark their PTEs dirty (#3547).
+    emit_helper_mark_span_dirty(&mut body, PT, DST, LEN, PG, LAST_PG, page_log2, shared);
+
     // Pass 2: page-chunked native `memory.fill`.
     push_u32_local_get(&mut body, LEN);
     body.push(0xa7);
@@ -1638,7 +1849,7 @@ fn emit_softmmu_memfill_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
 /// Validates `src` (bounds + read perm) then `dst` (bounds + write perm) before mutating any byte,
 /// then copies page-chunk by page-chunk using native wasm `memory.copy` (handling backward overlap
 /// cleanly for `MemMove` too).
-fn emit_softmmu_memcopy_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
+fn emit_softmmu_memcopy_body(page_log2: u8, fault_widx: u32, shared: bool) -> Vec<u8> {
     let page_size = 1i32 << page_log2;
     let page_mask = page_size - 1;
     let addr_mask = softmmu_pte_addr_mask(page_log2) as i32;
@@ -1759,6 +1970,9 @@ fn emit_softmmu_memcopy_body(page_log2: u8, fault_widx: u32) -> Vec<u8> {
     // #2677: check src first, then dst.
     emit_check_span(&mut body, SRC, false);
     emit_check_span(&mut body, DST, true);
+
+    // Both src and dst validated: mark destination PTEs dirty before copying (#3547).
+    emit_helper_mark_span_dirty(&mut body, PT, DST, LEN, PG, LAST_PG, page_log2, shared);
 
     push_u32_local_get(&mut body, LEN);
     body.push(0xa7);

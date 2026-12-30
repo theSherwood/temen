@@ -1819,6 +1819,11 @@ fn shared_memory_atomics_are_hardware_ops() {
         let wide = ty.to_uppercase();
         let mut op = |text: String, name: &str| {
             src += &format!("  {text}\n");
+            if name != "Load" {
+                // #3547: SoftMMU write paths emit a cold `i32.atomic.rmw.or` on shared memory to
+                // set `SOFTMMU_PTE_DIRTY` safely before mutating the target page.
+                want.push("I32AtomicRmwOr".to_string());
+            }
             want.push(format!("{wide}Atomic{name}"));
         };
         op(format!("v{ty}l = {ty}.atomic.load v0"), "Load");
