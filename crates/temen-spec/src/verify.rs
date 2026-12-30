@@ -362,6 +362,24 @@ fn check_inst(
             w(*a, ty.val())?;
             vec![ty.val()]
         }
+        Inst::WideMul { a, b, .. } => {
+            w(*a, V::I64)?;
+            w(*b, V::I64)?;
+            vec![V::I64, V::I64]
+        }
+        Inst::WideAddSub {
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+            ..
+        } => {
+            w(*a_lo, V::I64)?;
+            w(*a_hi, V::I64)?;
+            w(*b_lo, V::I64)?;
+            w(*b_hi, V::I64)?;
+            vec![V::I64, V::I64]
+        }
         Inst::Fma { ty, a, b, c } => {
             w(*a, ty.val())?;
             w(*b, ty.val())?;

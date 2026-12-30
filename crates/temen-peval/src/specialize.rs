@@ -1700,6 +1700,9 @@ impl Spec<'_> {
                         }
                     }
                 }
+            } else if let Some((lo, hi)) = eval_wide(inst, env, out, rnext) {
+                env.push(lo);
+                env.push(hi);
             } else if let Some(res) = self.eval_inst(src_func, inst, env, mem, out, dst, rnext)? {
                 env.push(res);
             }
@@ -2355,6 +2358,9 @@ impl Spec<'_> {
             {
                 let results = self.inline_call(callee, &a, mem, out, dst, rnext, fuel)?;
                 env.extend(results);
+            } else if let Some((lo, hi)) = eval_wide(inst, env, out, rnext) {
+                env.push(lo);
+                env.push(hi);
             } else if let Some(res) = self
                 .eval_inst(src_func, inst, env, mem, out, dst, rnext)
                 .map_err(InlineErr::Spec)?
@@ -3424,6 +3430,84 @@ fn fold_float(inst: &Inst, env: &[Abs]) -> Option<Known> {
 /// "Pure value op" reuses the optimizer's [`crate::is_removable_if_dead`] whitelist (all such ops
 /// are single-result and side-effect-free), plus the trapping-but-deterministic float→int
 /// conversion, which is safe to emit residually (it traps at run time exactly as the source would).
+/// Evaluate a 2-result wide integer arithmetic op (`WideMul` / `WideAddSub`): folds when all
+/// operands are compile-time constants, else emits the residual instruction and allocates 2
+/// residual SSA indices. Returns `None` for any other instruction.
+fn eval_wide(inst: &Inst, env: &[Abs], out: &mut Vec<Inst>, rnext: &mut u32) -> Option<(Abs, Abs)> {
+    match *inst {
+        Inst::WideMul { signed, a, b } => {
+            if let (Some(Known::I64(av)), Some(Known::I64(bv))) = (cst(env, a), cst(env, b)) {
+                let (lo, hi) = if signed {
+                    let p = i128::from(av) * i128::from(bv);
+                    (p as i64, (p >> 64) as i64)
+                } else {
+                    let p = u128::from(av as u64) * u128::from(bv as u64);
+                    (p as i64, (p >> 64) as i64)
+                };
+                return Some((Abs::Const(Known::I64(lo)), Abs::Const(Known::I64(hi))));
+            }
+            let ra = materialize(env[a as usize], out, rnext);
+            let rb = materialize(env[b as usize], out, rnext);
+            out.push(Inst::WideMul {
+                signed,
+                a: ra,
+                b: rb,
+            });
+            let lo = *rnext;
+            let hi = lo + 1;
+            *rnext += 2;
+            Some((Abs::Dyn(lo), Abs::Dyn(hi)))
+        }
+        Inst::WideAddSub {
+            sub,
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        } => {
+            if let (
+                Some(Known::I64(al)),
+                Some(Known::I64(ah)),
+                Some(Known::I64(bl)),
+                Some(Known::I64(bh)),
+            ) = (
+                cst(env, a_lo),
+                cst(env, a_hi),
+                cst(env, b_lo),
+                cst(env, b_hi),
+            ) {
+                let av = (u128::from(ah as u64) << 64) | u128::from(al as u64);
+                let bv = (u128::from(bh as u64) << 64) | u128::from(bl as u64);
+                let r = if sub {
+                    av.wrapping_sub(bv)
+                } else {
+                    av.wrapping_add(bv)
+                };
+                return Some((
+                    Abs::Const(Known::I64(r as i64)),
+                    Abs::Const(Known::I64((r >> 64) as i64)),
+                ));
+            }
+            let ra_lo = materialize(env[a_lo as usize], out, rnext);
+            let ra_hi = materialize(env[a_hi as usize], out, rnext);
+            let rb_lo = materialize(env[b_lo as usize], out, rnext);
+            let rb_hi = materialize(env[b_hi as usize], out, rnext);
+            out.push(Inst::WideAddSub {
+                sub,
+                a_lo: ra_lo,
+                a_hi: ra_hi,
+                b_lo: rb_lo,
+                b_hi: rb_hi,
+            });
+            let lo = *rnext;
+            let hi = lo + 1;
+            *rnext += 2;
+            Some((Abs::Dyn(lo), Abs::Dyn(hi)))
+        }
+        _ => None,
+    }
+}
+
 fn emit_residual_pure(
     inst: &Inst,
     src_func: &Func,
@@ -3432,7 +3516,9 @@ fn emit_residual_pure(
     dst: &mut Func,
     rnext: &mut u32,
 ) -> Option<Abs> {
-    if !(crate::is_removable_if_dead(inst) || matches!(inst, Inst::FToITrap { .. })) {
+    if !(crate::is_removable_if_dead(inst) || matches!(inst, Inst::FToITrap { .. }))
+        || matches!(inst, Inst::WideMul { .. } | Inst::WideAddSub { .. })
+    {
         return None;
     }
     let mut clone = dst.copy_inst_from(*inst, src_func.pools());

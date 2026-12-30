@@ -1278,3 +1278,101 @@ fn huge_memory64_and_table_limits_return_err_not_panic() {
     let t = temen_wasm::transpile(&wasm32_max).expect("valid wasm32 memory must transpile");
     temen_verify::verify_module(&t.module).expect("valid wasm32 memory module must verify");
 }
+
+/// #3528: Wasm `wide_arithmetic` (`i64.mul_wide_u/s`, `i64.add128`, `i64.sub128`) transpiles
+/// directly to `Inst::WideMul` / `Inst::WideAddSub` and evaluates identically to 128-bit math.
+#[test]
+fn wasm_wide_arithmetic_transpile_and_run_3528() {
+    let wat = r#"
+(module
+  (func (export "mul_u_hi") (param $a i64) (param $b i64) (result i64)
+    (local $lo i64) (local $hi i64)
+    (i64.mul_wide_u (local.get $a) (local.get $b))
+    (local.set $hi)
+    (local.set $lo)
+    (i64.xor (local.get $lo) (local.get $hi)))
+  (func (export "mul_s_hi") (param $a i64) (param $b i64) (result i64)
+    (local $lo i64) (local $hi i64)
+    (i64.mul_wide_s (local.get $a) (local.get $b))
+    (local.set $hi)
+    (local.set $lo)
+    (i64.xor (local.get $lo) (local.get $hi)))
+  (func (export "mac") (param $n i64) (result i64)
+    (local $i i64) (local $lo i64) (local $hi i64)
+    (local.set $lo (i64.const 1))
+    (block $done
+      (loop $loop
+        (br_if $done (i64.ge_s (local.get $i) (local.get $n)))
+        (local.get $lo)
+        (local.get $hi)
+        (i64.mul_wide_u
+          (i64.xor (local.get $lo) (local.get $i))
+          (i64.add (local.get $hi) (i64.const -7046029254386353131)))
+        (i64.add128)
+        (local.set $hi)
+        (local.set $lo)
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $loop)))
+    (local.get $lo)
+    (local.get $hi)
+    (i64.const 1)
+    (i64.const 0)
+    (i64.sub128)
+    (local.set $hi)
+    (local.set $lo)
+    (i64.xor (local.get $lo) (local.get $hi))))
+"#;
+    let wasm = wat::parse_str(wat).unwrap();
+    let t = temen_wasm::transpile(&wasm).expect("wide_arithmetic wasm must transpile");
+    temen_verify::verify_module(&t.module).expect("transpiled wide_arithmetic module must verify");
+    let mut saw_mul_u = false;
+    let mut saw_mul_s = false;
+    let mut saw_add128 = false;
+    let mut saw_sub128 = false;
+    for f in &t.module.funcs {
+        for inst in &f.insts {
+            match inst {
+                temen_ir::Inst::WideMul { signed: false, .. } => saw_mul_u = true,
+                temen_ir::Inst::WideMul { signed: true, .. } => saw_mul_s = true,
+                temen_ir::Inst::WideAddSub { sub: false, .. } => saw_add128 = true,
+                temen_ir::Inst::WideAddSub { sub: true, .. } => saw_sub128 = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_mul_u && saw_mul_s && saw_add128 && saw_sub128);
+
+    for &(a, b) in &[
+        (0i64, 0i64),
+        (-1, -1),
+        (i64::MIN, i64::MIN),
+        (i64::MIN, -1),
+        (i64::MAX, i64::MAX),
+        (0x1_0000_0001, -3),
+    ] {
+        let pu = u128::from(a as u64) * u128::from(b as u64);
+        let want_u = (pu as i64) ^ ((pu >> 64) as i64);
+        assert_eq!(
+            run(wat, "mul_u_hi", &[Value::I64(a), Value::I64(b)]),
+            want_u
+        );
+
+        let ps = i128::from(a) * i128::from(b);
+        let want_s = (ps as i64) ^ ((ps >> 64) as i64);
+        assert_eq!(
+            run(wat, "mul_s_hi", &[Value::I64(a), Value::I64(b)]),
+            want_s
+        );
+    }
+
+    let mut acc: u128 = 1;
+    let k: u64 = 0x9E37_79B9_7F4A_7C15;
+    for i in 0..25u64 {
+        let lo = acc as u64;
+        let hi = (acc >> 64) as u64;
+        acc = acc.wrapping_add(u128::from(lo ^ i) * u128::from(hi.wrapping_add(k)));
+    }
+    let subbed = acc.wrapping_sub(1);
+    let want_mac = (subbed as i64) ^ ((subbed >> 64) as i64);
+    assert_eq!(run(wat, "mac", &[Value::I64(25)]), want_mac);
+}

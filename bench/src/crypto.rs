@@ -4,10 +4,9 @@
 //! Wasmer / WAVM / `wasm2c` comparisons), each kernel isolates a specific codegen axis that
 //! `bench/baseline.txt`'s original micro-kernels did not cover:
 //!
-//! - `wide_mul`: 64×64→128 widening multiply-accumulate (Poly1305 / Curve25519 shape). Temen IR
-//!   uses the 32×32 schoolbook expansion that `temen-llvm::emit_umulhi` emits today, compared
-//!   directly against Wasmtime with `wasm_wide_arithmetic` (`i64.mul_wide_u` + `i64.add128`) and
-//!   native Rust `u128`.
+//! - `wide_mul`: 64×64→128 widening multiply-accumulate (Poly1305 / Curve25519 shape), using
+//!   `i64.mul_wide_u` + `i64.add128` (`#3528`), compared directly against Wasmtime with
+//!   `wasm_wide_arithmetic` and native Rust `u128`.
 //! - `chacha20`: RFC 8439 ChaCha20 double-round over 16 live `i32` words (register pressure on
 //!   x86-64 + `i32.rotl` + ARX scheduling).
 //! - `keccak`: FIPS 202 Keccak-f[1600] round over 25 `i64` lanes in linear memory (D74
@@ -81,7 +80,7 @@ fn wide_mul_wat(mem64: bool) -> String {
 
 fn wide_mul_kernel() -> Resolved {
     let k = WIDE_MUL_K as i64;
-    // Matches `temen-llvm::emit_umulhi`: 32x32 schoolbook high-half multiply + carry add.
+    // Uses native 64×64→128 wide-arithmetic ops (`i64.mul_wide_u` + `i64.add128`, #3528).
     let ir = format!(
         "\
 func (i64) -> (i64) {{
@@ -99,33 +98,8 @@ block 2 (vn: i64, vi: i64, vlo: i64, vhi: i64) {{
   vk = i64.const {k}
   vx = i64.xor vlo vi
   vy = i64.add vhi vk
-  vmask = i64.const 4294967295
-  vsh = i64.const 32
-  vplo = i64.mul vx vy
-  vxlo = i64.and vx vmask
-  vxhi = i64.shr_u vx vsh
-  vylo = i64.and vy vmask
-  vyhi = i64.shr_u vy vsh
-  vll = i64.mul vxlo vylo
-  vlh = i64.mul vxlo vyhi
-  vhl = i64.mul vxhi vylo
-  vhh = i64.mul vxhi vyhi
-  vll_hi = i64.shr_u vll vsh
-  vlh_lo = i64.and vlh vmask
-  vhl_lo = i64.and vhl vmask
-  vc1 = i64.add vll_hi vlh_lo
-  vcross = i64.add vc1 vhl_lo
-  vlh_hi = i64.shr_u vlh vsh
-  vhl_hi = i64.shr_u vhl vsh
-  vcross_hi = i64.shr_u vcross vsh
-  vs1 = i64.add vhh vlh_hi
-  vs2 = i64.add vs1 vhl_hi
-  vphi = i64.add vs2 vcross_hi
-  vnlo = i64.add vlo vplo
-  vcarry32 = i64.lt_u vnlo vlo
-  vcarry = i64.extend_i32_u vcarry32
-  vhi1 = i64.add vhi vphi
-  vnhi = i64.add vhi1 vcarry
+  vplo, vphi = i64.mul_wide_u vx vy
+  vnlo, vnhi = i64.add128 vlo vhi vplo vphi
   vone = i64.const 1
   vi2 = i64.add vi vone
   br 1(vn, vi2, vnlo, vnhi)

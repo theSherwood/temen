@@ -2839,6 +2839,24 @@ pub enum Inst {
         op: VReduceOp,
         a: ValIdx,
     },
+    /// Widening 64×64→128 integer multiply (`i64.mul_wide_u` / `i64.mul_wide_s`, `#3528`):
+    /// multiplies two `i64` operands (unsigned when `!signed`, signed when `signed`) and yields
+    /// `(lo: i64, hi: i64)` (pure, never traps).
+    WideMul {
+        signed: bool,
+        a: ValIdx,
+        b: ValIdx,
+    },
+    /// 128-bit wrapping add/sub (`i64.add128` / `i64.sub128`, `#3528`): computes
+    /// `(a_lo, a_hi) ± (b_lo, b_hi) mod 2^128` over four `i64` operands and yields
+    /// `(lo: i64, hi: i64)` (pure, never traps).
+    WideAddSub {
+        sub: bool,
+        a_lo: ValIdx,
+        a_hi: ValIdx,
+        b_lo: ValIdx,
+        b_hi: ValIdx,
+    },
 }
 
 // Every instruction is 24 bytes, `Copy`, and zero-allocation (`#2713`, `#3495`).
@@ -3012,7 +3030,8 @@ macro_rules! inst_operands {
             | Inst::ReplaceLane { a, b, .. }
             | Inst::VShift { a, amt: b, .. }
             | Inst::Shuffle { a, b, .. }
-            | Inst::VBin { a, b, .. } => {
+            | Inst::VBin { a, b, .. }
+            | Inst::WideMul { a, b, .. } => {
                 $f(a);
                 $f(b);
             }
@@ -3037,6 +3056,18 @@ macro_rules! inst_operands {
                 $f(a);
                 $f(b);
                 $f(c);
+            }
+            Inst::WideAddSub {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            } => {
+                $f(a_lo);
+                $f(a_hi);
+                $f(b_lo);
+                $f(b_hi);
             }
             Inst::AtomicCmpxchg {
                 addr,
@@ -3155,7 +3186,8 @@ macro_rules! inst_operands_ref {
             | Inst::ReplaceLane { a, b, .. }
             | Inst::VShift { a, amt: b, .. }
             | Inst::Shuffle { a, b, .. }
-            | Inst::VBin { a, b, .. } => {
+            | Inst::VBin { a, b, .. }
+            | Inst::WideMul { a, b, .. } => {
                 $f(a);
                 $f(b);
             }
@@ -3179,6 +3211,18 @@ macro_rules! inst_operands_ref {
                 $f(a);
                 $f(b);
                 $f(c);
+            }
+            Inst::WideAddSub {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            } => {
+                $f(a_lo);
+                $f(a_hi);
+                $f(b_lo);
+                $f(b_hi);
             }
             Inst::AtomicCmpxchg {
                 addr,
@@ -3379,6 +3423,8 @@ impl Inst {
             | Inst::IToFConv { .. }
             | Inst::Cast { .. }
             | Inst::Fma { .. }
+            | Inst::WideMul { .. }
+            | Inst::WideAddSub { .. }
             | Inst::RefFunc { .. }
             | Inst::RefSym { .. }
             | Inst::DataSym { .. }
@@ -3540,7 +3586,9 @@ impl Inst {
                 InstResultTypes::Row(&iface_op_sig_idx(types, *ty, *op)?.1.results)
             }
             Inst::ContResume { .. } => InstResultTypes::Two(ValType::I32, ValType::I64),
-            Inst::ThreadJoin { .. } => InstResultTypes::Two(ValType::I64, ValType::I64),
+            Inst::ThreadJoin { .. } | Inst::WideMul { .. } | Inst::WideAddSub { .. } => {
+                InstResultTypes::Two(ValType::I64, ValType::I64)
+            }
         })
     }
 

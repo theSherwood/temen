@@ -104,7 +104,7 @@ pub enum Enc {
 /// `Shape::Immediate` rows).
 pub type BuildFn = Box<dyn Fn(&[ValIdx], &[SpecVal]) -> Inst>;
 /// A row's reference semantics over one input vector.
-pub type EvalFn = Box<dyn Fn(&[SpecVal]) -> Result<SpecVal, SpecTrap>>;
+pub type EvalFn = Box<dyn Fn(&[SpecVal]) -> Result<Vec<SpecVal>, SpecTrap>>;
 
 /// One row of the op table: a concrete op (variant × sub-op × type) with its typing,
 /// class, IR constructor, and reference semantics.
@@ -113,8 +113,8 @@ pub struct OpRow {
     pub id: String,
     /// SSA operand types, in order (empty for `Shape::Immediate`).
     pub operands: Vec<ValType>,
-    /// Result type. (Every slice-1 op has exactly one result.)
-    pub result: ValType,
+    /// Result types, in order (1 for scalar ops, 2 for wide-arithmetic ops).
+    pub results: Vec<ValType>,
     pub class: Class,
     pub shape: Shape,
     /// The op's wire encoding, restated independently of `temen-encode` (suite 3).
@@ -132,7 +132,7 @@ impl OpRow {
     pub fn inputs(&self) -> Vec<ValType> {
         match self.shape {
             Shape::Operands => self.operands.clone(),
-            Shape::Immediate => vec![self.result],
+            Shape::Immediate => self.results.clone(),
             Shape::OperandsImmediate(t) => {
                 let mut inputs = self.operands.clone();
                 inputs.push(t);
@@ -704,22 +704,22 @@ pub fn scalar_rows() -> Vec<OpRow> {
     push(OpRow {
         id: "i32.const".into(),
         operands: vec![],
-        result: ValType::I32,
+        results: vec![ValType::I32],
         class: Class::Pure,
         shape: Shape::Immediate,
         encoding: Enc::Byte(0x10),
         build: Box::new(|_, imm| Inst::ConstI32(as_i32(imm[0]))),
-        eval: Box::new(|x| Ok(x[0])),
+        eval: Box::new(|x| Ok(vec![x[0]])),
     });
     push(OpRow {
         id: "i64.const".into(),
         operands: vec![],
-        result: ValType::I64,
+        results: vec![ValType::I64],
         class: Class::Pure,
         shape: Shape::Immediate,
         encoding: Enc::Byte(0x11),
         build: Box::new(|_, imm| Inst::ConstI64(as_i64(imm[0]))),
-        eval: Box::new(|x| Ok(x[0])),
+        eval: Box::new(|x| Ok(vec![x[0]])),
     });
 
     for ty in [IntTy::I32, IntTy::I64] {
@@ -733,7 +733,7 @@ pub fn scalar_rows() -> Vec<OpRow> {
             push(OpRow {
                 id: format!("{}.{}", ty.prefix(), op.name()),
                 operands: vec![vt, vt],
-                result: vt,
+                results: vec![vt],
                 class,
                 shape: Shape::Operands,
                 encoding: enc_int_bin(ty, op),
@@ -744,10 +744,10 @@ pub fn scalar_rows() -> Vec<OpRow> {
                     b: v[1],
                 }),
                 eval: Box::new(move |x| {
-                    Ok(match ty {
+                    Ok(vec![match ty {
                         IntTy::I32 => SpecVal::I32(bin_i32(op, as_i32(x[0]), as_i32(x[1]))?),
                         IntTy::I64 => SpecVal::I64(bin_i64(op, as_i64(x[0]), as_i64(x[1]))?),
-                    })
+                    }])
                 }),
             });
         }
@@ -756,7 +756,7 @@ pub fn scalar_rows() -> Vec<OpRow> {
             push(OpRow {
                 id: format!("{}.{}", ty.prefix(), op.name()),
                 operands: vec![vt, vt],
-                result: ValType::I32,
+                results: vec![ValType::I32],
                 class: Class::Pure,
                 shape: Shape::Operands,
                 encoding: enc_int_cmp(ty, op),
@@ -767,10 +767,10 @@ pub fn scalar_rows() -> Vec<OpRow> {
                     b: v[1],
                 }),
                 eval: Box::new(move |x| {
-                    Ok(SpecVal::I32(match ty {
+                    Ok(vec![SpecVal::I32(match ty {
                         IntTy::I32 => cmp_i32(op, as_i32(x[0]), as_i32(x[1])),
                         IntTy::I64 => cmp_i64(op, as_i64(x[0]), as_i64(x[1])),
-                    }))
+                    })])
                 }),
             });
         }
@@ -789,7 +789,7 @@ pub fn scalar_rows() -> Vec<OpRow> {
             push(OpRow {
                 id: format!("{}.{} imm", ty.prefix(), op.name()),
                 operands: vec![vt],
-                result: vt,
+                results: vec![vt],
                 class,
                 shape: Shape::OperandsImmediate(vt),
                 encoding: enc_int_bin_imm(ty, op),
@@ -800,10 +800,10 @@ pub fn scalar_rows() -> Vec<OpRow> {
                     imm: imm(x[1]),
                 }),
                 eval: Box::new(move |x| {
-                    Ok(match ty {
+                    Ok(vec![match ty {
                         IntTy::I32 => SpecVal::I32(bin_i32(op, as_i32(x[0]), as_i32(x[1]))?),
                         IntTy::I64 => SpecVal::I64(bin_i64(op, as_i64(x[0]), as_i64(x[1]))?),
-                    })
+                    }])
                 }),
             });
         }
@@ -811,7 +811,7 @@ pub fn scalar_rows() -> Vec<OpRow> {
             push(OpRow {
                 id: format!("{}.{} imm", ty.prefix(), op.name()),
                 operands: vec![vt],
-                result: ValType::I32,
+                results: vec![ValType::I32],
                 class: Class::Pure,
                 shape: Shape::OperandsImmediate(vt),
                 encoding: enc_int_cmp_imm(ty, op),
@@ -822,10 +822,10 @@ pub fn scalar_rows() -> Vec<OpRow> {
                     imm: imm(x[1]),
                 }),
                 eval: Box::new(move |x| {
-                    Ok(SpecVal::I32(match ty {
+                    Ok(vec![SpecVal::I32(match ty {
                         IntTy::I32 => cmp_i32(op, as_i32(x[0]), as_i32(x[1])),
                         IntTy::I64 => cmp_i64(op, as_i64(x[0]), as_i64(x[1])),
-                    }))
+                    })])
                 }),
             });
         }
@@ -834,16 +834,16 @@ pub fn scalar_rows() -> Vec<OpRow> {
             push(OpRow {
                 id: format!("{}.{}", ty.prefix(), op.name()),
                 operands: vec![vt],
-                result: vt,
+                results: vec![vt],
                 class: Class::Pure,
                 shape: Shape::Operands,
                 encoding: enc_int_un(ty, op),
                 build: Box::new(move |v, _| Inst::IntUn { ty, op, a: v[0] }),
                 eval: Box::new(move |x| {
-                    Ok(match ty {
+                    Ok(vec![match ty {
                         IntTy::I32 => SpecVal::I32(un_i32(op, as_i32(x[0]))),
                         IntTy::I64 => SpecVal::I64(un_i64(op, as_i64(x[0]))),
-                    })
+                    }])
                 }),
             });
         }
@@ -853,7 +853,7 @@ pub fn scalar_rows() -> Vec<OpRow> {
         push(OpRow {
             id: format!("select ({})", ty.prefix()),
             operands: vec![ValType::I32, vt, vt],
-            result: vt,
+            results: vec![vt],
             class: Class::Pure,
             shape: Shape::Operands,
             encoding: Enc::Byte(0x70),
@@ -862,26 +862,104 @@ pub fn scalar_rows() -> Vec<OpRow> {
                 a: v[1],
                 b: v[2],
             }),
-            eval: Box::new(|x| Ok(if as_i32(x[0]) != 0 { x[1] } else { x[2] })),
+            eval: Box::new(|x| Ok(vec![if as_i32(x[0]) != 0 { x[1] } else { x[2] }])),
         });
     }
+
+    // Scalar 64×64→128 wide integer arithmetic (#3528): two i64 results `(lo, hi)`.
+    push(OpRow {
+        id: "i64.mul_wide_u".into(),
+        operands: vec![ValType::I64, ValType::I64],
+        results: vec![ValType::I64, ValType::I64],
+        class: Class::Pure,
+        shape: Shape::Operands,
+        encoding: Enc::Byte(0x64),
+        build: Box::new(|v, _| Inst::WideMul {
+            signed: false,
+            a: v[0],
+            b: v[1],
+        }),
+        eval: Box::new(|x| {
+            let p = u128::from(as_i64(x[0]) as u64) * u128::from(as_i64(x[1]) as u64);
+            Ok(vec![SpecVal::I64(p as i64), SpecVal::I64((p >> 64) as i64)])
+        }),
+    });
+    push(OpRow {
+        id: "i64.mul_wide_s".into(),
+        operands: vec![ValType::I64, ValType::I64],
+        results: vec![ValType::I64, ValType::I64],
+        class: Class::Pure,
+        shape: Shape::Operands,
+        encoding: Enc::Byte(0x65),
+        build: Box::new(|v, _| Inst::WideMul {
+            signed: true,
+            a: v[0],
+            b: v[1],
+        }),
+        eval: Box::new(|x| {
+            let p = i128::from(as_i64(x[0])) * i128::from(as_i64(x[1]));
+            Ok(vec![SpecVal::I64(p as i64), SpecVal::I64((p >> 64) as i64)])
+        }),
+    });
+    push(OpRow {
+        id: "i64.add128".into(),
+        operands: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+        results: vec![ValType::I64, ValType::I64],
+        class: Class::Pure,
+        shape: Shape::Operands,
+        encoding: Enc::Byte(0x66),
+        build: Box::new(|v, _| Inst::WideAddSub {
+            sub: false,
+            a_lo: v[0],
+            a_hi: v[1],
+            b_lo: v[2],
+            b_hi: v[3],
+        }),
+        eval: Box::new(|x| {
+            let a = (u128::from(as_i64(x[1]) as u64) << 64) | u128::from(as_i64(x[0]) as u64);
+            let b = (u128::from(as_i64(x[3]) as u64) << 64) | u128::from(as_i64(x[2]) as u64);
+            let s = a.wrapping_add(b);
+            Ok(vec![SpecVal::I64(s as i64), SpecVal::I64((s >> 64) as i64)])
+        }),
+    });
+    push(OpRow {
+        id: "i64.sub128".into(),
+        operands: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+        results: vec![ValType::I64, ValType::I64],
+        class: Class::Pure,
+        shape: Shape::Operands,
+        encoding: Enc::Byte(0x67),
+        build: Box::new(|v, _| Inst::WideAddSub {
+            sub: true,
+            a_lo: v[0],
+            a_hi: v[1],
+            b_lo: v[2],
+            b_hi: v[3],
+        }),
+        eval: Box::new(|x| {
+            let a = (u128::from(as_i64(x[1]) as u64) << 64) | u128::from(as_i64(x[0]) as u64);
+            let b = (u128::from(as_i64(x[3]) as u64) << 64) | u128::from(as_i64(x[2]) as u64);
+            let d = a.wrapping_sub(b);
+            Ok(vec![SpecVal::I64(d as i64), SpecVal::I64((d >> 64) as i64)])
+        }),
+    });
 
     for op in [ConvOp::ExtendI32S, ConvOp::ExtendI32U, ConvOp::WrapI64] {
         let (name, from, to) = op.sig();
         push(OpRow {
             id: name.into(),
             operands: vec![from],
-            result: to,
+            results: vec![to],
             class: Class::Pure,
             shape: Shape::Operands,
             encoding: enc_convert(op),
             build: Box::new(move |v, _| Inst::Convert { op, a: v[0] }),
             eval: Box::new(move |x| {
-                Ok(match op {
+                Ok(vec![match op {
                     ConvOp::ExtendI32S => SpecVal::I64(as_i32(x[0]) as i64),
                     ConvOp::ExtendI32U => SpecVal::I64(as_i32(x[0]) as u32 as i64),
                     ConvOp::WrapI64 => SpecVal::I32(as_i64(x[0]) as i32),
-                })
+                }])
             }),
         });
     }
@@ -891,12 +969,12 @@ pub fn scalar_rows() -> Vec<OpRow> {
         push(OpRow {
             id: name.into(),
             operands: vec![from],
-            result: to,
+            results: vec![to],
             class: Class::Pure,
             shape: Shape::Operands,
             encoding: enc_cast(op),
             build: Box::new(move |v, _| Inst::Cast { op, a: v[0] }),
-            eval: Box::new(move |x| Ok(cast(op, x[0]))),
+            eval: Box::new(move |x| Ok(vec![cast(op, x[0])])),
         });
     }
 
@@ -912,7 +990,7 @@ pub fn float_rows() -> Vec<OpRow> {
     push(OpRow {
         id: "f32.const".into(),
         operands: vec![],
-        result: ValType::F32,
+        results: vec![ValType::F32],
         class: Class::Pure,
         shape: Shape::Immediate,
         encoding: Enc::Byte(0x12),
@@ -920,12 +998,12 @@ pub fn float_rows() -> Vec<OpRow> {
             SpecVal::F32(b) => Inst::ConstF32(b),
             _ => unreachable!("spec row fed a non-f32 immediate"),
         }),
-        eval: Box::new(|x| Ok(x[0])),
+        eval: Box::new(|x| Ok(vec![x[0]])),
     });
     push(OpRow {
         id: "f64.const".into(),
         operands: vec![],
-        result: ValType::F64,
+        results: vec![ValType::F64],
         class: Class::Pure,
         shape: Shape::Immediate,
         encoding: Enc::Byte(0x13),
@@ -933,7 +1011,7 @@ pub fn float_rows() -> Vec<OpRow> {
             SpecVal::F64(b) => Inst::ConstF64(b),
             _ => unreachable!("spec row fed a non-f64 immediate"),
         }),
-        eval: Box::new(|x| Ok(x[0])),
+        eval: Box::new(|x| Ok(vec![x[0]])),
     });
 
     for ty in [FloatTy::F32, FloatTy::F64] {
@@ -943,7 +1021,7 @@ pub fn float_rows() -> Vec<OpRow> {
             push(OpRow {
                 id: format!("{}.{}", ty.prefix(), op.name()),
                 operands: vec![vt, vt],
-                result: vt,
+                results: vec![vt],
                 class: Class::Pure,
                 shape: Shape::Operands,
                 encoding: enc_fbin(ty, op),
@@ -954,14 +1032,14 @@ pub fn float_rows() -> Vec<OpRow> {
                     b: v[1],
                 }),
                 eval: Box::new(move |x| {
-                    Ok(match ty {
+                    Ok(vec![match ty {
                         FloatTy::F32 => {
                             SpecVal::F32(fbin_f32(op, as_f32(x[0]), as_f32(x[1])).to_bits())
                         }
                         FloatTy::F64 => {
                             SpecVal::F64(fbin_f64(op, as_f64(x[0]), as_f64(x[1])).to_bits())
                         }
-                    })
+                    }])
                 }),
             });
         }
@@ -970,16 +1048,16 @@ pub fn float_rows() -> Vec<OpRow> {
             push(OpRow {
                 id: format!("{}.{}", ty.prefix(), op.name()),
                 operands: vec![vt],
-                result: vt,
+                results: vec![vt],
                 class: Class::Pure,
                 shape: Shape::Operands,
                 encoding: enc_fun(ty, op),
                 build: Box::new(move |v, _| Inst::FUn { ty, op, a: v[0] }),
                 eval: Box::new(move |x| {
-                    Ok(match ty {
+                    Ok(vec![match ty {
                         FloatTy::F32 => SpecVal::F32(fun_f32(op, as_f32(x[0])).to_bits()),
                         FloatTy::F64 => SpecVal::F64(fun_f64(op, as_f64(x[0])).to_bits()),
-                    })
+                    }])
                 }),
             });
         }
@@ -989,7 +1067,7 @@ pub fn float_rows() -> Vec<OpRow> {
         push(OpRow {
             id: format!("{}.fma", ty.prefix()),
             operands: vec![vt, vt, vt],
-            result: vt,
+            results: vec![vt],
             class: Class::Pure,
             shape: Shape::Operands,
             encoding: Enc::Byte(0x7D),
@@ -1000,14 +1078,14 @@ pub fn float_rows() -> Vec<OpRow> {
                 c: v[2],
             }),
             eval: Box::new(move |x| {
-                Ok(match ty {
+                Ok(vec![match ty {
                     FloatTy::F32 => {
                         SpecVal::F32(as_f32(x[0]).mul_add(as_f32(x[1]), as_f32(x[2])).to_bits())
                     }
                     FloatTy::F64 => {
                         SpecVal::F64(as_f64(x[0]).mul_add(as_f64(x[1]), as_f64(x[2])).to_bits())
                     }
-                })
+                }])
             }),
         });
 
@@ -1015,7 +1093,7 @@ pub fn float_rows() -> Vec<OpRow> {
             push(OpRow {
                 id: format!("{}.{}", ty.prefix(), op.name()),
                 operands: vec![vt, vt],
-                result: ValType::I32,
+                results: vec![ValType::I32],
                 class: Class::Pure,
                 shape: Shape::Operands,
                 encoding: enc_fcmp(ty, op),
@@ -1032,7 +1110,7 @@ pub fn float_rows() -> Vec<OpRow> {
                         FloatTy::F32 => (as_f32(x[0]) as f64, as_f32(x[1]) as f64),
                         FloatTy::F64 => (as_f64(x[0]), as_f64(x[1])),
                     };
-                    Ok(SpecVal::I32(fcmp(op, a, b)))
+                    Ok(vec![SpecVal::I32(fcmp(op, a, b))])
                 }),
             });
         }
@@ -1040,7 +1118,7 @@ pub fn float_rows() -> Vec<OpRow> {
         push(OpRow {
             id: format!("select ({})", ty.prefix()),
             operands: vec![ValType::I32, vt, vt],
-            result: vt,
+            results: vec![vt],
             class: Class::Pure,
             shape: Shape::Operands,
             encoding: Enc::Byte(0x70),
@@ -1049,7 +1127,7 @@ pub fn float_rows() -> Vec<OpRow> {
                 a: v[1],
                 b: v[2],
             }),
-            eval: Box::new(|x| Ok(if as_i32(x[0]) != 0 { x[1] } else { x[2] })),
+            eval: Box::new(|x| Ok(vec![if as_i32(x[0]) != 0 { x[1] } else { x[2] }])),
         });
     }
 
@@ -1058,22 +1136,22 @@ pub fn float_rows() -> Vec<OpRow> {
         push(OpRow {
             id: op.name().into(),
             operands: vec![from.val()],
-            result: to.val(),
+            results: vec![to.val()],
             class: Class::Pure,
             shape: Shape::Operands,
             encoding: Enc::Byte(0xD0 + ftoi_off(op)),
             build: Box::new(move |v, _| Inst::FToISat { op, a: v[0] }),
-            eval: Box::new(move |x| Ok(trunc_sat(op, x[0]))),
+            eval: Box::new(move |x| Ok(vec![trunc_sat(op, x[0])])),
         });
         push(OpRow {
             id: op.trap_name().into(),
             operands: vec![from.val()],
-            result: to.val(),
+            results: vec![to.val()],
             class: Class::Trapping,
             shape: Shape::Operands,
             encoding: Enc::Byte(0xD8 + ftoi_off(op)),
             build: Box::new(move |v, _| Inst::FToITrap { op, a: v[0] }),
-            eval: Box::new(move |x| trunc_trap(op, x[0])),
+            eval: Box::new(move |x| trunc_trap(op, x[0]).map(|v| vec![v])),
         });
     }
 
@@ -1082,12 +1160,12 @@ pub fn float_rows() -> Vec<OpRow> {
         push(OpRow {
             id: op.name().into(),
             operands: vec![from.val()],
-            result: to.val(),
+            results: vec![to.val()],
             class: Class::Pure,
             shape: Shape::Operands,
             encoding: enc_itof(op),
             build: Box::new(move |v, _| Inst::IToFConv { op, a: v[0] }),
-            eval: Box::new(move |x| Ok(itof(op, x[0]))),
+            eval: Box::new(move |x| Ok(vec![itof(op, x[0])])),
         });
     }
 
@@ -1310,9 +1388,11 @@ pub fn module_for(row: &OpRow, vector: &[SpecVal]) -> Module {
     };
     let idx: Vec<ValIdx> = (0..params.len() as ValIdx).collect();
     let inst = (row.build)(&idx, vector);
-    let ridx = params.len() as ValIdx;
-    let mut f = Func::new(params.clone(), vec![row.result]);
-    let term = f.ret(&[ridx]);
+    let ridxs: Vec<ValIdx> = (0..row.results.len() as ValIdx)
+        .map(|k| params.len() as ValIdx + k)
+        .collect();
+    let mut f = Func::new(params.clone(), row.results.clone());
+    let term = f.ret(&ridxs);
     f.push_block(0, &params, &[inst], term);
     Module {
         funcs: vec![f],
@@ -1698,7 +1778,10 @@ pub fn coverage(inst: &Inst) -> Class {
             _ => Class::Pure,
         },
         Inst::IntCmp { .. } | Inst::IntCmpImm { .. } | Inst::IntUn { .. } => Class::Pure,
-        Inst::Convert { .. } | Inst::Select { .. } => Class::Pure,
+        Inst::Convert { .. }
+        | Inst::Select { .. }
+        | Inst::WideMul { .. }
+        | Inst::WideAddSub { .. } => Class::Pure,
         Inst::Cast { .. } => Class::Pure,
 
         // Slice 2 — scalar floats.
@@ -1994,7 +2077,7 @@ mod tests {
     /// expected shape.
     #[test]
     fn table_invariants() {
-        assert_eq!(scalar_rows().len(), 125, "slice-1 row count");
+        assert_eq!(scalar_rows().len(), 129, "slice-1 row count");
         assert_eq!(float_rows().len(), 70, "slice-2 row count");
         let rows = all_rows();
         let mut ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();

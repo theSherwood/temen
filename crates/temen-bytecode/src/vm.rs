@@ -3839,6 +3839,42 @@ fn step_cold_op(
                 Reg::from_f64(libm::fma(r!(a).f64(), r!(b).f64(), r!(c).f64()))
             )
         }
+        BcOp::WideMulU { dst, a, b } => {
+            let p = u128::from(r!(a).i64() as u64) * u128::from(r!(b).i64() as u64);
+            w!(dst, Reg::from_i64(p as i64));
+            w!(dst + 1, Reg::from_i64((p >> 64) as i64));
+        }
+        BcOp::WideMulS { dst, a, b } => {
+            let p = i128::from(r!(a).i64()) * i128::from(r!(b).i64());
+            w!(dst, Reg::from_i64(p as i64));
+            w!(dst + 1, Reg::from_i64((p >> 64) as i64));
+        }
+        BcOp::WideAdd128 {
+            dst,
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        } => {
+            let av = (u128::from(r!(a_hi).i64() as u64) << 64) | u128::from(r!(a_lo).i64() as u64);
+            let bv = (u128::from(r!(b_hi).i64() as u64) << 64) | u128::from(r!(b_lo).i64() as u64);
+            let s = av.wrapping_add(bv);
+            w!(dst, Reg::from_i64(s as i64));
+            w!(dst + 1, Reg::from_i64((s >> 64) as i64));
+        }
+        BcOp::WideSub128 {
+            dst,
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        } => {
+            let av = (u128::from(r!(a_hi).i64() as u64) << 64) | u128::from(r!(a_lo).i64() as u64);
+            let bv = (u128::from(r!(b_hi).i64() as u64) << 64) | u128::from(r!(b_lo).i64() as u64);
+            let d = av.wrapping_sub(bv);
+            w!(dst, Reg::from_i64(d as i64));
+            w!(dst + 1, Reg::from_i64((d >> 64) as i64));
+        }
         BcOp::FCmp32 { dst, op, a, b } => {
             w!(
                 dst,

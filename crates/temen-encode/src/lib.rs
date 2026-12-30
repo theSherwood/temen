@@ -113,6 +113,12 @@ mod op {
     // 0x63 (was IMPORT_ATTACH): consolidated into the call/cap band at 0x7E in the wire rev
     // (#900). Left as a gap — not reused.
 
+    // Scalar 64×64→128 wide integer arithmetic (#3528; pure, 2× i64 results: lo, hi).
+    pub const I64_MUL_WIDE_U: u8 = 0x64; // a, b -> (lo, hi)
+    pub const I64_MUL_WIDE_S: u8 = 0x65; // a, b -> (lo, hi)
+    pub const I64_ADD128: u8 = 0x66; // a_lo, a_hi, b_lo, b_hi -> (lo, hi)
+    pub const I64_SUB128: u8 = 0x67; // a_lo, a_hi, b_lo, b_hi -> (lo, hi)
+
     pub const SELECT: u8 = 0x70;
 
     // Consolidated call/cap/import/reflection band (0x73..=0x7E), wire rev (#900) stage 5.
@@ -1599,6 +1605,28 @@ fn encode_inst(
             write_val(out, cur_val, *cond);
             write_val(out, cur_val, *a);
             write_val(out, cur_val, *b);
+        }
+        Inst::WideMul { signed, a, b } => {
+            out.push(if *signed {
+                op::I64_MUL_WIDE_S
+            } else {
+                op::I64_MUL_WIDE_U
+            });
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
+        }
+        Inst::WideAddSub {
+            sub,
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        } => {
+            out.push(if *sub { op::I64_SUB128 } else { op::I64_ADD128 });
+            write_val(out, cur_val, *a_lo);
+            write_val(out, cur_val, *a_hi);
+            write_val(out, cur_val, *b_lo);
+            write_val(out, cur_val, *b_hi);
         }
         Inst::ConstF32(bits) => {
             out.push(op::CONST_F32);
@@ -3917,6 +3945,30 @@ fn decode_inst_into(
         op::WRAP_I64 => Inst::Convert {
             op: ConvOp::WrapI64,
             a: c.val()?,
+        },
+        op::I64_MUL_WIDE_U => Inst::WideMul {
+            signed: false,
+            a: c.val()?,
+            b: c.val()?,
+        },
+        op::I64_MUL_WIDE_S => Inst::WideMul {
+            signed: true,
+            a: c.val()?,
+            b: c.val()?,
+        },
+        op::I64_ADD128 => Inst::WideAddSub {
+            sub: false,
+            a_lo: c.val()?,
+            a_hi: c.val()?,
+            b_lo: c.val()?,
+            b_hi: c.val()?,
+        },
+        op::I64_SUB128 => Inst::WideAddSub {
+            sub: true,
+            a_lo: c.val()?,
+            a_hi: c.val()?,
+            b_lo: c.val()?,
+            b_hi: c.val()?,
         },
 
         op::SELECT => Inst::Select {

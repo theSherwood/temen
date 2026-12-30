@@ -598,6 +598,8 @@ pub fn row_home(inst: &Inst) -> RowHome {
         | Inst::FBin { .. }
         | Inst::FUn { .. }
         | Inst::Fma { .. }
+        | Inst::WideMul { .. }
+        | Inst::WideAddSub { .. }
         | Inst::FCmp { .. }
         | Inst::FToISat { .. }
         | Inst::FToITrap { .. }
