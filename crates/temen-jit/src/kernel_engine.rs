@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{
-    F32, F32X4, F64, F64X2, I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16,
+    F32, F32X4, F64, F64X2, I128, I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16,
 };
 use cranelift_codegen::ir::{
     AbiParam, AtomicRmwOp as ClifRmwOp, Block as ClifBlock, BlockArg, ConstantData, Endianness,
@@ -9977,6 +9977,8 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 | Inst::FToITrap { .. }
                 | Inst::IToFConv { .. }
                 | Inst::Cast { .. }
+                | Inst::WideMul { .. }
+                | Inst::WideAddSub { .. }
                 | Inst::Load { .. }
                 | Inst::Store { .. }
                 | Inst::AtomicLoad { .. }
@@ -11944,6 +11946,38 @@ fn lower_inst(
         }
         Inst::Fma { ty: _, a, b: bv, c } => {
             vec![b.ins().fma(v(*a), v(*bv), v(*c))]
+        }
+        Inst::WideMul { signed, a, b: bv } => {
+            let x = if *signed {
+                b.ins().sextend(I128, v(*a))
+            } else {
+                b.ins().uextend(I128, v(*a))
+            };
+            let y = if *signed {
+                b.ins().sextend(I128, v(*bv))
+            } else {
+                b.ins().uextend(I128, v(*bv))
+            };
+            let prod = b.ins().imul(x, y);
+            let (lo, hi) = b.ins().isplit(prod);
+            vec![lo, hi]
+        }
+        Inst::WideAddSub {
+            sub,
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        } => {
+            let x = b.ins().iconcat(v(*a_lo), v(*a_hi));
+            let y = b.ins().iconcat(v(*b_lo), v(*b_hi));
+            let r = if *sub {
+                b.ins().isub(x, y)
+            } else {
+                b.ins().iadd(x, y)
+            };
+            let (lo, hi) = b.ins().isplit(r);
+            vec![lo, hi]
         }
         Inst::FCmp {
             ty: _,

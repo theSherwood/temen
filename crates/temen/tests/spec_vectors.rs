@@ -83,7 +83,9 @@ fn check_vector(
     };
     let bc = run(bc_eng.clone(), 0, &slots, cfg);
     let ok = match (&expected, &bc.exit) {
-        (Ok(e), ContextExit::Returned(rs)) => rs.len() == 1 && slot_matches(*e, rs[0]),
+        (Ok(es), ContextExit::Returned(rs)) => {
+            rs.len() == es.len() && es.iter().zip(rs).all(|(e, r)| slot_matches(*e, *r))
+        }
         (Err(t), ContextExit::Trapped(tr)) => *tr == kernel_trap(*t),
         _ => false,
     };
@@ -94,7 +96,9 @@ fn check_vector(
         .run(&slots, None, None)
         .unwrap_or_else(|e| panic!("{}", ctx("jit", &e)));
     let ok = match (&expected, &out) {
-        (Ok(e), JitOutcome::Returned(rs)) => rs.len() == 1 && slot_matches(*e, rs[0]),
+        (Ok(es), JitOutcome::Returned(rs)) => {
+            rs.len() == es.len() && es.iter().zip(rs).all(|(e, r)| slot_matches(*e, *r))
+        }
         (Err(t), JitOutcome::Trapped(k)) => *k == jit_trap(*t),
         _ => false,
     };

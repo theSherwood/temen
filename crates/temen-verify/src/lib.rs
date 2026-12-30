@@ -1733,6 +1733,25 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
             cx.expect(*a, ty.val())?;
             ty.val()
         }
+        // Scalar 64×64→128 wide integer arithmetic (#3528): i64 operands, `(lo: i64, hi: i64)` out.
+        Inst::WideMul { a, b, .. } => {
+            cx.expect(*a, ValType::I64)?;
+            cx.expect(*b, ValType::I64)?;
+            return Ok(InstResults::Two(ValType::I64, ValType::I64));
+        }
+        Inst::WideAddSub {
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+            ..
+        } => {
+            cx.expect(*a_lo, ValType::I64)?;
+            cx.expect(*a_hi, ValType::I64)?;
+            cx.expect(*b_lo, ValType::I64)?;
+            cx.expect(*b_hi, ValType::I64)?;
+            return Ok(InstResults::Two(ValType::I64, ValType::I64));
+        }
         // Scalar fused multiply-add: all three operands and the result are `ty`.
         Inst::Fma { ty, a, b, c } => {
             let t = ty.val();

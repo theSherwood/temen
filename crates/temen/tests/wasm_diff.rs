@@ -142,3 +142,118 @@ fn min_max_of_a_nan_is_the_canonical_nan() {
         wasmdiff::run_differential_wasm(&m, &[]);
     }
 }
+
+/// #3528: `i64.mul_wide_u`, `i64.mul_wide_s`, `i64.add128`, and `i64.sub128` must agree bit-for-bit
+/// between `OpOracle` and `temen-wasm-jit` across edge inputs and chained/dead-operand slot reuse.
+#[test]
+fn wide_arithmetic_matches_oracle_across_wasm_jit_3528() {
+    use temen_interp::Value;
+
+    let mul_u = temen_text::parse_module(
+        "func (i64, i64) -> (i64, i64) {\n\
+         block 0 (va: i64, vb: i64) {\n\
+           vlo, vhi = i64.mul_wide_u va vb\n\
+           return vlo, vhi\n\
+         }\n}\n",
+    )
+    .unwrap();
+    let mul_s = temen_text::parse_module(
+        "func (i64, i64) -> (i64, i64) {\n\
+         block 0 (va: i64, vb: i64) {\n\
+           vlo, vhi = i64.mul_wide_s va vb\n\
+           return vlo, vhi\n\
+         }\n}\n",
+    )
+    .unwrap();
+    let add128 = temen_text::parse_module(
+        "func (i64, i64, i64, i64) -> (i64, i64) {\n\
+         block 0 (val: i64, vah: i64, vbl: i64, vbh: i64) {\n\
+           vlo, vhi = i64.add128 val vah vbl vbh\n\
+           return vlo, vhi\n\
+         }\n}\n",
+    )
+    .unwrap();
+    let sub128 = temen_text::parse_module(
+        "func (i64, i64, i64, i64) -> (i64, i64) {\n\
+         block 0 (val: i64, vah: i64, vbl: i64, vbh: i64) {\n\
+           vlo, vhi = i64.sub128 val vah vbl vbh\n\
+           return vlo, vhi\n\
+         }\n}\n",
+    )
+    .unwrap();
+    // Chained wide ops with dead operands that exercise `SlotScratch` local reuse in temen-wasm-jit.
+    let chain = temen_text::parse_module(
+        "func (i64, i64, i64) -> (i64, i64) {\n\
+         block 0 (va: i64, vb: i64, vc: i64) {\n\
+           vp0l, vp0h = i64.mul_wide_u va vb\n\
+           vp1l, vp1h = i64.mul_wide_s vb vc\n\
+           vsl, vsh = i64.add128 vp0l vp0h vp1l vp1h\n\
+           vdl, vdh = i64.sub128 vsl vsh va vc\n\
+           return vdl, vdh\n\
+         }\n}\n",
+    )
+    .unwrap();
+
+    for m in [&mul_u, &mul_s, &add128, &sub128, &chain] {
+        temen_verify::verify_module(m).unwrap();
+    }
+
+    let edges: [i64; 10] = [
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        0xFFFF_FFFF,
+        0x1_0000_0000,
+        i64::MAX,
+        i64::MIN,
+        0x9E37_79B9_7F4A_7C15u64 as i64,
+    ];
+    for &a in &edges {
+        for &b in &edges {
+            wasmdiff::run_differential_wasm(&mul_u, &[Value::I64(a), Value::I64(b)]);
+            wasmdiff::run_differential_wasm(&mul_s, &[Value::I64(a), Value::I64(b)]);
+        }
+    }
+    for &al in &[0i64, 1, -1, i64::MAX, i64::MIN] {
+        for &ah in &[0i64, -1, i64::MAX, i64::MIN] {
+            for &bl in &[0i64, 1, -1, i64::MAX, i64::MIN] {
+                for &bh in &[0i64, 1, -1] {
+                    wasmdiff::run_differential_wasm(
+                        &add128,
+                        &[
+                            Value::I64(al),
+                            Value::I64(ah),
+                            Value::I64(bl),
+                            Value::I64(bh),
+                        ],
+                    );
+                    wasmdiff::run_differential_wasm(
+                        &sub128,
+                        &[
+                            Value::I64(al),
+                            Value::I64(ah),
+                            Value::I64(bl),
+                            Value::I64(bh),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+    for &a in &[
+        0i64,
+        -1,
+        i64::MIN,
+        i64::MAX,
+        0x9E37_79B9_7F4A_7C15u64 as i64,
+    ] {
+        for &b in &[1i64, -1, i64::MIN, 0xFFFF_FFFF_0000_0001u64 as i64] {
+            wasmdiff::run_differential_wasm(
+                &chain,
+                &[Value::I64(a), Value::I64(b), Value::I64(a ^ b)],
+            );
+        }
+    }
+}

@@ -549,6 +549,24 @@ fn print_inst(f: &Func, inst: &Inst, m: &Module, prev_const0: Option<u32>) -> St
         Inst::IntCmpImm { ty, op, a, imm } => format!("{}.{} v{a} {imm}", ty.prefix(), op.name()),
         Inst::Convert { op, a } => format!("{} v{a}", op.sig().0),
         Inst::Select { cond, a, b } => format!("select v{cond} v{a} v{b}"),
+        Inst::WideMul { signed, a, b } => {
+            let op = if signed {
+                "i64.mul_wide_s"
+            } else {
+                "i64.mul_wide_u"
+            };
+            format!("{op} v{a} v{b}")
+        }
+        Inst::WideAddSub {
+            sub,
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        } => {
+            let op = if sub { "i64.sub128" } else { "i64.add128" };
+            format!("{op} v{a_lo} v{a_hi} v{b_lo} v{b_hi}")
+        }
         // `{:?}` gives the shortest round-tripping form with a decimal point
         // (e.g. `2.0`, `1.5`, `-3.25`), so it re-tokenizes as a number. A NaN whose
         // payload differs from the canonical quiet NaN cannot survive `{:?}` (which
@@ -3644,6 +3662,33 @@ impl<'a> Parser<'a> {
             }
             let b = self.value(names)?;
             return Ok(Inst::IntCmp { ty, op: o, a, b });
+        }
+        if ty == IntTy::I64 {
+            match suffix {
+                "mul_wide_u" | "mul_wide_s" => {
+                    let a = self.value(names)?;
+                    let b = self.value(names)?;
+                    return Ok(Inst::WideMul {
+                        signed: suffix == "mul_wide_s",
+                        a,
+                        b,
+                    });
+                }
+                "add128" | "sub128" => {
+                    let a_lo = self.value(names)?;
+                    let a_hi = self.value(names)?;
+                    let b_lo = self.value(names)?;
+                    let b_hi = self.value(names)?;
+                    return Ok(Inst::WideAddSub {
+                        sub: suffix == "sub128",
+                        a_lo,
+                        a_hi,
+                        b_lo,
+                        b_hi,
+                    });
+                }
+                _ => {}
+            }
         }
         err(format!("unknown opcode `{op}`"))
     }

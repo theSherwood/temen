@@ -182,7 +182,9 @@ fn check_one(
     let mut fuel = 10_000u64;
     let ir = run(m, 0, &args, &mut fuel);
     let ok = match (&expected, &ir) {
-        (Ok(e), Ok(vs)) => vs.len() == 1 && value_matches(*e, &vs[0]),
+        (Ok(es), Ok(vs)) => {
+            vs.len() == es.len() && es.iter().zip(vs).all(|(e, v)| value_matches(*e, v))
+        }
         (Err(t), Err(tr)) => *tr == interp_trap(*t),
         _ => false,
     };
@@ -195,8 +197,8 @@ fn check_one(
         cfg
     }) {
         let ok = match (&expected, &bc_out.exit) {
-            (Ok(e), temen::kernel::ContextExit::Returned(rs)) => {
-                rs.len() == 1 && slot_matches(*e, rs[0])
+            (Ok(es), temen::kernel::ContextExit::Returned(rs)) => {
+                rs.len() == es.len() && es.iter().zip(rs).all(|(e, r)| slot_matches(*e, *r))
             }
             (Err(t), temen::kernel::ContextExit::Trapped(tr)) => {
                 tr.code() == interp_trap(*t).code()
@@ -208,7 +210,9 @@ fn check_one(
 
     if let Ok((out, _)) = cm.run(&slots, None, None) {
         let ok = match (&expected, &out) {
-            (Ok(e), JitOutcome::Returned(rs)) => rs.len() == 1 && slot_matches(*e, rs[0]),
+            (Ok(es), JitOutcome::Returned(rs)) => {
+                rs.len() == es.len() && es.iter().zip(rs).all(|(e, r)| slot_matches(*e, *r))
+            }
             (Err(t), JitOutcome::Trapped(k)) => *k == jit_trap(*t),
             _ => false,
         };

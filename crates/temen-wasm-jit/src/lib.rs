@@ -5679,6 +5679,141 @@ fn emit_block_body(
                 code.push(OP_SELECT);
                 set_result(cx, code, k, &mut next_val);
             }
+            // Scalar 64×64→128 wide integer arithmetic (#3528): pure core-wasm 1.0 lowering
+            // (no browser wide_arithmetic proposal dependency). All operand reads complete
+            // before either destination local is written so operand/result slot reuse cannot alias.
+            Inst::WideMul { signed, a, b: rb } => {
+                let dst_lo = cx.local_of[next_val];
+                let dst_hi = cx.local_of[next_val + 1];
+                let ea = cx.ea_l;
+                let push_i64 = |code: &mut Vec<u8>, c: i64| {
+                    code.push(OP_I64_CONST);
+                    sleb64(code, c);
+                };
+                let lo32 = |code: &mut Vec<u8>, v: u32| {
+                    get(code, cx, v);
+                    push_i64(code, 0xFFFF_FFFF);
+                    code.push(0x83); // i64.and
+                };
+                let hi32 = |code: &mut Vec<u8>, v: u32| {
+                    get(code, cx, v);
+                    push_i64(code, 32);
+                    code.push(0x88); // i64.shr_u
+                };
+                // 1. hh = (a >> 32) * (b >> 32)
+                hi32(code, *a);
+                hi32(code, *rb);
+                code.push(0x7e); // i64.mul
+                                 // 2. lh = (a & lo) * (b >> 32); stack: [hh + (lh >> 32)], ea = lh
+                lo32(code, *a);
+                hi32(code, *rb);
+                code.push(0x7e); // i64.mul
+                code.push(OP_LOCAL_TEE);
+                uleb(code, ea as u64);
+                push_i64(code, 32);
+                code.push(0x88); // i64.shr_u
+                code.push(0x7c); // i64.add
+                                 // 3. cross = (lh & lo) + ((a & lo)*(b & lo) >> 32) + (hl & lo)
+                code.push(OP_LOCAL_GET);
+                uleb(code, ea as u64);
+                push_i64(code, 0xFFFF_FFFF);
+                code.push(0x83); // i64.and
+                lo32(code, *a);
+                lo32(code, *rb);
+                code.push(0x7e); // i64.mul
+                push_i64(code, 32);
+                code.push(0x88); // i64.shr_u
+                code.push(0x7c); // i64.add
+                hi32(code, *a);
+                lo32(code, *rb);
+                code.push(0x7e); // i64.mul
+                code.push(OP_LOCAL_TEE);
+                uleb(code, ea as u64); // ea = hl
+                push_i64(code, 0xFFFF_FFFF);
+                code.push(0x83); // i64.and
+                code.push(0x7c); // i64.add
+                push_i64(code, 32);
+                code.push(0x88); // i64.shr_u -> cross >> 32
+                code.push(0x7c); // i64.add
+                                 // 4. + (hl >> 32) -> umulhi(a, b)
+                code.push(OP_LOCAL_GET);
+                uleb(code, ea as u64);
+                push_i64(code, 32);
+                code.push(0x88); // i64.shr_u
+                code.push(0x7c); // i64.add
+                                 // 5. signed adjustment: smulhi = umulhi - ((a >>s 63) & b) - ((b >>s 63) & a)
+                if *signed {
+                    get(code, cx, *a);
+                    push_i64(code, 63);
+                    code.push(0x87); // i64.shr_s
+                    get(code, cx, *rb);
+                    code.push(0x83); // i64.and
+                    code.push(0x7d); // i64.sub
+                    get(code, cx, *rb);
+                    push_i64(code, 63);
+                    code.push(0x87); // i64.shr_s
+                    get(code, cx, *a);
+                    code.push(0x83); // i64.and
+                    code.push(0x7d); // i64.sub
+                }
+                // 6. lo = a * b (after all operand reads), then store lo and hi.
+                get(code, cx, *a);
+                get(code, cx, *rb);
+                code.push(0x7e); // i64.mul
+                code.push(OP_LOCAL_SET);
+                uleb(code, dst_lo as u64);
+                code.push(OP_LOCAL_SET);
+                uleb(code, dst_hi as u64);
+                next_val += 2;
+            }
+            Inst::WideAddSub {
+                sub,
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+            } => {
+                let dst_lo = cx.local_of[next_val];
+                let dst_hi = cx.local_of[next_val + 1];
+                let ea = cx.ea_l;
+                if !*sub {
+                    // lo = a_lo + b_lo; carry = (lo <u a_lo); hi = a_hi + b_hi + carry
+                    get(code, cx, *a_lo);
+                    get(code, cx, *b_lo);
+                    code.push(0x7c); // i64.add
+                    code.push(OP_LOCAL_TEE);
+                    uleb(code, ea as u64);
+                    get(code, cx, *a_lo);
+                    code.push(0x54); // i64.lt_u
+                    code.push(0xad); // i64.extend_i32_u
+                    get(code, cx, *a_hi);
+                    get(code, cx, *b_hi);
+                    code.push(0x7c); // i64.add
+                    code.push(0x7c); // i64.add
+                } else {
+                    // lo = a_lo - b_lo; borrow = (a_lo <u b_lo); hi = a_hi - b_hi - borrow
+                    get(code, cx, *a_lo);
+                    get(code, cx, *b_lo);
+                    code.push(0x7d); // i64.sub
+                    code.push(OP_LOCAL_SET);
+                    uleb(code, ea as u64);
+                    get(code, cx, *a_hi);
+                    get(code, cx, *b_hi);
+                    code.push(0x7d); // i64.sub
+                    get(code, cx, *a_lo);
+                    get(code, cx, *b_lo);
+                    code.push(0x54); // i64.lt_u
+                    code.push(0xad); // i64.extend_i32_u
+                    code.push(0x7d); // i64.sub
+                }
+                code.push(OP_LOCAL_SET);
+                uleb(code, dst_hi as u64);
+                code.push(OP_LOCAL_GET);
+                uleb(code, ea as u64);
+                code.push(OP_LOCAL_SET);
+                uleb(code, dst_lo as u64);
+                next_val += 2;
+            }
             // Standalone fence: a pure ordering barrier with no data effect. Over a shared memory it
             // orders this agent's accesses against the others' (`atomic.fence`); over an unshared one
             // there are no others, so it is observably a no-op and emits nothing (#2608).

@@ -184,6 +184,34 @@ pub enum BcOp {
         op: IntUnOp,
         a: u32,
     },
+    /// Widening 64×64→128 unsigned multiply (`i64.mul_wide_u`): writes `(lo, hi)` to `(dst, dst+1)`.
+    WideMulU {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    /// Widening 64×64→128 signed multiply (`i64.mul_wide_s`): writes `(lo, hi)` to `(dst, dst+1)`.
+    WideMulS {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    /// 128-bit wrapping add (`i64.add128`): writes `(lo, hi)` to `(dst, dst+1)`.
+    WideAdd128 {
+        dst: u32,
+        a_lo: u32,
+        a_hi: u32,
+        b_lo: u32,
+        b_hi: u32,
+    },
+    /// 128-bit wrapping sub (`i64.sub128`): writes `(lo, hi)` to `(dst, dst+1)`.
+    WideSub128 {
+        dst: u32,
+        a_lo: u32,
+        a_hi: u32,
+        b_lo: u32,
+        b_hi: u32,
+    },
     Eqz32 {
         dst: u32,
         a: u32,
@@ -1371,6 +1399,46 @@ fn compile_func(
                     a: r(*a),
                     b: r(*b),
                     c: r(*c),
+                },
+                Inst::WideMul {
+                    signed: false,
+                    a,
+                    b,
+                } => BcOp::WideMulU {
+                    dst,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::WideMul { signed: true, a, b } => BcOp::WideMulS {
+                    dst,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::WideAddSub {
+                    sub: false,
+                    a_lo,
+                    a_hi,
+                    b_lo,
+                    b_hi,
+                } => BcOp::WideAdd128 {
+                    dst,
+                    a_lo: r(*a_lo),
+                    a_hi: r(*a_hi),
+                    b_lo: r(*b_lo),
+                    b_hi: r(*b_hi),
+                },
+                Inst::WideAddSub {
+                    sub: true,
+                    a_lo,
+                    a_hi,
+                    b_lo,
+                    b_hi,
+                } => BcOp::WideSub128 {
+                    dst,
+                    a_lo: r(*a_lo),
+                    a_hi: r(*a_hi),
+                    b_lo: r(*b_lo),
+                    b_hi: r(*b_hi),
                 },
                 Inst::FCmp {
                     ty: FloatTy::F32,

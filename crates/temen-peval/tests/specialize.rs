@@ -2113,6 +2113,53 @@ fn folds_fma() {
 }
 
 #[test]
+fn specializes_wide_arithmetic_const_and_residual_3528() {
+    // 1. All-constant wide_mul + add128 + sub128 folds completely during specialization.
+    let const_mod = temen_text::parse_module(
+        "func (i64) -> (i64) {\n\
+         block 0 (va: i64) {\n\
+           vb = i64.const -7046029254386353131\n\
+           vplo, vphi = i64.mul_wide_u va vb\n\
+           vslo, vshi = i64.mul_wide_s va vb\n\
+           val, vah = i64.add128 vplo vphi vslo vshi\n\
+           vdl, vdh = i64.sub128 val vah vb va\n\
+           vr = i64.xor vdl vdh\n\
+           return vr\n\
+         }\n}\n",
+    )
+    .unwrap();
+    let folded = specialize(&const_mod, 0, &[SpecArg::ConstI64(-1)])
+        .expect("const wide-arith must specialize");
+    temen_verify::verify_module(&folded).unwrap();
+    assert!(
+        !folded.funcs[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::WideMul { .. } | Inst::WideAddSub { .. })),
+        "all-constant wide ops should fold away completely"
+    );
+    let mut f1 = 10_000u64;
+    let mut f2 = 10_000u64;
+    assert_eq!(
+        temen_interp::run(&const_mod, 0, &[temen_interp::Value::I64(-1)], &mut f1).unwrap(),
+        temen_interp::run(&folded, 0, &[], &mut f2).unwrap()
+    );
+
+    // 2. Dynamic operand leaves residual 2-result WideMul/WideAddSub with matching semantics.
+    let residual = specialize(&const_mod, 0, &[SpecArg::Dynamic])
+        .expect("dynamic wide-arith must specialize residually");
+    temen_verify::verify_module(&residual).unwrap();
+    for x in [0i64, 1, -1, i64::MIN, i64::MAX, 0x1234_5678_9ABC_DEF0] {
+        let mut f1 = 10_000u64;
+        let mut f2 = 10_000u64;
+        assert_eq!(
+            temen_interp::run(&const_mod, 0, &[temen_interp::Value::I64(x)], &mut f1).unwrap(),
+            temen_interp::run(&residual, 0, &[temen_interp::Value::I64(x)], &mut f2).unwrap()
+        );
+    }
+}
+
+#[test]
 fn folds_int_float_conversions() {
     // Saturating float→int (total: NaN -> 0, out-of-range saturates).
     for op in FToI::ALL {

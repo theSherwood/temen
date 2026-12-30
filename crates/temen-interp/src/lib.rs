@@ -959,6 +959,40 @@ fn eval_module(
                         ));
                         frame.vals.push(v);
                     }
+                    Inst::WideMul { signed, a, b } => {
+                        let av = get_i64(&frame.vals, *a)?;
+                        let bv = get_i64(&frame.vals, *b)?;
+                        let (lo, hi) = if *signed {
+                            let p = i128::from(av) * i128::from(bv);
+                            (p as i64, (p >> 64) as i64)
+                        } else {
+                            let p = u128::from(av as u64) * u128::from(bv as u64);
+                            (p as i64, (p >> 64) as i64)
+                        };
+                        frame.vals.push(Reg::from_i64(lo));
+                        frame.vals.push(Reg::from_i64(hi));
+                    }
+                    Inst::WideAddSub {
+                        sub,
+                        a_lo,
+                        a_hi,
+                        b_lo,
+                        b_hi,
+                    } => {
+                        let al = get_i64(&frame.vals, *a_lo)? as u64;
+                        let ah = get_i64(&frame.vals, *a_hi)? as u64;
+                        let bl = get_i64(&frame.vals, *b_lo)? as u64;
+                        let bh = get_i64(&frame.vals, *b_hi)? as u64;
+                        let av = (u128::from(ah) << 64) | u128::from(al);
+                        let bv = (u128::from(bh) << 64) | u128::from(bl);
+                        let r = if *sub {
+                            av.wrapping_sub(bv)
+                        } else {
+                            av.wrapping_add(bv)
+                        };
+                        frame.vals.push(Reg::from_i64(r as i64));
+                        frame.vals.push(Reg::from_i64((r >> 64) as i64));
+                    }
                     _ => {
                         if let Some(v) = eval_inst(inst, &frame.vals, mem)? {
                             frame.vals.push(v);
@@ -1354,6 +1388,8 @@ fn eval_inst(inst: &Inst, vals: &[Reg], mem: &mut Option<OracleMem>) -> Result<O
         )),
         Inst::VReduce { op, a } => Reg::from_i32(eval_vreduce(*op, get(vals, *a)?.v128())),
         Inst::Shuffle { .. }
+        | Inst::WideMul { .. }
+        | Inst::WideAddSub { .. }
         | Inst::Call { .. }
         | Inst::CallIndirect { .. }
         | Inst::CapCall { .. }

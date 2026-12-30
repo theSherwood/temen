@@ -19133,51 +19133,20 @@ fn i128_icmp(
     bin32(ctx, BinOp::Or, hi_strict, lo_and)
 }
 
-/// Emit an inline unsigned 64×64→64 **high-half multiply** (`umulhi`) via the 32×32 schoolbook
-/// expansion: with `a = ah·2³² + al`, `b = bh·2³² + bl`, the high word of `a·b` is
-/// `ah·bh + (al·bh)>>32 + (ah·bl)>>32 + cross>>32` where `cross = (al·bl)>>32 + (al·bh & lo) + (ah·bl & lo)`.
-/// The engine has no scalar high-multiply primitive, so the i128 mulhi idiom lowers to this. Returns the
-/// block-local index holding the high 64 bits of `a*b`.
-fn emit_umulhi(ctx: &mut BlockCtx, a: ValIdx, b: ValIdx) -> ValIdx {
-    let mask = ctx.const_i64(0xFFFF_FFFF);
-    let sh = ctx.const_i64(32);
-    fn ibin(ctx: &mut BlockCtx, op: BinOp, a: ValIdx, b: ValIdx) -> ValIdx {
-        ctx.push(Inst::IntBin {
-            ty: IntTy::I64,
-            op,
+/// Emit an unsigned 64×64→128 widening multiply via `Inst::WideMul` (`#3528`), returning
+/// `(lo, hi)` block-local value indices.
+fn emit_mul_wide_u(ctx: &mut BlockCtx, a: ValIdx, b: ValIdx) -> (ValIdx, ValIdx) {
+    let rs = ctx.push_multi(
+        Inst::WideMul {
+            signed: false,
             a,
             b,
-        })
-    }
-    let al = ibin(ctx, BinOp::And, a, mask);
-    let ah = ibin(ctx, BinOp::ShrU, a, sh);
-    let bl = ibin(ctx, BinOp::And, b, mask);
-    let bh = ibin(ctx, BinOp::ShrU, b, sh);
-    let ll = ibin(ctx, BinOp::Mul, al, bl);
-    let lh = ibin(ctx, BinOp::Mul, al, bh);
-    let hl = ibin(ctx, BinOp::Mul, ah, bl);
-    let hh = ibin(ctx, BinOp::Mul, ah, bh);
-    // cross = (ll >> 32) + (lh & lo) + (hl & lo) — bounded by 3·(2³²−1) < 2³⁴, so it cannot overflow i64.
-    let ll_hi = ibin(ctx, BinOp::ShrU, ll, sh);
-    let lh_lo = ibin(ctx, BinOp::And, lh, mask);
-    let hl_lo = ibin(ctx, BinOp::And, hl, mask);
-    let c1 = ibin(ctx, BinOp::Add, ll_hi, lh_lo);
-    let cross = ibin(ctx, BinOp::Add, c1, hl_lo);
-    // hi = hh + (lh >> 32) + (hl >> 32) + (cross >> 32)
-    let lh_hi = ibin(ctx, BinOp::ShrU, lh, sh);
-    let hl_hi = ibin(ctx, BinOp::ShrU, hl, sh);
-    let cross_hi = ibin(ctx, BinOp::ShrU, cross, sh);
-    let s1 = ibin(ctx, BinOp::Add, hh, lh_hi);
-    let s2 = ibin(ctx, BinOp::Add, s1, hl_hi);
-    ibin(ctx, BinOp::Add, s2, cross_hi)
+        },
+        2,
+    );
+    (rs[0], rs[1])
 }
 
-/// I14 tier 2 — recognize the i128 **widening-multiply** idiom and lower it without ever materializing a
-/// 128-bit value. `-O2` clang emits `zext i64 → mul i128 → lshr 64 → trunc i64` for `(u128)a*b >> 64`
-/// (a 64×64→128 mulhi; the low half is a plain `mul i64`). Each i128 SSA value is tracked symbolically
-/// ([`I128Sym`]); a concrete i64 op is emitted only at the `trunc` — the source for a `zext`'s low half,
-/// `mul` for a product's low half, an inline [`emit_umulhi`] for its high half. Any i128 use outside this
-/// idiom fails closed (`Unsupported`) — never a miscompile. `Ok(true)` ⇒ handled an i128 idiom op.
 /// Which double-word shift to lower.
 #[derive(Clone, Copy)]
 enum I128ShiftKind {
@@ -19392,34 +19361,45 @@ fn lower_i128(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
         I::Xor(x) if is_i128(&x.operand0) => {
             i128_bitwise(ctx, &x.operand0, &x.operand1, &x.dest, BinOp::Xor)
         }
-        // add: lo = alo + blo; hi = ahi + bhi + carry, where carry = (lo <u alo).
+        // add: `(alo, ahi) + (blo, bhi)` via native `i64.add128` (#3528).
         I::Add(x) if is_i128(&x.operand0) => {
             let (alo, ahi) = i128_parts(ctx, &x.operand0)?;
             let (blo, bhi) = i128_parts(ctx, &x.operand1)?;
-            let lo = i64bin(ctx, BinOp::Add, alo, blo);
-            let carry = i64cmp_ext(ctx, CmpOp::LtU, lo, alo);
-            let hi0 = i64bin(ctx, BinOp::Add, ahi, bhi);
-            let hi = i64bin(ctx, BinOp::Add, hi0, carry);
-            set_i128(ctx, &x.dest, lo, hi);
+            let rs = ctx.push_multi(
+                Inst::WideAddSub {
+                    sub: false,
+                    a_lo: alo,
+                    a_hi: ahi,
+                    b_lo: blo,
+                    b_hi: bhi,
+                },
+                2,
+            );
+            set_i128(ctx, &x.dest, rs[0], rs[1]);
             Ok(true)
         }
-        // sub: lo = alo - blo; hi = ahi - bhi - borrow, where borrow = (alo <u blo).
+        // sub: `(alo, ahi) - (blo, bhi)` via native `i64.sub128` (#3528).
         I::Sub(x) if is_i128(&x.operand0) => {
             let (alo, ahi) = i128_parts(ctx, &x.operand0)?;
             let (blo, bhi) = i128_parts(ctx, &x.operand1)?;
-            let lo = i64bin(ctx, BinOp::Sub, alo, blo);
-            let borrow = i64cmp_ext(ctx, CmpOp::LtU, alo, blo);
-            let hi0 = i64bin(ctx, BinOp::Sub, ahi, bhi);
-            let hi = i64bin(ctx, BinOp::Sub, hi0, borrow);
-            set_i128(ctx, &x.dest, lo, hi);
+            let rs = ctx.push_multi(
+                Inst::WideAddSub {
+                    sub: true,
+                    a_lo: alo,
+                    a_hi: ahi,
+                    b_lo: blo,
+                    b_hi: bhi,
+                },
+                2,
+            );
+            set_i128(ctx, &x.dest, rs[0], rs[1]);
             Ok(true)
         }
-        // mul: lo = alo·blo; hi = umulhi(alo,blo) + alo·bhi + ahi·blo (mod 2⁶⁴).
+        // mul: `(lo, mh) = i64.mul_wide_u(alo, blo); hi = mh + alo·bhi + ahi·blo (mod 2⁶⁴)` (#3528).
         I::Mul(x) if is_i128(&x.operand0) => {
             let (alo, ahi) = i128_parts(ctx, &x.operand0)?;
             let (blo, bhi) = i128_parts(ctx, &x.operand1)?;
-            let lo = i64bin(ctx, BinOp::Mul, alo, blo);
-            let mh = emit_umulhi(ctx, alo, blo);
+            let (lo, mh) = emit_mul_wide_u(ctx, alo, blo);
             let ab = i64bin(ctx, BinOp::Mul, alo, bhi);
             let cd = i64bin(ctx, BinOp::Mul, ahi, blo);
             let t = i64bin(ctx, BinOp::Add, mh, ab);
@@ -19537,18 +19517,12 @@ fn lower_i256(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
         I::Mul(x) if is_i256(&x.operand0) => {
             let a = i256_parts(ctx, &x.operand0)?;
             let b = i256_parts(ctx, &x.operand1)?;
-            let p00l = i64bin(ctx, BinOp::Mul, a[0], b[0]);
-            let p00h = emit_umulhi(ctx, a[0], b[0]);
-            let p01l = i64bin(ctx, BinOp::Mul, a[0], b[1]);
-            let p01h = emit_umulhi(ctx, a[0], b[1]);
-            let p10l = i64bin(ctx, BinOp::Mul, a[1], b[0]);
-            let p10h = emit_umulhi(ctx, a[1], b[0]);
-            let p02l = i64bin(ctx, BinOp::Mul, a[0], b[2]);
-            let p02h = emit_umulhi(ctx, a[0], b[2]);
-            let p11l = i64bin(ctx, BinOp::Mul, a[1], b[1]);
-            let p11h = emit_umulhi(ctx, a[1], b[1]);
-            let p20l = i64bin(ctx, BinOp::Mul, a[2], b[0]);
-            let p20h = emit_umulhi(ctx, a[2], b[0]);
+            let (p00l, p00h) = emit_mul_wide_u(ctx, a[0], b[0]);
+            let (p01l, p01h) = emit_mul_wide_u(ctx, a[0], b[1]);
+            let (p10l, p10h) = emit_mul_wide_u(ctx, a[1], b[0]);
+            let (p02l, p02h) = emit_mul_wide_u(ctx, a[0], b[2]);
+            let (p11l, p11h) = emit_mul_wide_u(ctx, a[1], b[1]);
+            let (p20l, p20h) = emit_mul_wide_u(ctx, a[2], b[0]);
             let p03l = i64bin(ctx, BinOp::Mul, a[0], b[3]);
             let p12l = i64bin(ctx, BinOp::Mul, a[1], b[2]);
             let p21l = i64bin(ctx, BinOp::Mul, a[2], b[1]);

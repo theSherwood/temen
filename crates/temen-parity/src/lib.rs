@@ -229,6 +229,10 @@ pub fn parity(inst: &Inst) -> [Cell; 4] {
         // Unary integer ops: all lower on both JITs (`i32.extend32_s` is an identity no-op on wasm-JIT, #3507).
         Inst::IntUn { .. } => row(F, F),
 
+        // Scalar 64×64→128 wide integer arithmetic (#3528): Cranelift lowers to native I128
+        // hardware ops (`mul`/`mulx`/`add`+`adc`, `umulh`/`adds`+`adcs`); wasm-JIT emits core-wasm 1.0.
+        Inst::WideMul { .. } | Inst::WideAddSub { .. } => row(F, F),
+
         // Scalar fused multiply-add: Cranelift has `fma`; core wasm has no scalar FMA opcode.
         Inst::Fma { .. } => row(F, cell(Status::Declines, NO_WASM_OP)),
 
