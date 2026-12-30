@@ -959,39 +959,8 @@ fn eval_module(
                         ));
                         frame.vals.push(v);
                     }
-                    Inst::WideMul { signed, a, b } => {
-                        let av = get_i64(&frame.vals, *a)?;
-                        let bv = get_i64(&frame.vals, *b)?;
-                        let (lo, hi) = if *signed {
-                            let p = i128::from(av) * i128::from(bv);
-                            (p as i64, (p >> 64) as i64)
-                        } else {
-                            let p = u128::from(av as u64) * u128::from(bv as u64);
-                            (p as i64, (p >> 64) as i64)
-                        };
-                        frame.vals.push(Reg::from_i64(lo));
-                        frame.vals.push(Reg::from_i64(hi));
-                    }
-                    Inst::WideAddSub {
-                        sub,
-                        a_lo,
-                        a_hi,
-                        b_lo,
-                        b_hi,
-                    } => {
-                        let al = get_i64(&frame.vals, *a_lo)? as u64;
-                        let ah = get_i64(&frame.vals, *a_hi)? as u64;
-                        let bl = get_i64(&frame.vals, *b_lo)? as u64;
-                        let bh = get_i64(&frame.vals, *b_hi)? as u64;
-                        let av = (u128::from(ah) << 64) | u128::from(al);
-                        let bv = (u128::from(bh) << 64) | u128::from(bl);
-                        let r = if *sub {
-                            av.wrapping_sub(bv)
-                        } else {
-                            av.wrapping_add(bv)
-                        };
-                        frame.vals.push(Reg::from_i64(r as i64));
-                        frame.vals.push(Reg::from_i64((r >> 64) as i64));
+                    Inst::WideMul { .. } | Inst::WideAddSub { .. } => {
+                        eval_wide(inst, &mut frame.vals)?;
                     }
                     _ => {
                         if let Some(v) = eval_inst(inst, &frame.vals, mem)? {
@@ -1403,6 +1372,49 @@ fn eval_inst(inst: &Inst, vals: &[Reg], mem: &mut Option<OracleMem>) -> Result<O
         | Inst::MemoryNotify { .. } => return Ok(None),
     };
     Ok(Some(v))
+}
+
+#[cold]
+#[inline(never)]
+fn eval_wide(inst: &Inst, vals: &mut Vals) -> Result<(), Trap> {
+    match inst {
+        Inst::WideMul { signed, a, b } => {
+            let av = get_i64(vals, *a)?;
+            let bv = get_i64(vals, *b)?;
+            let (lo, hi) = if *signed {
+                let p = i128::from(av) * i128::from(bv);
+                (p as i64, (p >> 64) as i64)
+            } else {
+                let p = u128::from(av as u64) * u128::from(bv as u64);
+                (p as i64, (p >> 64) as i64)
+            };
+            vals.push(Reg::from_i64(lo));
+            vals.push(Reg::from_i64(hi));
+        }
+        Inst::WideAddSub {
+            sub,
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        } => {
+            let al = get_i64(vals, *a_lo)? as u64;
+            let ah = get_i64(vals, *a_hi)? as u64;
+            let bl = get_i64(vals, *b_lo)? as u64;
+            let bh = get_i64(vals, *b_hi)? as u64;
+            let av = (u128::from(ah) << 64) | u128::from(al);
+            let bv = (u128::from(bh) << 64) | u128::from(bl);
+            let r = if *sub {
+                av.wrapping_sub(bv)
+            } else {
+                av.wrapping_add(bv)
+            };
+            vals.push(Reg::from_i64(r as i64));
+            vals.push(Reg::from_i64((r >> 64) as i64));
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }
 
 #[inline(never)]

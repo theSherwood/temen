@@ -2362,24 +2362,6 @@ pub enum Inst {
         a: ValIdx,
         b: ValIdx,
     },
-    /// Widening 64×64→128 integer multiply (`i64.mul_wide_u` / `i64.mul_wide_s`, `#3528`):
-    /// multiplies two `i64` operands (unsigned when `!signed`, signed when `signed`) and yields
-    /// `(lo: i64, hi: i64)` (pure, never traps).
-    WideMul {
-        signed: bool,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// 128-bit wrapping add/sub (`i64.add128` / `i64.sub128`, `#3528`): computes
-    /// `(a_lo, a_hi) ± (b_lo, b_hi) mod 2^128` over four `i64` operands and yields
-    /// `(lo: i64, hi: i64)` (pure, never traps).
-    WideAddSub {
-        sub: bool,
-        a_lo: ValIdx,
-        a_hi: ValIdx,
-        b_lo: ValIdx,
-        b_hi: ValIdx,
-    },
     /// `f32`/`f64` constants, stored as raw bits for exact (NaN-safe) round-tripping.
     ConstF32(u32),
     ConstF64(u64),
@@ -2856,6 +2838,24 @@ pub enum Inst {
     VReduce {
         op: VReduceOp,
         a: ValIdx,
+    },
+    /// Widening 64×64→128 integer multiply (`i64.mul_wide_u` / `i64.mul_wide_s`, `#3528`):
+    /// multiplies two `i64` operands (unsigned when `!signed`, signed when `signed`) and yields
+    /// `(lo: i64, hi: i64)` (pure, never traps).
+    WideMul {
+        signed: bool,
+        a: ValIdx,
+        b: ValIdx,
+    },
+    /// 128-bit wrapping add/sub (`i64.add128` / `i64.sub128`, `#3528`): computes
+    /// `(a_lo, a_hi) ± (b_lo, b_hi) mod 2^128` over four `i64` operands and yields
+    /// `(lo: i64, hi: i64)` (pure, never traps).
+    WideAddSub {
+        sub: bool,
+        a_lo: ValIdx,
+        a_hi: ValIdx,
+        b_lo: ValIdx,
+        b_hi: ValIdx,
     },
 }
 
