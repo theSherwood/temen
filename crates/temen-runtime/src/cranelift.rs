@@ -4532,6 +4532,51 @@ pub(crate) fn run_cranelift_session_call(
     )
 }
 
+fn handle_cranelift_parent_or_root_freeze(
+    world: &Arc<DomainWorld>,
+    snap: temen_snapshot::runtime::ContextFramesSnap,
+    tls: i64,
+) -> Result<ExecState, ContextExit> {
+    *world
+        .frozen_root_tls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(tls);
+    world.push_captured_frame(snap.clone());
+    if world.is_parent_child_freeze_in_progress() {
+        world.propagate_freeze_to_children();
+        world
+            .waits
+            .wake_domain(world.domain.id, WakeReason::Freeze, false);
+        release_carrier_lane();
+        while world.join_all_os_threads_nonempty() {}
+        world.join_all_os_threads();
+        unwind_live_cranelift_fibers_for_freeze(world);
+        if world.quiesce_for_parent_freeze_and_wait() {
+            if !reacquire_carrier_lane(|| world.domain.terminal_exit().is_some()) {
+                return Err(world
+                    .domain
+                    .terminal_exit()
+                    .unwrap_or(ContextExit::Trapped(Trap::ThreadFault)));
+            }
+            let Some((bc_code, bc_table)) = world.thaw_bytecode_code_and_table() else {
+                return Err(ContextExit::Trapped(Trap::OutOfFuel));
+            };
+            return ExecState::restore_frames(
+                bc_code.as_ref(),
+                bc_table.as_deref(),
+                &snap,
+                temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
+            )
+            .map_err(|_| ContextExit::Trapped(Trap::OutOfFuel));
+        }
+        return Err(world
+            .domain
+            .terminal_exit()
+            .unwrap_or_else(|| ContextExit::Returned(Vec::new())));
+    }
+    Err(finish_cranelift_frame_freeze(world, tls))
+}
+
 fn finish_cranelift_frame_freeze(world: &Arc<DomainWorld>, tls: i64) -> ContextExit {
     world.propagate_freeze_to_children();
     world
@@ -4615,12 +4660,13 @@ fn run_cranelift_entry_inner(
             ) {
                 ResumedExecOutcome::Finished(exit) => break exit,
                 ResumedExecOutcome::Frozen(snap) => {
-                    *world
-                        .frozen_root_tls
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(tls);
-                    world.push_captured_frame(snap);
-                    break finish_cranelift_frame_freeze(world, tls);
+                    match handle_cranelift_parent_or_root_freeze(world, snap, tls) {
+                        Ok(resumed) => {
+                            cur_resumed = Some(resumed);
+                            continue;
+                        }
+                        Err(exit) => break exit,
+                    }
                 }
                 ResumedExecOutcome::ExecCommitted(next_entry, next_args) => {
                     cur_entry = next_entry;
@@ -4693,12 +4739,13 @@ fn run_cranelift_entry_inner(
                         ) else {
                             break ContextExit::Trapped(Trap::OutOfFuel);
                         };
-                        *world
-                            .frozen_root_tls
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(tls);
-                        world.push_captured_frame(snap);
-                        break finish_cranelift_frame_freeze(world, tls);
+                        match handle_cranelift_parent_or_root_freeze(world, snap, tls) {
+                            Ok(resumed) => {
+                                cur_resumed = Some(resumed);
+                                continue;
+                            }
+                            Err(exit) => break exit,
+                        }
                     }
                 }
             }

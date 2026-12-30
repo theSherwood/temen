@@ -564,6 +564,7 @@ pub(crate) struct CoopSpawn {
 #[derive(Clone)]
 pub(crate) enum WaitCheck {
     ChildJoinExit(Arc<DomainWorld>),
+    ChildFreezeQuiesced(Arc<DomainWorld>),
     ThreadExit {
         world: Arc<DomainWorld>,
         handle: i32,
@@ -584,6 +585,10 @@ impl WaitCheck {
     pub(crate) fn still_waiting(&self) -> bool {
         match self {
             WaitCheck::ChildJoinExit(world) => world.child_join_exit().is_none(),
+            WaitCheck::ChildFreezeQuiesced(world) => {
+                let cf = world.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+                cf.in_progress && !cf.quiesced && world.domain.terminal_exit().is_none()
+            }
             WaitCheck::ThreadExit { world, handle } => world.is_thread_running(*handle),
             WaitCheck::ServeInbox(q) => q.should_wait_inbox(),
             WaitCheck::ServeReply(slot) => slot.is_pending(),
@@ -2156,6 +2161,19 @@ impl Powerbox {
             self.names.insert(n.to_string(), pinned_h);
         }
         Ok(pinned_h)
+    }
+
+    /// Mark `handle`'s slot as retired/spent (`generation > generation_of(handle)`, `entry = None`)
+    /// so post-thaw calls on the old handle return `-EBADF` (`Named::Spent`) cleanly without
+    /// trapping `CapFault` (`#3548`).
+    pub(crate) fn mark_spent(&mut self, handle: i32) {
+        let slot = temen_ir::handles::slot_of(handle);
+        let gen = temen_ir::handles::generation_of(handle).max(1);
+        if handle >= 0 && slot < temen_ir::handles::SLOTS && self.caps.get(slot).is_none() {
+            let s = self.caps.slot_mut(slot);
+            s.generation = s.generation.max(gen.saturating_add(1));
+            self.active = true;
+        }
     }
 
     /// Register `(alias, target)` name aliases pointing at the same capability handle if `target`
@@ -7657,6 +7675,15 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
             }
         }
 
+        // op 7: `freeze_child(child_h, flags, base_digest_ptr, out_region_h, out_off, out_cap) -> bytes_written | -errno` (#3548)
+        7 => dispatch_instantiator_freeze_child(world, args),
+
+        // op 8: `thaw_child(rec_ptr, artifact_region_h, artifact_off, artifact_len) -> child_h | -errno` (#3548)
+        8 => dispatch_instantiator_thaw_child(world, args),
+
+        // op 9: `pause_child(child_h, paused) -> 0 | -errno` (#3548)
+        9 => dispatch_instantiator_pause_child(world, args),
+
         _ => CapOutcome::Trap(Trap::CapFault),
     }
 }
@@ -8118,6 +8145,462 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         linked_entry,
     );
     CapOutcome::Ready(vec![i64::from(child_handle)])
+}
+
+/// Hard DoS ceiling on a single `Instantiator.thaw_child` artifact buffer (256 MiB).
+const MAX_THAW_ARTIFACT_BYTES: u64 = 256 << 20;
+
+/// Op 7: `freeze_child(child_h, flags, base_digest_ptr, out_region_h, out_off, out_cap) -> bytes_written | -errno` (`#3548`).
+fn dispatch_instantiator_freeze_child(world: &Arc<DomainWorld>, args: &[i64]) -> CapOutcome {
+    use temen_ir::instantiator_freeze_flags as ff;
+
+    if args.len() < 6 {
+        return CapOutcome::Trap(Trap::CapFault);
+    }
+    if !world.powerbox.lock_read().holds_freeze_authority() {
+        return CapOutcome::Ready(vec![errno::EACCES]);
+    }
+
+    let child_h = args[0] as i32;
+    let flags = args[1] as u64;
+    let base_digest_ptr = args[2] as u64;
+    let out_region_h = args[3] as i32;
+    let out_off_i64 = args[4];
+    let out_cap_i64 = args[5];
+
+    if (flags & !ff::VALID_MASK) != 0 || out_off_i64 < 0 || out_cap_i64 < 0 {
+        return CapOutcome::Ready(vec![errno::EINVAL]);
+    }
+    let out_off = out_off_i64 as u64;
+    let out_cap = out_cap_i64 as u64;
+
+    let child_world = match world.lookup_child_domain(child_h) {
+        Ok(w) => w,
+        Err(out) => return out,
+    };
+    if child_world.domain.terminal_exit().is_some() {
+        let mut cf = child_world
+            .child_freeze
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cf.in_progress = false;
+        cf.quiesced = false;
+        cf.pending_artifact = None;
+        cf.pending_checkpoint_base = None;
+        return CapOutcome::Ready(vec![errno::EBADF]);
+    }
+
+    let base_digest = if (flags & ff::DELTA) != 0 {
+        let Some(mem) = world.guest_mem_arc() else {
+            return CapOutcome::Trap(Trap::MemoryFault);
+        };
+        let mut digest = [0u8; 32];
+        if mem.read_bytes(base_digest_ptr, &mut digest).is_err() {
+            return CapOutcome::Trap(Trap::MemoryFault);
+        }
+        Some(digest)
+    } else {
+        None
+    };
+
+    // Validate output destination BEFORE disturbing the child.
+    let out_region = if out_region_h == -1 {
+        if world.guest_mem_arc().is_none() {
+            return CapOutcome::Trap(Trap::MemoryFault);
+        }
+        None
+    } else {
+        let pb = world.powerbox.lock_read();
+        match pb.caps.name(out_region_h) {
+            Named::Forged => return CapOutcome::Trap(Trap::CapFault),
+            Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
+            Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
+                CapKind::SharedRegion { region, writable } => {
+                    if !*writable || region.is_write_sealed() {
+                        return CapOutcome::Ready(vec![errno::EACCES]);
+                    }
+                    if out_off
+                        .checked_add(out_cap)
+                        .is_none_or(|end| end > region.len())
+                    {
+                        return CapOutcome::Ready(vec![errno::EINVAL]);
+                    }
+                    Some(Arc::clone(region))
+                }
+                _ => return CapOutcome::Trap(Trap::CapFault),
+            },
+        }
+    };
+
+    let stop = (flags & ff::STOP) != 0;
+    let revoke_ext = (flags & ff::REVOKE_EXTERNAL_REGIONS) != 0;
+
+    let need_park_waitable = {
+        let mut cf = child_world
+            .child_freeze
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !cf.in_progress {
+            if let Some(req_base) = base_digest {
+                if !cf
+                    .last_checkpoint
+                    .as_ref()
+                    .is_some_and(|p| p.digest == req_base)
+                {
+                    return CapOutcome::Ready(vec![errno::ENOENT]);
+                }
+            }
+            cf.freeze_epoch = cf.freeze_epoch.wrapping_add(1);
+            cf.in_progress = true;
+            cf.quiesced = false;
+            cf.live_checkpoint = !stop;
+            cf.resume_after_wait = false;
+            cf.revoke_external_regions = revoke_ext;
+            cf.was_paused = child_world.domain.is_paused();
+            cf.pending_artifact = None;
+            cf.pending_checkpoint_base = None;
+            Some((cf.waitable, true))
+        } else if !cf.quiesced {
+            Some((cf.waitable, false))
+        } else {
+            None
+        }
+    };
+
+    if let Some((waitable, initiated)) = need_park_waitable {
+        if initiated && !child_world.trigger_frame_freeze() {
+            child_world.complete_parent_child_freeze(false, false);
+            return CapOutcome::Ready(vec![errno::EACCES]);
+        }
+        let key = WaitKey::Object(waitable);
+        world.runtime.register_wait_check(
+            key,
+            WaitCheck::ChildFreezeQuiesced(Arc::clone(&child_world)),
+        );
+        return CapOutcome::Park {
+            key,
+            deadline: None,
+            interruptible: true,
+        };
+    }
+
+    // Child is quiesced: capture (or serve cached retry artifact) and write to destination.
+    let bytes = match child_world.capture_parent_child_freeze_bytes(flags, base_digest) {
+        Ok(b) => b,
+        Err(e) => {
+            child_world.complete_parent_child_freeze(false, false);
+            return CapOutcome::Ready(vec![e]);
+        }
+    };
+    if (bytes.len() as u64) > out_cap {
+        if !stop {
+            child_world.complete_parent_child_freeze(false, false);
+        }
+        return CapOutcome::Ready(vec![errno::ENOSPC]);
+    }
+    if let Some(region) = out_region {
+        region.write_from(out_off, &bytes);
+    } else {
+        let Some(mem) = world.guest_mem_arc() else {
+            if !stop {
+                child_world.complete_parent_child_freeze(false, false);
+            }
+            return CapOutcome::Trap(Trap::MemoryFault);
+        };
+        if mem.write_bytes(out_off, &bytes).is_err() {
+            if !stop {
+                child_world.complete_parent_child_freeze(false, false);
+            }
+            return CapOutcome::Trap(Trap::MemoryFault);
+        }
+    }
+    child_world.complete_parent_child_freeze(stop, true);
+    CapOutcome::Ready(vec![bytes.len() as i64])
+}
+
+/// Op 8: `thaw_child(rec_ptr, artifact_region_h, artifact_off, artifact_len) -> child_h | -errno` (`#3548`).
+fn dispatch_instantiator_thaw_child(world: &Arc<DomainWorld>, args: &[i64]) -> CapOutcome {
+    if args.len() < 4 {
+        return CapOutcome::Trap(Trap::CapFault);
+    }
+    if !world.powerbox.lock_read().holds_freeze_authority() {
+        return CapOutcome::Ready(vec![errno::EACCES]);
+    }
+
+    let rec_ptr = args[0] as u64;
+    let artifact_region_h = args[1] as i32;
+    let artifact_off_i64 = args[2];
+    let artifact_len_i64 = args[3];
+
+    if artifact_off_i64 < 0
+        || artifact_len_i64 <= 0
+        || (artifact_len_i64 as u64) > MAX_THAW_ARTIFACT_BYTES
+    {
+        return CapOutcome::Ready(vec![errno::EINVAL]);
+    }
+    let artifact_off = artifact_off_i64 as u64;
+    let artifact_len = artifact_len_i64 as usize;
+
+    let Some(mem) = world.guest_mem_arc() else {
+        return CapOutcome::Trap(Trap::MemoryFault);
+    };
+    let mut rec_bytes = [0u8; SPAWN_REC_LEN];
+    if mem.read_bytes(rec_ptr, &mut rec_bytes).is_err() {
+        return CapOutcome::Trap(Trap::MemoryFault);
+    }
+    let Some(rec) = SpawnRec::parse(&rec_bytes) else {
+        return CapOutcome::Trap(Trap::CapFault);
+    };
+    if rec.grants_n > MAX_SPAWN_GRANTS {
+        return CapOutcome::Trap(Trap::CapFault);
+    }
+    if rec.pager != u32::MAX || rec.region != -1 || rec.args.1 != 0 {
+        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
+    }
+
+    // 1. Resolve code handle (Module or LinkedProgram).
+    enum ThawCode {
+        Module(Engine, bool),
+        LinkedProgram(Arc<LinkedProgram>),
+    }
+    let spawn_code = {
+        let pb = world.powerbox.lock_read();
+        match pb.caps.name(rec.modh) {
+            Named::Forged => return CapOutcome::Trap(Trap::CapFault),
+            Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
+            Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
+                CapKind::Code(CodeCap::Module {
+                    engine,
+                    durable_attested,
+                    ..
+                }) => ThawCode::Module(engine.clone(), *durable_attested),
+                CapKind::Code(CodeCap::LinkedProgram(prog)) => {
+                    ThawCode::LinkedProgram(Arc::clone(prog))
+                }
+                _ => return CapOutcome::Trap(Trap::CapFault),
+            },
+        }
+    };
+
+    // 2. Parse & validate grants before budget/artifact checks.
+    let parsed_grants = match parse_spawn_grants(world, mem.as_ref(), rec.grants_ptr, rec.grants_n)
+    {
+        Ok(p) => p,
+        Err(out) => return out,
+    };
+
+    // 3. Resolve child budget and D66 lane ceiling.
+    let child_budget = {
+        let pb = world.powerbox.lock_read();
+        match pb.caps.name(rec.budget) {
+            Named::Live(slot) => match pb.caps.get(slot).unwrap().kind {
+                CapKind::Budget(b) => b,
+                _ => return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Budget.errno()]),
+            },
+            Named::Spent | Named::Forged => {
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Budget.errno()])
+            }
+        }
+    };
+    let spawner_lanes = world.runtime.budgets.lanes_cap(world.domain.budget);
+    let child_req_lanes = world.runtime.budgets.requested_lanes(child_budget);
+    if spawner_lanes == 0
+        || world.runtime.budgets.lanes_cap(child_budget) == 0
+        || (child_req_lanes != u32::MAX
+            && spawner_lanes != u32::MAX
+            && child_req_lanes > spawner_lanes)
+    {
+        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Lanes.errno()]);
+    }
+
+    // 4. Materialize engine + canonical module digest.
+    let (child_engine, child_digest) = match spawn_code {
+        ThawCode::Module(eng, durable_attested) => {
+            if world.is_durable_run() && !durable_attested {
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+            }
+            if !eng.child_entry_ok() {
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+            }
+            let Some(digest) = eng.source_module().map(crate::durable::module_digest) else {
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+            };
+            (eng, digest)
+        }
+        ThawCode::LinkedProgram(prog) => {
+            let backend_matches = match world.engine() {
+                Engine::Bytecode(_) => prog.is_bytecode(),
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                Engine::Cranelift(_) => prog.is_cranelift(),
+            };
+            if !backend_matches || !prog.child_entry_ok() {
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+            }
+            let (entry_lib, entry_func) = prog.entry();
+            let child_jit_table_log2 = parsed_grants
+                .grants
+                .iter()
+                .filter_map(|(_, entry)| match entry.kind {
+                    CapKind::Jit { config, .. } => Some(config.table_log2),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let Ok(seed) =
+                prog.materialize_domain_seed(entry_lib, entry_func, child_jit_table_log2)
+            else {
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+            };
+            (seed.engine, prog.digest())
+        }
+    };
+
+    // 5. Read artifact bytes from caller linear memory or SharedRegion.
+    let mut artifact_bytes = vec![0u8; artifact_len];
+    if artifact_region_h == -1 {
+        if mem.read_bytes(artifact_off, &mut artifact_bytes).is_err() {
+            return CapOutcome::Trap(Trap::MemoryFault);
+        }
+    } else {
+        let region = {
+            let pb = world.powerbox.lock_read();
+            match pb.caps.name(artifact_region_h) {
+                Named::Forged => return CapOutcome::Trap(Trap::CapFault),
+                Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
+                Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
+                    CapKind::SharedRegion { region, .. } => Arc::clone(region),
+                    _ => return CapOutcome::Trap(Trap::CapFault),
+                },
+            }
+        };
+        if artifact_off
+            .checked_add(artifact_len as u64)
+            .is_none_or(|end| end > region.len())
+        {
+            return CapOutcome::Ready(vec![errno::EINVAL]);
+        }
+        region.read_into(artifact_off, &mut artifact_bytes);
+    }
+
+    // 6. Decode and verify artifact digest matches the resolved code handle fail-closed.
+    let Ok(art) = temen_snapshot::runtime::decode_runtime_artifact(&artifact_bytes) else {
+        return CapOutcome::Ready(vec![errno::EINVAL]);
+    };
+    if art.module_digest != child_digest {
+        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+    }
+
+    // 7. Build starter grants + caller grants and restore child domain cut.
+    let child_log2 = child_engine.memory_size_log2();
+    let default_res = temen_ir::default_reserved_log2();
+    let child_res_bytes = child_log2
+        .map(|l| {
+            let r = default_res.max(l);
+            1u64.checked_shl(u32::from(r)).unwrap_or(u64::MAX)
+        })
+        .unwrap_or(u64::MAX);
+    let mut child_grants: Vec<(String, CapEntry)> =
+        Vec::with_capacity(3 + parsed_grants.grants.len());
+    child_grants.push((
+        "instantiator".into(),
+        CapEntry {
+            type_id: cap_id::INSTANTIATOR,
+            label: Some("instantiator".into()),
+            kind: CapKind::Instantiator,
+            trust: TrustLabel::for_host_name("instantiator"),
+        },
+    ));
+    child_grants.push((
+        "addrspace".into(),
+        CapEntry {
+            type_id: cap_id::ADDRESS_SPACE,
+            label: Some("addrspace".into()),
+            kind: CapKind::AddressSpace {
+                base: 0,
+                size: child_res_bytes,
+            },
+            trust: TrustLabel::for_host_name("addrspace"),
+        },
+    ));
+    child_grants.push((
+        "budget".into(),
+        CapEntry {
+            type_id: cap_id::BUDGET,
+            label: Some("budget".into()),
+            kind: CapKind::Budget(child_budget),
+            trust: TrustLabel::for_host_name("budget"),
+        },
+    ));
+    child_grants.extend(parsed_grants.grants);
+    let child_end_post = parsed_grants.end_post;
+
+    let restored = match crate::driver::restore_child_from_artifact(
+        world,
+        child_engine,
+        child_digest,
+        child_budget,
+        child_grants,
+        &art,
+    ) {
+        Ok(r) => r,
+        Err(temen_snapshot::runtime::RuntimeSnapshotError::BudgetRefused(_)) => {
+            return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Room.errno()]);
+        }
+        Err(_) => return CapOutcome::Ready(vec![errno::EINVAL]),
+    };
+
+    // 8. Register join waitable, child handle, end post BEFORE launching.
+    let child_world = Arc::clone(&restored.world);
+    let join_waitable = world.runtime.alloc_waitable();
+    child_world.set_join_waitable(join_waitable);
+    if let Some(obs) = world.runtime.observer() {
+        obs.register_domain(&child_world, Some(world.domain.id.0), None);
+    }
+    let child_handle = match world.alloc_child_handle(Arc::clone(&child_world), join_waitable) {
+        Ok(h) => {
+            world
+                .powerbox
+                .lock_mut()
+                .owned_children
+                .push(Arc::clone(&child_world));
+            h
+        }
+        Err(_) => {
+            child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+            return CapOutcome::Ready(vec![errno::EMFILE]);
+        }
+    };
+    child_world.set_end_post(child_end_post);
+    if world.is_frame_freezing() {
+        let _ = child_world.trigger_frame_freeze();
+    }
+
+    if crate::driver::launch_restored_child_cut(world, restored).is_err() {
+        child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+        return CapOutcome::Ready(vec![errno::EINVAL]);
+    }
+    CapOutcome::Ready(vec![i64::from(child_handle)])
+}
+
+/// Op 9: `pause_child(child_h, paused) -> 0 | -errno` (`#3548`).
+fn dispatch_instantiator_pause_child(world: &Arc<DomainWorld>, args: &[i64]) -> CapOutcome {
+    if args.len() < 2 {
+        return CapOutcome::Trap(Trap::CapFault);
+    }
+    if !world.powerbox.lock_read().holds_freeze_authority() {
+        return CapOutcome::Ready(vec![errno::EACCES]);
+    }
+    let child_h = args[0] as i32;
+    let paused = args[1] != 0;
+    let child_world = match world.lookup_child_domain(child_h) {
+        Ok(w) => w,
+        Err(out) => return out,
+    };
+    if child_world.domain.terminal_exit().is_some() {
+        return CapOutcome::Ready(vec![errno::EBADF]);
+    }
+    child_world.set_paused_subtree(paused);
+    CapOutcome::Ready(vec![0])
 }
 
 // ---- Offer Invocation (`PureOffer`, `AnimatedOffer`, `LiveOffer`) ------------------------------

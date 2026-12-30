@@ -11,7 +11,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 - 🚧 **Not yet (parity not achieved)** — a real lowering gap tracked by a cited issue.
 - 🔶 **Conditional** — Full where a target/build cfg holds, Declines elsewhere (the note names the condition).
 
-**507 ops.** Across the two JIT columns: 967 ✅ Full · 37 ⛔ Declines · 0 🚧 Not-yet · 10 🔶 Conditional.
+**510 ops.** Across the two JIT columns: 970 ✅ Full · 40 ⛔ Declines · 0 🚧 Not-yet · 10 🔶 Conditional.
 
 ## scalar integer
 
@@ -543,6 +543,9 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `kill` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `child_offer` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `grant` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `freeze_child` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `thaw_child` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `pause_child` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `svc.wait` | ✅ | ✅ | ✅ | ⛔ | native serve-loop core (svc.poll/svc.wait) for a serve-qualified module; else folds to Bytecode; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `clone_caller` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `reap` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |

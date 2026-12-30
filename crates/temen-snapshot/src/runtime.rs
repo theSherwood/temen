@@ -126,6 +126,7 @@ const HANDLE_LIVE_OFFER: u8 = 11;
 const HANDLE_REVOKED_OFFER: u8 = 13;
 const HANDLE_MODULE_LOADER: u8 = 14;
 const HANDLE_MODULE: u8 = 15;
+const HANDLE_SPENT: u8 = 16;
 
 /// Canonical `OfferPolicy::Single` wire tag for `PassiveDomainSnap`.
 pub const OFFER_POLICY_SINGLE: u8 = 0;
@@ -370,6 +371,10 @@ pub enum DurableHandleKind {
         digest: [u8; 32],
         module_ir: Option<Vec<u8>>,
     },
+    /// Handle slot revoked during freeze (e.g., cut-external `SharedRegion` or `RegionPost`
+    /// under `REVOKE_EXTERNAL_REGIONS`, `#3548`). Restores as a retired slot (`Named::Spent`) so
+    /// post-thaw calls return `-EBADF` cleanly without trapping `CapFault`.
+    Spent,
 }
 
 /// Captured live durable capability handle in a domain's powerbox (`#3191`).
@@ -1271,6 +1276,9 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                             }
                         }
                     }
+                    DurableHandleKind::Spent => {
+                        b.push(HANDLE_SPENT);
+                    }
                 }
             }
         });
@@ -2150,6 +2158,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             };
                             DurableHandleKind::Module { digest, module_ir }
                         }
+                        HANDLE_SPENT => DurableHandleKind::Spent,
                         _ => return Err(RuntimeSnapshotError::Malformed("unknown handle kind")),
                     };
                     handles.push(DurableHandleSnap { handle, name, kind });

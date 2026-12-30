@@ -200,6 +200,23 @@ pub const fn is_non_builtin_iface(type_id: u32) -> bool {
     type_id >= cap_id::GUEST_IMPL_BASE && type_id < CAP_DYN_TYPE_ID
 }
 
+/// Bitmask flags for `Instantiator` op 7 (`freeze_child`, `#3548`).
+pub mod instantiator_freeze_flags {
+    /// Terminal freeze: quiesce, capture, write artifact, and stop/reap the child domain.
+    /// When cleared, captures a live checkpoint and resumes the child cleanly.
+    pub const STOP: u64 = 1 << 0;
+    /// Incremental delta checkpoint (`TAG_DELTA_BASE`): `base_digest_ptr` points to the 32-byte
+    /// BLAKE3 digest of the child's previous checkpoint. Returns `-ENOENT` if no matching base
+    /// checkpoint is tracked for this child.
+    pub const DELTA: u64 = 1 << 1;
+    /// Revoke cut-external `SharedRegion`s (`Arc::strong_count > cut_refs`) instead of refusing
+    /// the cut with `NonDurable`: their handles thaw as spent (`-EBADF`) and their mapped VA pages
+    /// are serialized as unmapped (`PageSnapState::Unmapped`).
+    pub const REVOKE_EXTERNAL_REGIONS: u64 = 1 << 2;
+    /// Mask of all valid flag bits (any unknown bit returns `-EINVAL` fail-closed).
+    pub const VALID_MASK: u64 = STOP | DELTA | REVOKE_EXTERNAL_REGIONS;
+}
+
 /// The shape of each op an engine serves in its own arm rather than through the host's dispatch:
 /// the scalar-int argument prefix it reads and the results it answers. Every engine checks the
 /// declared signature against this table before running the op ([`served_shape_ok`]), and a call
@@ -213,6 +230,9 @@ pub const fn is_non_builtin_iface(type_id: u32) -> bool {
 /// | Instantiator | 2, 3, 4 | `poll`, `detach`, `kill` | child | i32, or `-EBADF` for a spent child |
 /// | Instantiator | 5 | `child_offer` | child, export | handle or `-errno` |
 /// | Instantiator | 6 | `grant` | child, handle, name_ptr, name_len | handle or `-errno` |
+/// | Instantiator | 7 | `freeze_child` | child, flags, base_digest_ptr, out_region_h, out_off, out_cap | bytes_written or `-errno` |
+/// | Instantiator | 8 | `thaw_child` | record pointer ([`SpawnRec`]), artifact_region_h, artifact_off, artifact_len | child or `-errno` |
+/// | Instantiator | 9 | `pause_child` | child, paused | `0` or `-errno` |
 /// | Jit | 3, 4 | `install`, `uninstall` | code handle, or slot | slot or `-errno`, or `0` or `-EINVAL` |
 /// | Jit | 8 | `compact` | | reclaimed unit count |
 /// | Code | 1 | `unbound` | grants ptr and count, buf, cap | name length, `0`, or `-EFAULT` |
@@ -228,6 +248,9 @@ pub fn served_contract(type_id: u32, op: u32) -> Option<(&'static [ValType], &'s
         (cap_id::INSTANTIATOR, 2..=4) => Some((&[I32], &[I32])),
         (cap_id::INSTANTIATOR, 5) => Some((&[I32, I64], &[I32])),
         (cap_id::INSTANTIATOR, 6) => Some((&[I32, I64, I64, I64], &[I32])),
+        (cap_id::INSTANTIATOR, 7) => Some((&[I32, I64, I64, I32, I64, I64], &[I64])),
+        (cap_id::INSTANTIATOR, 8) => Some((&[I64, I32, I64, I64], &[I32])),
+        (cap_id::INSTANTIATOR, 9) => Some((&[I32, I32], &[I32])),
         (cap_id::JIT, 3 | 4) => Some((&[I64], &[I64])),
         (cap_id::JIT, 8) => Some((&[], &[I64])),
         (cap_id::CODE, 1) => Some((&[I64; 4], &[I64])),
@@ -4826,9 +4849,9 @@ impl Func {
         })
     }
 
-    /// Whether this function issues a static `Instantiator.instantiate_rec`.
+    /// Whether this function issues a static `Instantiator.instantiate_rec` or `thaw_child`.
     pub fn spawns_detached(&self) -> bool {
-        self.issues_instantiator(&[0])
+        self.issues_instantiator(&[0, 8])
     }
 
     /// Whether this function issues a static `Instantiator` op among `ops`.

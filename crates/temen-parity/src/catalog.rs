@@ -1159,6 +1159,9 @@ fn process(ops: &mut Vec<Op>) {
         ("kill", inst, 4),
         ("child_offer", inst, 5),
         ("grant", inst, 6),
+        ("freeze_child", inst, 7),
+        ("thaw_child", inst, 8),
+        ("pause_child", inst, 9),
         // §3.6 service point + the FORK.md self-namespace ops.
         ("svc.wait", self_ty, crate::capcall::SVC_WAIT),
         ("clone_caller", self_ty, crate::capcall::CLONE_CALLER),
