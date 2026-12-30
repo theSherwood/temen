@@ -1989,7 +1989,10 @@ fn coop_open_fs(c: &'static ProgramCache, image: &[u8], argv: &[&[u8]], shared: 
         root_fallback: None,
         root: temen_runtime::ProgramEmit::default(),
         leaf: Some(leaf_emitter(leaves.clone(), false, shared)),
-        modules: Some(module_emitter(leaves.clone(), shared, false)),
+        modules: Some(module_emitter(
+            leaves.clone(),
+            ModuleEmitPolicy::coop(shared, false),
+        )),
         linked: None,
     };
     let run = temen_runtime::CoopPump::new_with_tierup(eng.clone(), 0, &[], cfg, tierup);
@@ -3413,7 +3416,10 @@ impl OnrampSession {
                 root_fallback: None,
                 root: temen_runtime::ProgramEmit::default(),
                 leaf: Some(leaf_emitter(programs.clone(), false, shared)),
-                modules: Some(module_emitter(programs.clone(), shared, false)),
+                modules: Some(module_emitter(
+                    programs.clone(),
+                    ModuleEmitPolicy::coop(shared, false),
+                )),
                 linked: None,
             },
             None => temen_runtime::TierUpConfig::default(),
@@ -4171,7 +4177,10 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
                     leaf & COOP_LEAF_SUSPENDS != 0,
                     wc.shared,
                 )),
-                modules: Some(module_emitter(leaves.clone(), wc.shared, false)),
+                modules: Some(module_emitter(
+                    leaves.clone(),
+                    ModuleEmitPolicy::coop(wc.shared, false),
+                )),
                 linked: None,
             };
             let rt = rt_for(&wc.m, &wc.engine)?;
@@ -4227,7 +4236,10 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
             root_fallback: None,
             root: r.program_emit(),
             leaf: None,
-            modules: Some(module_emitter(programs.clone(), wc.shared, false)),
+            modules: Some(module_emitter(
+                programs.clone(),
+                ModuleEmitPolicy::coop(wc.shared, false),
+            )),
             linked: None,
         };
         let run = temen_runtime::CoopPump::new_with_tierup(
@@ -8464,6 +8476,42 @@ fn tierup_eligible_scalar(m: &temen_ir::Module, emit: &[bool]) -> Vec<bool> {
         .collect()
 }
 
+/// Tier-up emission policy for [`module_emitter`].
+///
+/// Parameterizes the two browser drivers on the same emitter (`INVARIANTS.md` #15):
+/// - `coop` (`coop-driver.js`): marshals `i32`/`i64`/`f32`/`f64` via `slot_types` and runs on
+///   `CoopPump` (which preserves `serve_stack` across parking bounces).
+/// - `parallel` (`worker.js` `x2_tierup`): passes all-`i64` slots and runs on `ParallelRun`
+///   (which does not preserve `serve_stack` across bounces).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ModuleEmitPolicy {
+    pub shared: bool,
+    pub parks: bool,
+    pub scalar: bool,
+    pub sync_only_ifaces: bool,
+}
+
+impl ModuleEmitPolicy {
+    pub(crate) const fn coop(shared: bool, parks: bool) -> Self {
+        Self {
+            shared,
+            parks,
+            scalar: true,
+            sync_only_ifaces: parks,
+        }
+    }
+
+    #[cfg(any(test, all(target_arch = "wasm32", target_feature = "atomics")))]
+    pub(crate) const fn parallel() -> Self {
+        Self {
+            shared: true,
+            parks: true,
+            scalar: false,
+            sync_only_ifaces: false,
+        }
+    }
+}
+
 struct CachedModuleEmit {
     wasm: std::sync::Arc<[u8]>,
     eligible: std::sync::Arc<[bool]>,
@@ -8472,28 +8520,27 @@ struct CachedModuleEmit {
 }
 
 type ModuleWasmCacheMap =
-    std::collections::HashMap<([u8; 32], bool, bool, u8), std::sync::Arc<CachedModuleEmit>>;
+    std::collections::HashMap<([u8; 32], ModuleEmitPolicy, u8), std::sync::Arc<CachedModuleEmit>>;
 
 static MODULE_WASM_CACHE: std::sync::Mutex<Option<ModuleWasmCacheMap>> =
     std::sync::Mutex::new(None);
 
 /// #2248 / #3534 — a session's emitter for the granted modules its children run. Caches compiled
-/// wasm by `(digest, shared, parks, page_log2)` so multiple vats instantiated from the same binary
+/// wasm by `(digest, policy, page_log2)` so multiple vats instantiated from the same binary
 /// (e.g. store + compositor) compile once and share the `Arc<[u8]>`.
 pub(crate) fn module_emitter(
     programs: Programs,
-    shared: bool,
-    parks: bool,
+    policy: ModuleEmitPolicy,
 ) -> temen_runtime::ModuleEmitter {
     std::sync::Arc::new(move |o: &temen_runtime::ModuleOffer| {
-        let cached = emit_module_cached(o.digest, o.image, shared, parks)?;
+        let cached = emit_module_cached(o.digest, o.image, policy)?;
         let key = EmitKey {
             digest: o.digest,
             entry: 0,
             leaf: false,
-            parks,
+            parks: policy.parks,
             paged: cached.paged,
-            shared,
+            shared: policy.shared,
         };
         let mut programs = programs.lock().ok()?;
         programs.insert(
@@ -8507,7 +8554,7 @@ pub(crate) fn module_emitter(
         Some(program_emit(
             std::sync::Arc::clone(&cached.eligible),
             cached.paged,
-            parks,
+            policy.parks,
         ))
     })
 }
@@ -8515,12 +8562,11 @@ pub(crate) fn module_emitter(
 fn emit_module_cached(
     digest: [u8; 32],
     m: &temen_ir::Module,
-    shared: bool,
-    parks: bool,
+    policy: ModuleEmitPolicy,
 ) -> Option<std::sync::Arc<CachedModuleEmit>> {
     m.memory?;
     let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
-    let cache_key = (digest, shared, parks, page_log2);
+    let cache_key = (digest, policy, page_log2);
     {
         let guard = MODULE_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.as_ref().and_then(|c| c.get(&cache_key)) {
@@ -8529,21 +8575,26 @@ fn emit_module_cached(
     }
     let paged = true;
     let host = temen_wasm_jit::BounceHost {
-        parks,
-        sync_only_ifaces: parks,
+        parks: policy.parks,
+        sync_only_ifaces: policy.sync_only_ifaces,
         non_bounceable_imports: temen_posix::NON_BOUNCEABLE_IMPORTS,
         ..temen_wasm_jit::BounceHost::default()
     };
     let (wasm, emit) =
-        temen_wasm_jit::compile_module_tierup_live(m, shared, Some(page_log2), host).ok()?;
-    let eligible = tierup_eligible_scalar(m, &emit);
+        temen_wasm_jit::compile_module_tierup_live(m, policy.shared, Some(page_log2), host).ok()?;
+    let eligible = if policy.scalar {
+        tierup_eligible_scalar(m, &emit)
+    } else {
+        tierup_eligible(m, &emit)
+    };
     if !eligible.contains(&true) {
         return None;
     }
-    let has_non_i64 = m.funcs.iter().zip(&eligible).any(|(f, &e)| {
-        e && (f.params.iter().any(|t| *t != temen_ir::ValType::I64)
-            || f.results.iter().any(|t| *t != temen_ir::ValType::I64))
-    });
+    let has_non_i64 = policy.scalar
+        && m.funcs.iter().zip(&eligible).any(|(f, &e)| {
+            e && (f.params.iter().any(|t| *t != temen_ir::ValType::I64)
+                || f.results.iter().any(|t| *t != temen_ir::ValType::I64))
+        });
     let slot_types = has_non_i64.then(|| {
         let v: Vec<(Vec<u8>, Vec<u8>)> = m
             .funcs
@@ -8972,7 +9023,10 @@ pub extern "C" fn temen_coop_open(
                     root: temen_runtime::ProgramEmit::default(),
                     root_fallback: None,
                     leaf: None,
-                    modules: Some(module_emitter(programs.clone(), shared != 0, suspends)),
+                    modules: Some(module_emitter(
+                        programs.clone(),
+                        ModuleEmitPolicy::coop(shared != 0, suspends),
+                    )),
                     linked: Some(linked_emitter(
                         linked_programs.clone(),
                         shared != 0,
@@ -9127,7 +9181,10 @@ pub extern "C" fn temen_coop_open(
                 leaf & COOP_LEAF_SUSPENDS != 0,
                 shared != 0,
             )),
-            modules: Some(module_emitter(leaves.clone(), shared != 0, suspends)),
+            modules: Some(module_emitter(
+                leaves.clone(),
+                ModuleEmitPolicy::coop(shared != 0, suspends),
+            )),
             linked: Some(linked_emitter(
                 linked_programs.clone(),
                 shared != 0,
@@ -9189,7 +9246,10 @@ pub extern "C" fn temen_coop_open(
                 root: temen_runtime::ProgramEmit::default(),
                 root_fallback: None,
                 leaf: None,
-                modules: Some(module_emitter(programs.clone(), shared != 0, suspends)),
+                modules: Some(module_emitter(
+                    programs.clone(),
+                    ModuleEmitPolicy::coop(shared != 0, suspends),
+                )),
                 linked: Some(linked_emitter(
                     linked_programs.clone(),
                     shared != 0,
@@ -9255,7 +9315,10 @@ pub extern "C" fn temen_coop_open(
         root: e.program_emit(),
         root_fallback: None,
         leaf: None,
-        modules: Some(module_emitter(programs.clone(), shared != 0, suspends)),
+        modules: Some(module_emitter(
+            programs.clone(),
+            ModuleEmitPolicy::coop(shared != 0, suspends),
+        )),
         linked: Some(linked_emitter(
             linked_programs.clone(),
             shared != 0,
@@ -11441,5 +11504,50 @@ block 0 () {
         assert_eq!(temen_coop_run(), COOP_RUN_DONE);
         assert_eq!(temen_coop_value(), 42);
         temen_coop_close();
+    }
+
+    #[test]
+    fn parallel_module_policy_keeps_all_i64_abi_while_coop_admits_scalars() {
+        let src = r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i32.const 20
+  v1 = call 1 (v0)
+  v2 = i64.extend_i32_s v1
+  return v2
+}
+}
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  v1 = i32.const 22
+  v2 = i32.add vx v1
+  return v2
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let digest = [0x5Au8; 32];
+
+        let par = emit_module_cached(digest, &m, ModuleEmitPolicy::parallel())
+            .expect("parallel emit succeeds for i64 entry");
+        assert_eq!(
+            &*par.eligible,
+            &[true, false],
+            "parallel x2_tierup is all-i64 and must exclude (i32)->(i32) functions"
+        );
+        assert!(par.slot_types.is_none());
+
+        let coop = emit_module_cached(digest, &m, ModuleEmitPolicy::coop(false, true))
+            .expect("coop emit succeeds");
+        assert_eq!(
+            &*coop.eligible,
+            &[true, true],
+            "coop-driver.js marshals scalar slot_types and admits (i32)->(i32)"
+        );
+        let st = coop.slot_types.as_ref().expect("slot_types populated");
+        assert!(st[0].0.is_empty() && st[0].1.is_empty());
+        assert_eq!(st[1], (vec![0], vec![0]));
     }
 }

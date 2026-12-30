@@ -1180,7 +1180,13 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
 
   let resBuf = 0;
   let resCap = 0;
-  const deliver = (ret) => {
+  const readTierupResultTypes = () => {
+    const rn = ex.temen_coop_tierup_result_types_len ? ex.temen_coop_tierup_result_types_len() : 0;
+    return rn > 0
+      ? new Uint8Array(memory.buffer, Number(ex.temen_coop_tierup_result_types_ptr()), rn).slice()
+      : null;
+  };
+  const deliver = (ret, rtypes = null) => {
     const rets = ret === undefined ? [] : Array.isArray(ret) ? ret : [ret];
     const rcount = rets.length;
     if (rcount > resCap || resBuf === 0) {
@@ -1188,11 +1194,6 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       resCap = Math.max(16, rcount);
       resBuf = Number(ex.temen_alloc(resCap * 8));
     }
-    const rn = ex.temen_coop_tierup_result_types_len ? ex.temen_coop_tierup_result_types_len() : 0;
-    // View taken after any resBuf allocation, so memory.buffer cannot grow before the loop finishes.
-    const rtypes = rn > 0
-      ? new Uint8Array(memory.buffer, Number(ex.temen_coop_tierup_result_types_ptr()), rn)
-      : null;
     const v64 = i64();
     const base = resBuf >> 3;
     for (let i = 0; i < rcount; i++) {
@@ -1225,7 +1226,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     return p;
   };
   // Resolves to `true` when the embedder stopped the run at one of the leaf's budget checkpoints.
-  const settle = async (task, tier, go) => {
+  const settle = async (task, tier, go, rtypes = null) => {
     const parks = new Promise((r) => { parked = r; });
     const stops = new Promise((r) => { stopLeaf = r; });
     const run = go();
@@ -1238,7 +1239,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     stopLeaf = () => {};
     if (end.stopped) return true;
     if (end.parks) {
-      suspended.set(task, { run, envCell: tier.getEnvCell(), ...parking });
+      suspended.set(task, { run, envCell: tier.getEnvCell(), rtypes, ...parking });
       parking = null;
     } else if ('trapped' in end) {
       tier.commitFuel();
@@ -1249,7 +1250,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       tier.saveTls();
       const work = tier.takeFuelSpent();
       if (work > 0n) ex.temen_coop_set_emitted_work(work);
-      deliver(end.ret);
+      deliver(end.ret, rtypes);
     }
     return false;
   };
@@ -1357,7 +1358,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         const stop = await settle(task, tier, () => {
           leaf.resolve();
           return leaf.run;
-        });
+        }, leaf.rtypes);
         if (stop) {
           stopped = true;
           break;
@@ -1454,11 +1455,12 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       // `_paged==0` on an unpaged run.
       pointPagestate(tier);
       tier.armEnv();
+      const rtypes = readTierupResultTypes();
       // #1896 / #3534: a suspending program runs under JSPI where there is one, so that a call in
       // it can park — but not a session's, which cannot.
       if (suspending) {
         const entry = promisingOf(targetFn);
-        if (await settle(task, tier, () => entry(winOf(tier), tier.getEnvCell(), ...args))) {
+        if (await settle(task, tier, () => entry(winOf(tier), tier.getEnvCell(), ...args), rtypes)) {
           stopped = true;
           break;
         }
@@ -1471,7 +1473,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         // #2474: the work the call did, for the run's tier-up profile.
         const work = tier.takeFuelSpent();
         if (work > 0n) ex.temen_coop_set_emitted_work(work);
-        deliver(ret);
+        deliver(ret, rtypes);
       } catch (e) {
         tier.commitFuel();
         tier.saveTls();
