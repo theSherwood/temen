@@ -6743,6 +6743,7 @@ fn clif_ty(t: ValType) -> Result<Type, KernelCompileError> {
 fn mem_flags() -> MemFlags {
     let mut mf = MemFlags::new();
     mf.set_endianness(Endianness::Little);
+    mf.set_alias_region(Some(cranelift_codegen::ir::AliasRegion::Heap));
     mf
 }
 
@@ -10054,11 +10055,14 @@ fn collect_max_sret_bytes(m: &IrModule, f: &Func, is_pic: bool) -> u32 {
 /// Compute CFG reachability from block `0` and check whether all reachable blocks satisfy D74
 /// dominance-certificate order (`parent < bi`, cross-block operands from strict ancestors, edges
 /// targeting blocks whose parent dominates the source). Linear O(N + E) via Euler-tour intervals.
-fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) {
+fn compute_reachable_and_dom_ok(
+    f: &Func,
+    def_blk: &[u32],
+) -> (Vec<bool>, bool, Vec<u32>, Vec<u32>) {
     let n = f.blocks.len();
     let mut reachable = vec![false; n];
     if n == 0 {
-        return (reachable, true);
+        return (reachable, true, Vec::new(), Vec::new());
     }
     let mut stack = vec![0usize];
     reachable[0] = true;
@@ -10100,7 +10104,7 @@ fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) 
         }
         let p = blk.parent as usize;
         if p >= bi || !reachable[p] {
-            return (reachable, false);
+            return (reachable, false, Vec::new(), Vec::new());
         }
     }
 
@@ -10145,7 +10149,7 @@ fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) 
         }
         blk.term.for_each_operand(&f.vals, &f.edges, &mut check_op);
         if !ops_ok {
-            return (reachable, false);
+            return (reachable, false, Vec::new(), Vec::new());
         }
         let check_edge = |t: u32| -> bool {
             let ti = t as usize;
@@ -10173,10 +10177,146 @@ fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) 
             | Terminator::Unreachable => true,
         };
         if !edges_ok {
-            return (reachable, false);
+            return (reachable, false, Vec::new(), Vec::new());
         }
     }
-    (reachable, true)
+    (reachable, true, pre, size)
+}
+
+/// Resolve trivial / loop-invariant block parameters in direct-SSA mode (`#3540`): when every
+/// reachable incoming edge to a non-entry block parameter `p` passes either `p` itself (possibly
+/// around a cycle of invariant parameters) or the exact same strictly dominating SSA value `src`,
+/// `p` is replaced by `src` directly. This drops redundant loop-header block params (eliminating
+/// per-iteration spill reloads/restores for invariant loop bounds) and preserves `in_window` /
+/// `CheckedBases` provenance across loops and joins.
+fn compute_invariant_params<'a>(
+    f: &'a Func,
+    def_blk: &[u32],
+    block_val_starts: &[u32],
+    reachable: &[bool],
+    pre: &[u32],
+    size: &[u32],
+    total_vals: usize,
+) -> Vec<Option<ValIdx>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ParamLat {
+        Top,
+        Same(ValIdx),
+        Varying,
+    }
+
+    let n = f.blocks.len();
+    let mut in_edges: Vec<Vec<&'a [ValIdx]>> = vec![Vec::new(); n];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if !reachable[bi] {
+            continue;
+        }
+        let mut push_edge = |target: u32, args: &'a [ValIdx]| {
+            let ti = target as usize;
+            if ti > 0 && ti < n && reachable[ti] {
+                in_edges[ti].push(args);
+            }
+        };
+        match &blk.term {
+            Terminator::Br { target, args } => push_edge(*target, f.vals(*args)),
+            Terminator::BrIf {
+                then_blk,
+                then_args,
+                else_blk,
+                else_args,
+                ..
+            } => {
+                push_edge(*then_blk, f.vals(*then_args));
+                push_edge(*else_blk, f.vals(*else_args));
+            }
+            Terminator::BrTable {
+                targets, default, ..
+            } => {
+                for &(t, a) in f.edges(*targets) {
+                    push_edge(t, f.vals(a));
+                }
+                push_edge(default.0, f.vals(default.1));
+            }
+            Terminator::Return(_)
+            | Terminator::ReturnCall { .. }
+            | Terminator::ReturnCallIndirect { .. }
+            | Terminator::LongJmp { .. }
+            | Terminator::Unreachable => {}
+        }
+    }
+
+    let mut lat: Vec<ParamLat> = (0..total_vals)
+        .map(|v| ParamLat::Same(v as ValIdx))
+        .collect();
+    for (bi, blk) in f.blocks.iter().enumerate().skip(1) {
+        if !reachable[bi] {
+            continue;
+        }
+        let base = block_val_starts[bi] as usize;
+        for j in 0..f.params_of(blk).len() {
+            lat[base + j] = ParamLat::Top;
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (bi, blk) in f.blocks.iter().enumerate().skip(1) {
+            if !reachable[bi] {
+                continue;
+            }
+            let base = block_val_starts[bi] as usize;
+            let nparams = f.params_of(blk).len();
+            let edges = &in_edges[bi];
+            for j in 0..nparams {
+                let p = base + j;
+                if lat[p] == ParamLat::Varying {
+                    continue;
+                }
+                let mut acc = ParamLat::Top;
+                for args in edges {
+                    let l = args
+                        .get(j)
+                        .map(|&a| lat[a as usize])
+                        .unwrap_or(ParamLat::Varying);
+                    acc = match (acc, l) {
+                        (ParamLat::Top, x) | (x, ParamLat::Top) => x,
+                        (ParamLat::Same(a), ParamLat::Same(b)) if a == b => ParamLat::Same(a),
+                        _ => ParamLat::Varying,
+                    };
+                    if acc == ParamLat::Varying {
+                        break;
+                    }
+                }
+                if acc != lat[p] {
+                    lat[p] = acc;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut alias = vec![None; total_vals];
+    for (bi, blk) in f.blocks.iter().enumerate().skip(1) {
+        if !reachable[bi] {
+            continue;
+        }
+        let base = block_val_starts[bi] as usize;
+        for j in 0..f.params_of(blk).len() {
+            let p = base + j;
+            if let ParamLat::Same(src) = lat[p] {
+                let db = def_blk[src as usize] as usize;
+                // Strictly dominates `bi` (and `db < bi`, so `vals[src]` / `ubs[src]` are already
+                // populated when lowering block `bi`).
+                if db < bi && pre[db] <= pre[bi] && pre[bi] < pre[db] + size[db] {
+                    alias[p] = Some(src);
+                }
+            }
+        }
+    }
+    alias
 }
 
 type SrcLocsMap = std::collections::HashMap<(u32, u32, u32), u32>;
@@ -10216,7 +10356,7 @@ fn lower_func(
 
     let fn_results: Vec<usize> = m.funcs.iter().map(|ff| ff.results.len()).collect();
     let (def_blk, block_val_starts) = f.def_blocks(&fn_results, &m.imports, &m.types);
-    let (reachable, dom_ok) = compute_reachable_and_dom_ok(f, &def_blk);
+    let (reachable, dom_ok, dom_pre, dom_size) = compute_reachable_and_dom_ok(f, &def_blk);
     let use_direct_ssa = !uses_setjmp && dom_ok;
 
     let sret = uses_sret(&f.results);
@@ -10229,6 +10369,19 @@ fn lower_func(
     }
     let val_types = temen_verify::func_value_types(f, &m.funcs, &m.imports, &m.types);
     let total_vals = val_types.len();
+    let param_alias = if use_direct_ssa {
+        compute_invariant_params(
+            f,
+            &def_blk,
+            &block_val_starts,
+            &reachable,
+            &dom_pre,
+            &dom_size,
+            total_vals,
+        )
+    } else {
+        vec![None; total_vals]
+    };
     let (has_mem, raw_mem_needs) = collect_mem_needs(f);
     let (has_dyn_mem, mem_needs) = if bound_mode == BoundMode::DynamicVmCtx && has_mem {
         (true, raw_mem_needs)
@@ -10263,8 +10416,11 @@ fn lower_func(
             continue;
         }
         let cb = b.create_block();
-        for &pt in f.params_of(blk) {
-            b.append_block_param(cb, clif_ty(pt)?);
+        let base = block_val_starts[bi] as usize;
+        for (j, &pt) in f.params_of(blk).iter().enumerate() {
+            if param_alias[base + j].is_none() {
+                b.append_block_param(cb, clif_ty(pt)?);
+            }
         }
         clif_blocks.push(Some(cb));
     }
@@ -10420,22 +10576,21 @@ fn lower_func(
     };
 
     let param_start = if sret_ssa.is_some() { 3 } else { 2 };
-    // Charge function-entry IR safepoint (Invariant 9).
-    emit_safepoint(
-        &mut b,
-        &lctx,
-        Some(FreezeSite::Entry {
-            params: &entry_params[param_start..],
-        }),
-    );
-
     let init_args: Vec<BlockArg> = entry_params[param_start..]
         .iter()
         .copied()
         .map(BlockArg::Value)
         .collect();
-    b.ins()
-        .jump(clif_blocks[0].expect("entry block 0 reachable"), &init_args);
+    // Charge function-entry IR safepoint (Invariant 9) and jump straight to block 0.
+    emit_safepoint_jump(
+        &mut b,
+        &lctx,
+        Some(FreezeSite::Entry {
+            params: &entry_params[param_start..],
+        }),
+        clif_blocks[0].expect("entry block 0 reachable"),
+        &init_args,
+    );
 
     // Function-flat SSA value table (`0..total_vals`): direct CLIF `Value`s when `!uses_setjmp`
     // and D74 dominance holds, falling back to Cranelift `Variable`s only when `setjmp`
@@ -10466,12 +10621,22 @@ fn lower_func(
         checked.enter(bi, blk.parent as usize);
         let mut next_slot = block_val_starts[bi] as usize;
         let params: Vec<Value> = b.block_params(cb).to_vec();
-        for &pv in &params {
+        let mut param_cursor = 0usize;
+        for _ in 0..f.params_of(blk).len() {
+            let (pv, ub) = if let Some(src) = param_alias[next_slot] {
+                let s = src as usize;
+                (vals[s], ubs[s])
+            } else {
+                let pv = params[param_cursor];
+                param_cursor += 1;
+                (pv, temen_ir::bounds::UB_TOP)
+            };
             block_vals.define(next_slot, pv, &mut b);
             vals[next_slot] = pv;
-            ubs[next_slot] = temen_ir::bounds::UB_TOP;
+            ubs[next_slot] = ub;
             next_slot += 1;
         }
+        debug_assert_eq!(param_cursor, params.len());
         // In `setjmp` / `!dom_ok` mode (`BlockVals::Vars`), refresh any cross-block operands read
         // by this block from their Cranelift `Variable` so values laundered across `_setjmp` stay
         // fresh in `vals`.
@@ -10530,15 +10695,16 @@ fn lower_func(
             )?;
             if produced.len() == 1 {
                 let v = produced[0];
-                // Keep elision strictly within the bounds `validate::x86` can re-prove from
-                // emitted machine code: 32-bit x86 ALU writes zero-extend to `Bounded(2^32)`
-                // (`Eff::Wr32`), and bitwise `or`/`xor` are unmodeled for upper bounds.
+                // Keep elision strictly within the bounds `validate::x86` / `validate::aarch64`
+                // can re-prove from emitted machine code: `ConstI32` and `ExtendI32U` preserve
+                // exact constant bounds (which Cranelift folds into `Const` / disp32), while
+                // 32-bit ALU writes zero-extend to `Bounded(2^32)` (`Eff::Wr32`), and bitwise
+                // `or`/`xor` are unmodeled for upper bounds.
                 let ub = match inst {
-                    Inst::ConstI32(_)
-                    | Inst::IntBin { ty: IntTy::I32, .. }
+                    Inst::IntBin { ty: IntTy::I32, .. }
                     | Inst::IntBinImm { ty: IntTy::I32, .. }
                     | Inst::Convert {
-                        op: ConvOp::ExtendI32U | ConvOp::WrapI64,
+                        op: ConvOp::WrapI64,
                         ..
                     } => u64::from(u32::MAX),
                     Inst::IntBin {
@@ -10574,6 +10740,8 @@ fn lower_func(
             &vals,
             &block_vals,
             &clif_blocks,
+            &block_val_starts,
+            &param_alias,
         )?;
         checked.leave(bi);
     }
@@ -11148,18 +11316,51 @@ fn emit_fuel_reload(b: &mut FunctionBuilder, lctx: &LowerCtx) {
 }
 
 fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<FreezeSite<'_>>) {
+    emit_safepoint_inner(b, lctx, site, None);
+}
+
+fn emit_safepoint_jump(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    site: Option<FreezeSite<'_>>,
+    target: ClifBlock,
+    args: &[BlockArg],
+) {
+    emit_safepoint_inner(b, lctx, site, Some((target, args)));
+}
+
+fn emit_safepoint_inner(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    site: Option<FreezeSite<'_>>,
+    jump_target: Option<(ClifBlock, &[BlockArg])>,
+) {
     // Fuel-strided safepoint (#3285): `add r, -1; js slow` (2 instructions, 1 branch, zero memory
     // loads/stores on the hot path). Because `fuel_rem <= SAFEPOINT_POLL_STRIDE` (`<< i64::MAX`),
     // `rem - 1 < 0` (signed) iff `rem == 0`. On underflow, the cold `PreserveAll`
     // `krt_safepoint_slow` trampoline checks `Domain.poll` and refills fuel.
+    //
+    // When `jump_target` is `Some((target, args))`, both the fast path and the cold refill path
+    // branch directly to `target(args)` instead of merging through an intermediate `done` block,
+    // avoiding an extra critical-edge split block and redundant `fuel_rem` phi on every loop
+    // back-edge (#3540).
     let rem = b.use_var(lctx.fuel_rem);
     let rem1 = b.ins().iadd_imm(rem, -1);
     b.def_var(lctx.fuel_rem, rem1);
     let exhausted = b.ins().icmp_imm(IntCC::SignedLessThan, rem1, 0);
     let slow = b.create_block();
-    let done = b.create_block();
     b.set_cold_block(slow);
-    b.ins().brif(exhausted, slow, &[], done, &[]);
+    let done = match jump_target {
+        Some((target, args)) => {
+            b.ins().brif(exhausted, slow, &[], target, args);
+            None
+        }
+        None => {
+            let d = b.create_block();
+            b.ins().brif(exhausted, slow, &[], d, &[]);
+            Some(d)
+        }
+    };
 
     b.switch_to_block(slow);
     // `rem == 0`; store `0` so `krt_safepoint_slow` sees the exhausted cell.
@@ -11170,9 +11371,16 @@ fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<FreezeS
     b.ins().call(lctx.thunks.fuel_refill, &[vm]);
     emit_check_trap_cold(b, lctx, site);
     emit_fuel_reload(b, lctx);
-    b.ins().jump(done, &[]);
-
-    b.switch_to_block(done);
+    match jump_target {
+        Some((target, args)) => {
+            b.ins().jump(target, args);
+        }
+        None => {
+            let d = done.unwrap();
+            b.ins().jump(d, &[]);
+            b.switch_to_block(d);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13882,17 +14090,25 @@ fn lower_term(
     vals: &[Value],
     block_vals: &BlockVals,
     clif_blocks: &[Option<ClifBlock>],
+    block_val_starts: &[u32],
+    param_alias: &[Option<ValIdx>],
 ) -> Result<(), KernelCompileError> {
     let v = |idx: ValIdx| vals[idx as usize];
     let cb = |idx: u32| clif_blocks[idx as usize].expect("branch target reachable");
-    let edge_args = |args: &[ValIdx]| -> Vec<BlockArg> {
-        args.iter().map(|&a| BlockArg::Value(v(a))).collect()
+    let edge_args = |target: u32, args: &[ValIdx]| -> Vec<BlockArg> {
+        let base = block_val_starts[target as usize] as usize;
+        args.iter()
+            .enumerate()
+            .filter(|&(k, _)| param_alias[base + k].is_none())
+            .map(|(_, &a)| BlockArg::Value(v(a)))
+            .collect()
     };
     match term {
         Terminator::Br { target, args } => {
             let args = lctx.f.vals(*args);
+            let ea = edge_args(*target, args);
             if *target <= cur_blk {
-                emit_safepoint(
+                emit_safepoint_jump(
                     b,
                     lctx,
                     Some(FreezeSite::BackEdge {
@@ -13901,9 +14117,12 @@ fn lower_term(
                         vals,
                         block_vals,
                     }),
+                    cb(*target),
+                    &ea,
                 );
+            } else {
+                b.ins().jump(cb(*target), &ea);
             }
-            b.ins().jump(cb(*target), &edge_args(args));
         }
         Terminator::BrIf {
             cond,
@@ -13916,22 +14135,27 @@ fn lower_term(
             let else_args = lctx.f.vals(*else_args);
             let then_back = *then_blk <= cur_blk;
             let else_back = *else_blk <= cur_blk;
+            let then_ea = edge_args(*then_blk, then_args);
+            let else_ea = edge_args(*else_blk, else_args);
             if !then_back && !else_back {
-                b.ins().brif(
-                    v(*cond),
-                    cb(*then_blk),
-                    &edge_args(then_args),
-                    cb(*else_blk),
-                    &edge_args(else_args),
-                );
+                b.ins()
+                    .brif(v(*cond), cb(*then_blk), &then_ea, cb(*else_blk), &else_ea);
             } else {
-                let t_tramp = b.create_block();
-                let e_tramp = b.create_block();
-                b.ins().brif(v(*cond), t_tramp, &[], e_tramp, &[]);
+                let t_tramp = then_back.then(|| b.create_block());
+                let e_tramp = else_back.then(|| b.create_block());
+                let (t_dst, t_args): (ClifBlock, &[BlockArg]) = match t_tramp {
+                    Some(tb) => (tb, &[]),
+                    None => (cb(*then_blk), &then_ea),
+                };
+                let (e_dst, e_args): (ClifBlock, &[BlockArg]) = match e_tramp {
+                    Some(eb) => (eb, &[]),
+                    None => (cb(*else_blk), &else_ea),
+                };
+                b.ins().brif(v(*cond), t_dst, t_args, e_dst, e_args);
 
-                b.switch_to_block(t_tramp);
-                if then_back {
-                    emit_safepoint(
+                if let Some(tb) = t_tramp {
+                    b.switch_to_block(tb);
+                    emit_safepoint_jump(
                         b,
                         lctx,
                         Some(FreezeSite::BackEdge {
@@ -13940,13 +14164,13 @@ fn lower_term(
                             vals,
                             block_vals,
                         }),
+                        cb(*then_blk),
+                        &then_ea,
                     );
                 }
-                b.ins().jump(cb(*then_blk), &edge_args(then_args));
-
-                b.switch_to_block(e_tramp);
-                if else_back {
-                    emit_safepoint(
+                if let Some(eb) = e_tramp {
+                    b.switch_to_block(eb);
+                    emit_safepoint_jump(
                         b,
                         lctx,
                         Some(FreezeSite::BackEdge {
@@ -13955,9 +14179,10 @@ fn lower_term(
                             vals,
                             block_vals,
                         }),
+                        cb(*else_blk),
+                        &else_ea,
                     );
                 }
-                b.ins().jump(cb(*else_blk), &edge_args(else_args));
             }
         }
         Terminator::BrTable {
@@ -13983,8 +14208,9 @@ fn lower_term(
 
             for (tb, t_blk, t_args) in tramps {
                 b.switch_to_block(tb);
+                let ea = edge_args(t_blk, t_args);
                 if t_blk <= cur_blk {
-                    emit_safepoint(
+                    emit_safepoint_jump(
                         b,
                         lctx,
                         Some(FreezeSite::BackEdge {
@@ -13993,14 +14219,18 @@ fn lower_term(
                             vals,
                             block_vals,
                         }),
+                        cb(t_blk),
+                        &ea,
                     );
+                } else {
+                    b.ins().jump(cb(t_blk), &ea);
                 }
-                b.ins().jump(cb(t_blk), &edge_args(t_args));
             }
             let def_args = lctx.f.vals(default.1);
             b.switch_to_block(def_b);
+            let def_ea = edge_args(default.0, def_args);
             if default.0 <= cur_blk {
-                emit_safepoint(
+                emit_safepoint_jump(
                     b,
                     lctx,
                     Some(FreezeSite::BackEdge {
@@ -14009,9 +14239,12 @@ fn lower_term(
                         vals,
                         block_vals,
                     }),
+                    cb(default.0),
+                    &def_ea,
                 );
+            } else {
+                b.ins().jump(cb(default.0), &def_ea);
             }
-            b.ins().jump(cb(default.0), &edge_args(def_args));
         }
         Terminator::Return(rvals) => {
             let rvals = lctx.f.vals(*rvals);
@@ -15146,6 +15379,221 @@ block 0 (vp32: i32) {
                 ),
                 Err(Trap::MemoryFault)
             );
+        }
+    }
+
+    #[test]
+    fn invariant_block_param_elision_and_const_i32_bounds_3540() {
+        // Exercises `compute_invariant_params` + `ConstI32`/`ExtendI32U` exact constant bounds:
+        // - `vp64 = i64.const 16384` threaded around a loop elides via `in_window`.
+        // - `vp32 = i32.const 16400` threaded around a loop + `i64.extend_i32_u` elides via `in_window`.
+        // - `vdyn` (dynamic param) threaded around the same loop still checks bounds & traps OOB.
+        // - `ConstI32(-1)` -> `ExtendI32U` (`0xFFFF_FFFF`) is fail-closed and traps `MemoryFault`.
+        let src = r#"
+memory 16
+func (i64, i64) -> (i64) {
+block 0 (vn: i64, vdyn: i64) {
+  vp64 = i64.const 16384
+  vp32 = i32.const 16400
+  v0 = i64.const 0
+  i64.store vp64 v0 offset=0
+  vp32_64 = i64.extend_i32_u vp32
+  i64.store vp32_64 v0 offset=0
+  i64.store vdyn v0 offset=0
+  br 1 (vn, v0, vp64, vp32, vdyn)
+}
+block 1 (vn: i64, vi: i64, vp64: i64, vp32: i32, vdyn: i64) {
+  done = i64.ge_s vi vn
+  br_if done 3 (vp64, vp32, vdyn) 2 (vn, vi, vp64, vp32, vdyn)
+}
+block 2 (vn: i64, vi: i64, vp64: i64, vp32: i32, vdyn: i64) {
+  a = i64.load vp64 offset=0
+  a1 = i64.add a vi
+  i64.store vp64 a1 offset=0
+  p32e = i64.extend_i32_u vp32
+  b = i64.load p32e offset=0
+  b1 = i64.add b a1
+  i64.store p32e b1 offset=0
+  c = i64.load vdyn offset=0
+  v1 = i64.const 1
+  c1 = i64.add c v1
+  i64.store vdyn c1 offset=0
+  vi2 = i64.add vi v1
+  br 1 (vn, vi2, vp64, vp32, vdyn)
+}
+block 3 (vp64: i64, vp32: i32, vdyn: i64) {
+  a = i64.load vp64 offset=0
+  p32e = i64.extend_i32_u vp32
+  b = i64.load p32e offset=0
+  c = i64.load vdyn offset=0
+  s1 = i64.add a b
+  s2 = i64.add s1 c
+  return s2
+}
+}
+func () -> (i64) {
+block 0 () {
+  vneg = i32.const -1
+  vbig = i64.extend_i32_u vneg
+  vx = i64.load vbig offset=0
+  return vx
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        for mode in [BoundMode::BakedImmediate, BoundMode::DynamicVmCtx] {
+            let compiled = compile_kernel_module(&m, mode).expect("compile");
+            let mem = KernelMemory::try_new(16, &[]).expect("mem");
+            let poll = AtomicU64::new(0);
+            let mut tls = 0i64;
+            let n = 10i64;
+            // a = sum(0..10) = 45, b = sum_{i=0..9} sum(0..=i) = 165, c = 10 -> 220.
+            let mut fuel = FuelCell::metered(1_000);
+            let out = compiled
+                .run_entry(
+                    0,
+                    &[n, 16416],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                )
+                .expect("in-bounds run");
+            assert_eq!(out, vec![220]);
+            // Exact fuel parity (Invariant 9): 1 entry + n back-edges.
+            assert_eq!(fuel.remaining, 1_000 - (n as u64 + 1));
+            // OOB dynamic invariant param traps MemoryFault.
+            let mut ufuel = FuelCell::unlimited();
+            assert_eq!(
+                compiled.run_entry(
+                    0,
+                    &[1, 65536],
+                    &mem,
+                    &poll,
+                    &mut ufuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                ),
+                Err(Trap::MemoryFault)
+            );
+            // `ConstI32(-1) -> ExtendI32U` (`0xFFFF_FFFF`) is fail-closed and traps MemoryFault.
+            assert_eq!(
+                compiled.run_entry(
+                    1,
+                    &[],
+                    &mem,
+                    &poll,
+                    &mut ufuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                ),
+                Err(Trap::MemoryFault)
+            );
+        }
+        // Freezable compilation with invariant block params must also validate and run clean.
+        let compiled_f = compile_kernel_module_freezable(&m, BoundMode::DynamicVmCtx, true)
+            .expect("compile freezable");
+        let mem = KernelMemory::try_new(16, &[]).expect("mem");
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::metered(1_000);
+        let mut tls = 0i64;
+        assert_eq!(
+            compiled_f.run_entry(
+                0,
+                &[10, 16416],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            ),
+            Ok(vec![220])
+        );
+    }
+
+    #[test]
+    fn backedge_safepoint_jump_br_brif_brtable_fuel_parity_3540() {
+        // Exercises direct-target `emit_safepoint_jump` across all three back-edge terminators
+        // (`Br`, `BrIf` with single back-edge arm, and `BrTable` with back-edge + forward exit),
+        // crossing `SAFEPOINT_POLL_STRIDE` refills and verifying exact fuel accounting + OutOfFuel.
+        let src = r#"
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  br 1 (vn, vz, vz)
+}
+block 1 (vn: i64, vi: i64, vacc: i64) {
+  v1 = i64.const 1
+  vi1 = i64.add vi v1
+  vacc1 = i64.add vacc vi1
+  vmore = i64.lt_s vi1 vn
+  br_if vmore 1 (vn, vi1, vacc1) 2 (vacc1)
+}
+block 2 (vacc: i64) {
+  return vacc
+}
+}
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  br 1 (vn, vz, vz)
+}
+block 1 (vn: i64, vi: i64, vacc: i64) {
+  v1 = i64.const 1
+  vi1 = i64.add vi v1
+  vacc1 = i64.add vacc vi1
+  vdone = i64.ge_s vi1 vn
+  br_table vdone [1 (vn, vi1, vacc1)] 2 (vacc1)
+}
+block 2 (vacc: i64) {
+  return vacc
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        let mem = KernelMemory::try_new(16, &[]).expect("mem");
+        let poll = AtomicU64::new(0);
+        let mut tls = 0i64;
+        // Cross multiple `SAFEPOINT_POLL_STRIDE` refills (`40_000` iterations).
+        let n = 40_000i64;
+        let expected = n * (n + 1) / 2;
+        for entry in [0u32, 1u32] {
+            let budget = 100_000u64;
+            let mut fuel = FuelCell::metered(budget);
+            let out = compiled
+                .run_entry(
+                    entry,
+                    &[n],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                )
+                .expect("metered run");
+            assert_eq!(out, vec![expected]);
+            // 1 entry safepoint + (n - 1) back-edges taken.
+            assert_eq!(fuel.remaining, budget - n as u64);
+
+            // Exhaust fuel mid-loop -> exact `Trap::OutOfFuel`.
+            let mut tight = FuelCell::metered(50);
+            assert_eq!(
+                compiled.run_entry(
+                    entry,
+                    &[100],
+                    &mem,
+                    &poll,
+                    &mut tight,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                ),
+                Err(Trap::OutOfFuel)
+            );
+            assert_eq!(tight.remaining, 0);
         }
     }
 
