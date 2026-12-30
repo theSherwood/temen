@@ -1123,8 +1123,25 @@ block 0 () {{
   vfn = ref.func 1
   vstk = i64.const 4096
   vf = cont.new vfn vstk
+  br 1 (vf)
+}}
+block 1 (vf: i64) {{
   varg = i64.const 0
-  vtag, vval = cont.resume vf varg
+  vtag, vval = cont.resume.block vf varg
+  vpark = i32.const 3
+  vis_park = i32.eq vtag vpark
+  br_if vis_park 1 (vf) 2 (vtag, vval)
+}}
+block 2 (vtag: i32, vval: i64) {{
+  vret = i32.const 1
+  vbad = i32.ne vtag vret
+  br_if vbad 3 () 4 (vval)
+}}
+block 3 () {{
+  vfail = i64.const -997
+  return vfail
+}}
+block 4 (vval: i64) {{
   return vval
 }}
 }}
