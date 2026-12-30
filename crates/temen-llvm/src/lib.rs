@@ -13130,15 +13130,15 @@ fn lower_vm_builtin(
         // claim), `__vm_kill` → op 4 (end the child and its subtree, running or parked: #2074).
         // #3270: `long __vm_child_offer(int inst, long child, long export_idx)` → op 5.
         // #2220 / #3372: `long __vm_grant(int inst, long child, long handle, const char* name, long name_len)` → op 6.
-        // #3548: `long __vm_freeze_child(int inst, long child, long flags, long out_ptr, long out_cap)` → op 7,
-        // `long __vm_thaw_child(int inst, long snap_ptr, long snap_len, long grants_ptr, long grants_n, long budget_handle)` → op 8,
+        // #3548: `long __vm_freeze_child(int inst, long child, long flags, long base_digest_ptr, long out_region_h, long out_off, long out_cap)` → op 7,
+        // `long __vm_thaw_child(int inst, long rec_ptr, long artifact_region_h, long artifact_off, long artifact_len)` → op 8,
         // `long __vm_pause_child(int inst, long child, long paused)` → op 9.
         "__vm_poll" | "__vm_detach" | "__vm_kill" | "__vm_child_offer" | "__vm_grant"
         | "__vm_freeze_child" | "__vm_thaw_child" | "__vm_pause_child" => {
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?; // the Instantiator handle
             let n = match name {
-                "__vm_thaw_child" => 5,
-                "__vm_grant" | "__vm_freeze_child" => 4,
+                "__vm_freeze_child" => 6,
+                "__vm_grant" | "__vm_thaw_child" => 4,
                 "__vm_child_offer" | "__vm_pause_child" => 2,
                 _ => 1,
             };
