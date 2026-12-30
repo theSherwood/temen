@@ -34,10 +34,26 @@ its own (#2049); its executable is `<stem>.plugin`, since a `t` build's `-o:` ad
 path with no extension. `nimsem e` (`buildGraphForEval`) still plans the C
 toolchain itself; no build uses it.
 
+A program's `{.link: "lib.temeno".}` libraries are passed as trailing inputs to `temen-link`, and CLI `--passL:` plus recognized `temen-link` flags in `{.passL.}` (such as `--edge:caps`, `--opt:speed`, `-g`, `--libc:…`) are forwarded for the program's own link (never for macro plugins or compile-time evaluation helpers, which keep the POSIX edge they run on) (#3182).
+
 Applied to a COPY of the pinned sources at build time (`scripts/nim-toolchain.sh`), and to the
 submodule for the native build and then reverted (`scripts/ci/provision-nimony.sh`); the vendored
 `nimony/` submodule is never left modified. Against the submodule pin (fdd23d29). Drop it when
 upstream nimony has a Temen backend — it is written to be upstreamed as is.
+diff --git a/lib/std/system/pow5.nim b/lib/std/system/pow5.nim
+index b007722f..e60bc34e 100644
+--- a/lib/std/system/pow5.nim
++++ b/lib/std/system/pow5.nim
+@@ -42,7 +42,8 @@ when defined(nimNativeBackend) and defined(amd64):
+     {.cast(noSideEffect).}:
+       result = fullMulAsm(a, b, cast[MulWords](addr hi))
+ elif sizeof(int) == 8 and (defined(gcc) or defined(clang)) and
+-    not defined(nimNativeBackend) and not defined(nimLlvmBackend):
++    not defined(nimNativeBackend) and not defined(nimLlvmBackend) and
++    not defined(temen):
+   # GCC does not turn the portable version into one `mul`. The LLVM backend drops
+   # an `emit` of C without an error, so it must not get here.
+   func fullMul(a, b: uint64; hi: var uint64): uint64 {.inline.} =
 diff --git a/src/gear2/modnames.nim b/src/gear2/modnames.nim
 index b5b9ed2a..79dc4016 100644
 --- a/src/gear2/modnames.nim
@@ -51,7 +67,7 @@ index b5b9ed2a..79dc4016 100644
  proc moduleSuffix*(path: string; searchPaths: openArray[string]): string =
    ## A file under a search path is named relative to the closest one and the
 diff --git a/src/nimony/deps.nim b/src/nimony/deps.nim
-index 4cef48ff..70bfb406 100644
+index 4cef48ff..e1351d58 100644
 --- a/src/nimony/deps.nim
 +++ b/src/nimony/deps.nim
 @@ -96,6 +96,7 @@ func backendTag(config: NifConfig): string =
@@ -62,7 +78,7 @@ index 4cef48ff..70bfb406 100644
  
  func backendDirName(config: NifConfig; f: FilePair): string =
    ## Name (relative to the nimcache) of the per-main-module directory that
-@@ -175,6 +176,21 @@ func jsFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
+@@ -175,6 +176,32 @@ func jsFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
    else:
      base / baseName.addFileExt("js")
  
@@ -81,10 +97,21 @@ index 4cef48ff..70bfb406 100644
 +  else:
 +    base / baseName.addFileExt("temen")
 +
++func isTemenLinkFlag(arg: string): bool =
++  ## Flags `temen-link` understands (`temen-leng::link_command`). Module
++  ## `{.passL.}` pragmas in stdlib/C code carry native linker flags (`-pthread`,
++  ## `-lm`, `-Wl,...`) that would fail `temen-link`, so only recognized
++  ## `temen-link` options are forwarded from `{.passL.}`.
++  arg == "-g" or arg == "--link-unit" or arg == "--seed-heap-base" or
++  arg.startsWith("--edge:") or arg.startsWith("--libc:") or
++  arg.startsWith("--opt:") or arg.startsWith("--pic-child:") or
++  arg.startsWith("--pic-import:") or arg.startsWith("--pic-extern:") or
++  arg.startsWith("--dynamic:") or arg.startsWith("--memory:")
++
  func genFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
    case config.backend
    of backendC: config.cFile(f, backendDir)
-@@ -182,6 +198,7 @@ func genFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
+@@ -182,6 +209,7 @@ func genFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
    of backendNative: config.asmFile(f, backendDir)
    of backendWasm: config.lengcFile(f, backendDir)  # jorogumo `w` reads Leng directly
    of backendJs: config.lengcFile(f, backendDir)    # jorogumo `j` reads the same file
@@ -92,7 +119,7 @@ index 4cef48ff..70bfb406 100644
  func objFile(config: NifConfig; f: FilePair; backendDir: string = ""): string =
    let base = if backendDir.len > 0: config.nifcachePath / backendDir else: config.nifcachePath
    base / f.modname & ".o"
-@@ -1406,6 +1423,11 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
+@@ -1406,6 +1434,11 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
      let wholeProgTool = "jorogumo"
      var webRenderer = "j"
      if wasm: webRenderer = "w"
@@ -104,25 +131,38 @@ index 4cef48ff..70bfb406 100644
      let useOptimizer = c.config.optLevel in {optSpeed, optSize}
      let native = c.config.backend == backendNative
      # A native program that uses the `.compile`/`{.build…}` pragma (in any module)
-@@ -1450,6 +1472,17 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
+@@ -1450,6 +1483,30 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
          b.withTree "input":
            b.addIntLit 0
            b.addIntLit 0
 +    elif temen:
 +      # temen-link reads EVERY input (the whole program's `.c.nif`, main
-+      # first) and writes the linked module to `-o:<path>`.
++      # first, plus any `{.link.}` `.temeno` libraries) and writes the linked
++      # module to `-o:<path>`. Module `{.passL.}` flags (filtered to
++      # temen-link's own options) come before CLI `--passL:` so the CLI can
++      # override a library's default (e.g. `--edge:caps`). Host helpers
++      # (plugins, CTFE `.p.nif` builds) keep the POSIX edge they run on.
++      let isHostHelper = c.config.isDefined("nimonyPlugin") or
++        c.rootNode.files[0].nimFile.endsWith(".p.nif")
 +      b.withTree "cmd":
 +        b.addSymbolDef "temenLink"
 +        b.addStrLit findTool("temen-link")
 +        b.withTree "output":
 +          b.addStrLit "-o:"
++        if not isHostHelper:
++          for arg in c.passL:
++            if isTemenLinkFlag(arg):
++              b.addStrLit arg
++          if passL.len > 0:
++            for arg in splitWhitespace(passL):
++              b.addStrLit arg
 +        b.withTree "input":
 +          b.addIntLit 0
 +          b.addIntLit -1
      elif native:
        # Native backend: arkham (Leng -> typed asm-NIF) replaces lengc. Output is
        # passed as the single token `-o:<path>` (the colon form; `addFilename`
-@@ -1876,6 +1909,22 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
+@@ -1876,6 +1933,26 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
                b.addStrLit c.config.wasmFile(c.rootNode.files[0], backend)
              else:
                b.addStrLit c.config.jsFile(c.rootNode.files[0], backend)
@@ -140,12 +180,16 @@ index 4cef48ff..70bfb406 100644
 +            if not objFiles.containsOrIncl(cn):
 +              b.withTree "input":
 +                b.addStrLit cn
++          for f in c.linkFiles:
++            if f.endsWith(".temeno") and not objFiles.containsOrIncl(f):
++              b.withTree "input":
++                b.addStrLit f
 +          b.withTree "output":
 +            b.addStrLit c.config.temenFile(c.rootNode.files[0], backend)
        elif customLinkerName.len > 0 or (not native and not nativeSysLink):
          # Manifest-based link. The plain C/LLVM backend links through the default
          # `link` command (== `niflink`); a `{.bundle.}` module overrides it with
-@@ -2013,7 +2062,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
+@@ -2013,7 +2090,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
        # source) don't depend on the user's project. A plain native build has no
        # such TUs (arkham/nifasm go straight to machine code); only a native build
        # that uses the `.compile` pragma (`nativeSysLink`) compiles them.
@@ -154,7 +198,7 @@ index 4cef48ff..70bfb406 100644
          for cfile in c.toBuild:
            let obj = sharedObjFile(c.config, cfile, ccKey)
            if not objFiles.containsOrIncl(obj):
-@@ -2040,7 +2089,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
+@@ -2040,7 +2117,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
                  discard
  
        for i, v in pairs c.nodes:
@@ -163,7 +207,7 @@ index 4cef48ff..70bfb406 100644
            let obj = c.config.objFile(v.files[0], backend)
            if not objFiles.containsOrIncl(obj):
              b.withTree "do":
-@@ -2078,7 +2127,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
+@@ -2078,7 +2155,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
          else:
            lengcInput = c.config.lengcFile(v.files[0], backend)
  
@@ -172,7 +216,7 @@ index 4cef48ff..70bfb406 100644
            discard  # no per-module codegen: the single whole-program node
                     # (see "Link executable" above) consumes the .c.nif
          elif native:
-@@ -2431,7 +2480,12 @@ proc addBackendKey(b: var Builder; c: DepContext; passC, passL: string) =
+@@ -2431,9 +2508,25 @@ proc addBackendKey(b: var Builder; c: DepContext; passC, passL: string) =
        b.addStrLit c.config.linker
      b.withTree "passc":
        b.addStrLit passC
@@ -185,8 +229,21 @@ index 4cef48ff..70bfb406 100644
 +        for x in c.passC: b.addStrLit x
      b.withTree "passl":
        b.addStrLit passL
++      if c.config.backend == backendTemen and
++          not c.config.isDefined("nimonyPlugin") and
++          not c.rootNode.files[0].nimFile.endsWith(".p.nif"):
++        for x in c.passL:
++          if isTemenLinkFlag(x):
++            b.addStrLit x
++    if c.config.backend == backendTemen:
++      b.withTree "link":
++        for f in c.linkFiles:
++          if f.endsWith(".temeno"):
++            b.addStrLit f
      if c.config.layoutFile.len > 0:
-@@ -2801,9 +2855,13 @@ proc buildGraph*(config: sink NifConfig; project: string;
+       b.withTree "layout":
+         b.addStrLit c.config.layoutFile
+@@ -2801,9 +2894,13 @@ proc buildGraph*(config: sink NifConfig; project: string;
        quoteShell(cfgNif)
      parseNifConfig cfgNif, config
  
@@ -201,7 +258,7 @@ index 4cef48ff..70bfb406 100644
      config.stdcachePath = stdCacheDir(config, moduleFlags)
    if config.stdcachePath.len > 0:
      onRaiseQuit createDir(path(config.stdcachePath))
-@@ -2880,7 +2938,8 @@ proc buildGraph*(config: sink NifConfig; project: string;
+@@ -2880,7 +2977,8 @@ proc buildGraph*(config: sink NifConfig; project: string;
      c = initDepContext(config, project, true, forceRebuild, moduleFlags, cmd)
      let backend = c.config.nifcachePath / c.config.backendDirName(c.rootNode.files[0])
      onRaiseQuit createDir(path(backend))
@@ -211,7 +268,7 @@ index 4cef48ff..70bfb406 100644
      if c.hasStdNodes:
        onRaiseQuit createDir(path(c.config.stdBackendDir))
        exec stdCommand & progArg(flags, 51, 100, closes = false) &
-@@ -2894,13 +2953,23 @@ proc buildGraph*(config: sink NifConfig; project: string;
+@@ -2894,13 +2992,23 @@ proc buildGraph*(config: sink NifConfig; project: string;
        exeOutPath = c.config.wasmFile(c.rootNode.files[0], c.config.backendDirName(c.rootNode.files[0]))
      elif c.config.backend == backendJs:
        exeOutPath = c.config.jsFile(c.rootNode.files[0], c.config.backendDirName(c.rootNode.files[0]))
@@ -236,7 +293,7 @@ index 4cef48ff..70bfb406 100644
          jobsArg(config) & " run " & progArg(flags, 51, 100) & quoteShell(buildFinalFilename),
        beMemoFile, beMemo, backendChanged
  
-@@ -2961,6 +3030,14 @@ proc buildGraph*(config: sink NifConfig; project: string;
+@@ -2961,6 +3069,14 @@ proc buildGraph*(config: sink NifConfig; project: string;
          # around it — node runs the file as it stands.
          exec "node " &
               quoteShell(c.config.jsFile(c.rootNode.files[0], backend)) & executableArgs
@@ -252,7 +309,7 @@ index 4cef48ff..70bfb406 100644
          # absolute: a bare `--out:name` is no path to the shell
          exec quoteShell(onRaiseQuit(absolutePath(c.config.exeFile(c.rootNode.files[0], backend)))) & executableArgs
 diff --git a/src/nimony/macro_plugin.nim b/src/nimony/macro_plugin.nim
-index 6b81d92d..b6ca46c7 100644
+index 6b81d92d..0e3668a7 100644
 --- a/src/nimony/macro_plugin.nim
 +++ b/src/nimony/macro_plugin.nim
 @@ -12,12 +12,12 @@ import std/[syncio, os, osproc, tables, hashes, assertions, strutils]
@@ -312,7 +369,7 @@ index 6b81d92d..b6ca46c7 100644
    deps.addParRi()
    try:
      writeFile(depsFile, toString(deps, true))
-@@ -354,12 +368,18 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
+@@ -354,13 +368,19 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
      echo "Macro plugin: failed to write ", depsFile
      return ""
  
@@ -334,6 +391,7 @@ index 6b81d92d..b6ca46c7 100644
 +  let backendArgs = (if shared: HostBuildArg else: hostBuildArgs()) & stdcacheArg(stdcacheRoot)
  
    # Pre-populate the isolated plugin cache with a host-bits stdlib. `nimony s`
+   # only reads its imports' `.s.nif` — it does not build them — so in a fresh
 @@ -369,22 +389,23 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
    # `emitImportStdMacros`); compiling those pulls in the whole host-bits stdlib
    # closure the plugin needs (incl. the NimNode/NIF-reader machinery).
@@ -451,7 +509,7 @@ index 925188d1..d20e2039 100644
        c.compiledMacros[symId] = macroBinPath
  
 diff --git a/src/nimony/semos.nim b/src/nimony/semos.nim
-index f316587b..dcc530c0 100644
+index f316587b..dca6c7a4 100644
 --- a/src/nimony/semos.nim
 +++ b/src/nimony/semos.nim
 @@ -28,7 +28,13 @@ import nimony_model, symtabs, builtintypes, decls, asthelpers,
@@ -480,7 +538,7 @@ index f316587b..dcc530c0 100644
      false
    elif defined(linux):
      defined(amd64) or defined(arm64)
-@@ -228,7 +236,9 @@ func hostExeName*(path: string): string =
+@@ -228,9 +236,11 @@ func hostExeName*(path: string): string =
    ## compile-time evaluator -- whatever the target is. The `.exe` is appended,
    ## not substituted, so a stem with dots (`x.p`) keeps them; nifasm's PE
    ## writer, which forces `.exe`, then writes the same file.
@@ -492,6 +550,8 @@ index f316587b..dcc530c0 100644
 -const HostBuildArg = " --noargsfile"
 +const HostBuildArg* = " --noargsfile"
    ## Every build of a host program -- a compile-time evaluator, a macro
+   ## plugin, a `{.plugin.}` -- passes this: the nested `nimony` must not read
+   ## the project's `nimony.args` again, which names the target
 @@ -822,7 +832,7 @@ proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string; depFile =
      cmd.add quoteShell(depFile)
    cmd.add " -o:"
@@ -511,7 +571,7 @@ index f316587b..dcc530c0 100644
    let exe = nimcachePath / backendDir / modname / exeName
    var exeAbs = ""
    try:
-@@ -1165,6 +1177,8 @@ func evalCacheDir*(c: SemContext): string =
+@@ -1165,6 +1176,8 @@ func evalCacheDir*(c: SemContext): string =
    ## building too: two modules evaluating at once both hexed a module they
    ## import, into the same `.x.nif`. Here only this module's nimsem writes,
    ## and it evaluates one expression at a time.
@@ -520,17 +580,3 @@ index f316587b..dcc530c0 100644
    c.g.config.nifcachePath / c.thisModuleSuffix & ".eval"
  
  proc runEval*(c: var SemContext; dest: var TokenBuf; srcName: string; src: TokenBuf;
-diff --git a/lib/std/system/pow5.nim b/lib/std/system/pow5.nim
-index 6a8047e1..6a8047e1 100644
---- a/lib/std/system/pow5.nim
-+++ b/lib/std/system/pow5.nim
-@@ -42,7 +42,8 @@ when defined(nimNativeBackend) and defined(amd64):
-     {.cast(noSideEffect).}:
-       result = fullMulAsm(a, b, cast[MulWords](addr hi))
- elif sizeof(int) == 8 and (defined(gcc) or defined(clang)) and
--    not defined(nimNativeBackend) and not defined(nimLlvmBackend):
-+    not defined(nimNativeBackend) and not defined(nimLlvmBackend) and
-+    not defined(temen):
-   # GCC does not turn the portable version into one `mul`. The LLVM backend drops
-   # an `emit` of C without an error, so it must not get here.
-   func fullMul(a, b: uint64; hi: var uint64): uint64 {.inline.} =

@@ -1724,10 +1724,147 @@ impl Translator {
         Ok(())
     }
 
-    fn agg_temp_bytes(&self, node: &Node) -> u64 {
+    /// Field `(offset, type)` in an object descriptor.
+    fn field_of(&self, bdesc: &TyDesc, fname: &str) -> Result<(u64, TyDesc), LengError> {
+        if let TyDesc::Agg(n) = bdesc {
+            if let Some(Layout::Object { fields, .. }) = self.layout(n) {
+                for (fnm, off, fd) in fields {
+                    if fnm == fname {
+                        return Ok((*off, fd.clone()));
+                    }
+                }
+                return Err(LengError::Unsupported(format!(
+                    "no field `{fname}` in `{n}`"
+                )));
+            }
+        }
+        // Name the field and the base's descriptor: "`dot` on a non-object" alone gives whoever hits
+        // this nothing to search for, and the base is exactly what went wrong.
+        Err(LengError::Unsupported(format!(
+            "`dot` field `{fname}` on a non-object base ({bdesc:?})"
+        )))
+    }
+
+    /// Element `(size, type)` of an array descriptor.
+    fn array_of(&self, bdesc: &TyDesc) -> Result<(u64, TyDesc), LengError> {
+        match bdesc {
+            TyDesc::Agg(n) => {
+                if let Some(Layout::Array {
+                    elem, elem_size, ..
+                }) = self.layout(n)
+                {
+                    return Ok((*elem_size, elem.clone()));
+                }
+                Err(LengError::Unsupported(format!(
+                    "`at` on a non-array (`{n}` is {:?})",
+                    self.layout(n)
+                )))
+            }
+            // An inline flexible array (`LongString.data`): element size from the element type.
+            TyDesc::FlexArray(elem) => Ok((self.sizeof(elem).max(1), (**elem).clone())),
+            // Name what the base actually resolved to. "`at` on a non-array" alone says nothing
+            // about *which* wrong thing it is, and the answers differ: an unresolved cross-module
+            // symbol (`Scalar(I64)`), a pointer that wanted `pat`, a tuple.
+            other => Err(LengError::Unsupported(format!(
+                "`at` on a non-array ({other:?})"
+            ))),
+        }
+    }
+
+    /// The type descriptor of an lvalue, computed **without emitting** (for dispatching aggregate
+    /// vs scalar assignment and sizing caller-side by-value aggregate copies). Shared between
+    /// frame sizing (`agg_temp_bytes`) and emission (`FuncGen::lvalue_type`) so the two cannot
+    /// disagree.
+    fn lvalue_type_in(
+        &self,
+        node: &Node,
+        local_desc: &HashMap<String, TyDesc>,
+        pointee: &HashMap<String, TyDesc>,
+    ) -> Option<TyDesc> {
+        match node {
+            Node::Atom(name) => {
+                if let Some(d) = local_desc.get(name) {
+                    return Some(d.clone());
+                }
+                if let Some((_, d)) = self.globals.get(name) {
+                    return Some(d.clone());
+                }
+                if let Some((_, d)) = self.ext_c_globals.get(name) {
+                    return Some(d.clone());
+                }
+                if let Some((_, d)) = self.tls_vars.get(name) {
+                    return Some(d.clone());
+                }
+                if let Some(d) = self.ext_tls.get(name) {
+                    return Some(d.clone());
+                }
+                if let Some(d) = self.ext_globals.get(name) {
+                    // A cross-module global's own descriptor (see `ext_globals`).
+                    return Some(d.clone());
+                }
+                None
+            }
+            Node::List(_) => match node.tag() {
+                Some("deref") => {
+                    // A symbol pointer's tracked pointee, or a **computed** pointer (`(deref (dot s
+                    // more))`) whose lvalue type is a `Ptr` → its pointee.
+                    let op = node.args().first()?;
+                    if let Some(p) = op.as_atom() {
+                        return pointee.get(p).cloned();
+                    }
+                    // A cast to a typed pointer (`(deref (cast (ptr T) …))`) yields the pointee `T` —
+                    // the same rule `pointer_operand` uses at runtime. Without it the static-type
+                    // chain breaks on RTTI walks (`(cast (ptr RootObj) …)` → `.vt` → `.mt`).
+                    if op.tag() == Some("cast") {
+                        if let Some(pt) = op.args().first().and_then(ptr_pointee) {
+                            return self.tydesc(pt).ok();
+                        }
+                    }
+                    match self.lvalue_type_in(op, local_desc, pointee)? {
+                        TyDesc::Ptr(pt) => Some(*pt),
+                        _ => None,
+                    }
+                }
+                Some("pat") => {
+                    // Indexing an **inline flexible array** yields its element; indexing a symbol
+                    // pointer yields its pointee.
+                    let op = node.args().first()?;
+                    if let Some(TyDesc::FlexArray(e)) = self.lvalue_type_in(op, local_desc, pointee)
+                    {
+                        return Some(*e);
+                    }
+                    op.as_atom().and_then(|p| pointee.get(p).cloned())
+                }
+                Some("dot") => {
+                    let a = node.args();
+                    let bd = self.lvalue_type_in(a.first()?, local_desc, pointee)?;
+                    let f = a.get(1)?.as_atom()?;
+                    self.field_of(&bd, f).ok().map(|(_, d)| d)
+                }
+                Some("at") => {
+                    let bd = self.lvalue_type_in(node.args().first()?, local_desc, pointee)?;
+                    self.array_of(&bd).ok().map(|(_, d)| d)
+                }
+                // `(baseobj BaseType Levels Obj)` — a base sub-object, typed as the base aggregate.
+                Some("baseobj") => node
+                    .args()
+                    .first()
+                    .and_then(|n| n.as_atom())
+                    .map(|b| TyDesc::Agg(b.to_string())),
+                _ => None,
+            },
+        }
+    }
+
+    fn agg_temp_bytes(
+        &self,
+        node: &Node,
+        local_desc: &HashMap<String, TyDesc>,
+        pointee: &HashMap<String, TyDesc>,
+    ) -> u64 {
         // `materializes` = whether a constructor *at this node* would materialize a scratch temp (the
         // top level of a body is a `stmts`, never a constructor, so start `true`).
-        self.agg_temp_bytes_at(node, true)
+        self.agg_temp_bytes_at(node, true, local_desc, pointee)
     }
 
     /// Frame scratch for aggregate-rvalue temps, **position-aware**. A constructor materializes a temp
@@ -1738,7 +1875,13 @@ impl Translator {
     /// `false` (recomputed per level, so a call *nested inside* a build-in-place value still has its own
     /// args materialize). This matches emission exactly — an under-count corrupts, an over-count would
     /// spuriously frame a proc and change its ABI.
-    fn agg_temp_bytes_at(&self, node: &Node, materializes: bool) -> u64 {
+    fn agg_temp_bytes_at(
+        &self,
+        node: &Node,
+        materializes: bool,
+        local_desc: &HashMap<String, TyDesc>,
+        pointee: &HashMap<String, TyDesc>,
+    ) -> u64 {
         let mut total = 0;
         match node.tag() {
             Some("call" | "instr") => {
@@ -1761,6 +1904,14 @@ impl Translator {
                         if let Some(d) = arg.args().first().and_then(|c| self.sret_return(c)) {
                             total += frame_slot(self.sizeof(&d));
                         }
+                    } else if let Some(d @ TyDesc::Agg(_)) =
+                        self.lvalue_type_in(arg, local_desc, pointee)
+                    {
+                        // A **by-value aggregate lvalue** argument (e.g. `(deref ptr)` or a local
+                        // struct passed to `(param :x . T)`) is copied into a fresh caller scratch
+                        // slot (`agg_lvalue_temp`) so the callee receives an independent copy rather
+                        // than an aliasing pointer into caller storage (#3063).
+                        total += frame_slot(self.sizeof(&d));
                     }
                 }
             }
@@ -1817,7 +1968,7 @@ impl Translator {
                     Some("conv") => i == 2 && !materializes,
                     _ => false,
                 };
-                total += self.agg_temp_bytes_at(c, !build_in_place);
+                total += self.agg_temp_bytes_at(c, !build_in_place, local_desc, pointee);
             }
         }
         total
@@ -3206,22 +3357,12 @@ impl Translator {
         {
             return true; // be conservative if the body doesn't scan cleanly
         }
+        let mut local_desc: HashMap<String, TyDesc> = HashMap::default();
         let framed_var = var_descs
             .iter()
             .any(|(vn, d)| matches!(d, TyDesc::Agg(_)) || addr.contains(vn));
         // An address-taken **scalar** param is spilled to a frame slot (an aggregate param is not).
-        let spilled_param = self.param_types(&p.args()[1]).is_ok_and(|pts| {
-            pts.iter().any(|(pn, tnode)| {
-                addr.contains(pn) && !matches!(self.tydesc(tnode), Ok(TyDesc::Agg(_)))
-            })
-        });
-        // The **funcref ABI** frames a proc that is a funcref *target* (it must carry the leading
-        // `$sp` an indirect caller hands it, whether or not its body needs a frame) or that performs
-        // an **indirect call** (it must own an `$sp` to hand the callee down — the funcref twin of
-        // `body_calls_framed`). Funcref-typed params/locals are the possible indirect-call heads.
-        #[allow(clippy::unnecessary_map_or)]
-        let is_funcref_target =
-            sym_def(&p.args()[0]).map_or(false, |n| self.funcref_targets.contains(&n));
+        let mut spilled_param = false;
         let mut funcref_locals: HashSet<String> = var_descs
             .iter()
             .filter(|(_, d)| matches!(d, TyDesc::FnPtr(_)))
@@ -3229,14 +3370,33 @@ impl Translator {
             .collect();
         if let Ok(pts) = self.param_types(&p.args()[1]) {
             for (pn, tnode) in pts {
-                if matches!(self.tydesc(tnode), Ok(TyDesc::FnPtr(_))) {
-                    funcref_locals.insert(pn);
+                if let Ok(d) = self.tydesc(tnode) {
+                    if addr.contains(&pn) && !matches!(d, TyDesc::Agg(_)) {
+                        spilled_param = true;
+                    }
+                    if matches!(d, TyDesc::FnPtr(_)) {
+                        funcref_locals.insert(pn.clone());
+                    }
+                    local_desc.insert(pn.clone(), d);
+                }
+                if let Ok(Some(pt)) = self.pointee_desc(tnode) {
+                    pointee.insert(pn, pt);
                 }
             }
         }
+        for (vn, d) in &var_descs {
+            local_desc.insert(vn.clone(), d.clone());
+        }
+        // The **funcref ABI** frames a proc that is a funcref *target* (it must carry the leading
+        // `$sp` an indirect caller hands it, whether or not its body needs a frame) or that performs
+        // an **indirect call** (it must own an `$sp` to hand the callee down — the funcref twin of
+        // `body_calls_framed`). Funcref-typed params/locals are the possible indirect-call heads.
+        #[allow(clippy::unnecessary_map_or)]
+        let is_funcref_target =
+            sym_def(&p.args()[0]).map_or(false, |n| self.funcref_targets.contains(&n));
         framed_var
             || spilled_param
-            || self.agg_temp_bytes(body) > 0
+            || self.agg_temp_bytes(body, &local_desc, &pointee) > 0
             || is_funcref_target
             || self.body_has_indirect_call(body, &funcref_locals)
     }
@@ -3566,7 +3726,7 @@ impl Translator {
         let temp_base = frame_size.next_multiple_of(FRAME_ALIGN);
         frame_size = temp_base;
         if let Some(b) = body {
-            frame_size += self.agg_temp_bytes(b);
+            frame_size += self.agg_temp_bytes(b, &local_desc, &pointee);
         }
         // A whole frame is a multiple of [`FRAME_ALIGN`], so the callee's, at `sp + frame_size`, starts
         // aligned as the entry stack does.
@@ -4468,126 +4628,18 @@ impl<'a> FuncGen<'a> {
 
     /// Field `(offset, type)` in an object descriptor.
     fn field_of(&self, bdesc: &TyDesc, fname: &str) -> Result<(u64, TyDesc), LengError> {
-        if let TyDesc::Agg(n) = bdesc {
-            if let Some(Layout::Object { fields, .. }) = self.t.layout(n) {
-                for (fnm, off, fd) in fields {
-                    if fnm == fname {
-                        return Ok((*off, fd.clone()));
-                    }
-                }
-                return Err(LengError::Unsupported(format!(
-                    "no field `{fname}` in `{n}`"
-                )));
-            }
-        }
-        // Name the field and the base's descriptor: "`dot` on a non-object" alone gives whoever hits
-        // this nothing to search for, and the base is exactly what went wrong.
-        Err(LengError::Unsupported(format!(
-            "`dot` field `{fname}` on a non-object base ({bdesc:?})"
-        )))
+        self.t.field_of(bdesc, fname)
     }
 
     /// Element `(size, type)` of an array descriptor.
     fn array_of(&self, bdesc: &TyDesc) -> Result<(u64, TyDesc), LengError> {
-        match bdesc {
-            TyDesc::Agg(n) => {
-                if let Some(Layout::Array {
-                    elem, elem_size, ..
-                }) = self.t.layout(n)
-                {
-                    return Ok((*elem_size, elem.clone()));
-                }
-                Err(LengError::Unsupported(format!(
-                    "`at` on a non-array (`{n}` is {:?})",
-                    self.t.layout(n)
-                )))
-            }
-            // An inline flexible array (`LongString.data`): element size from the element type.
-            TyDesc::FlexArray(elem) => Ok((self.t.sizeof(elem).max(1), (**elem).clone())),
-            // Name what the base actually resolved to. "`at` on a non-array" alone says nothing
-            // about *which* wrong thing it is, and the answers differ: an unresolved cross-module
-            // symbol (`Scalar(I64)`), a pointer that wanted `pat`, a tuple.
-            other => Err(LengError::Unsupported(format!(
-                "`at` on a non-array ({other:?})"
-            ))),
-        }
+        self.t.array_of(bdesc)
     }
 
     /// The type descriptor of an lvalue, computed **without emitting** (for dispatching aggregate
     /// vs scalar assignment). `None` for a plain SSA-scalar local (which has no address).
     fn lvalue_type(&self, node: &Node) -> Option<TyDesc> {
-        match node {
-            Node::Atom(name) => {
-                if let Some((_, d)) = self.mem.get(name) {
-                    return Some(d.clone());
-                }
-                if let Some((_, d)) = self.t.globals.get(name) {
-                    return Some(d.clone());
-                }
-                if let Some((_, d)) = self.t.ext_c_globals.get(name) {
-                    return Some(d.clone());
-                }
-                if let Some((_, d)) = self.t.tls_vars.get(name) {
-                    return Some(d.clone());
-                }
-                if let Some(d) = self.t.ext_tls.get(name) {
-                    return Some(d.clone());
-                }
-                if let Some(d) = self.t.ext_globals.get(name) {
-                    // A cross-module global's own descriptor (see `ext_globals`).
-                    return Some(d.clone());
-                }
-                self.local_desc.get(name).cloned()
-            }
-            Node::List(_) => match node.tag() {
-                Some("deref") => {
-                    // A symbol pointer's tracked pointee, or a **computed** pointer (`(deref (dot s
-                    // more))`) whose lvalue type is a `Ptr` → its pointee.
-                    let op = node.args().first()?;
-                    if let Some(p) = op.as_atom() {
-                        return self.pointee.get(p).cloned();
-                    }
-                    // A cast to a typed pointer (`(deref (cast (ptr T) …))`) yields the pointee `T` —
-                    // the same rule `pointer_operand` uses at runtime. Without it the static-type
-                    // chain breaks on RTTI walks (`(cast (ptr RootObj) …)` → `.vt` → `.mt`).
-                    if op.tag() == Some("cast") {
-                        if let Some(pointee) = op.args().first().and_then(ptr_pointee) {
-                            return self.t.tydesc(pointee).ok();
-                        }
-                    }
-                    match self.lvalue_type(op)? {
-                        TyDesc::Ptr(pointee) => Some(*pointee),
-                        _ => None,
-                    }
-                }
-                Some("pat") => {
-                    // Indexing an **inline flexible array** yields its element; indexing a symbol
-                    // pointer yields its pointee.
-                    let op = node.args().first()?;
-                    if let Some(TyDesc::FlexArray(e)) = self.lvalue_type(op) {
-                        return Some(*e);
-                    }
-                    op.as_atom().and_then(|p| self.pointee.get(p).cloned())
-                }
-                Some("dot") => {
-                    let a = node.args();
-                    let bd = self.lvalue_type(a.first()?)?;
-                    let f = a.get(1)?.as_atom()?;
-                    self.field_of(&bd, f).ok().map(|(_, d)| d)
-                }
-                Some("at") => {
-                    let bd = self.lvalue_type(node.args().first()?)?;
-                    self.array_of(&bd).ok().map(|(_, d)| d)
-                }
-                // `(baseobj BaseType Levels Obj)` — a base sub-object, typed as the base aggregate.
-                Some("baseobj") => node
-                    .args()
-                    .first()
-                    .and_then(|n| n.as_atom())
-                    .map(|b| TyDesc::Agg(b.to_string())),
-                _ => None,
-            },
-        }
+        self.t.lvalue_type_in(node, &self.local_desc, &self.pointee)
     }
 
     /// `(asgn Lvalue Expr)`. An **aggregate** destination copies/constructs whole; a scalar symbol
@@ -6539,15 +6591,35 @@ impl<'a> FuncGen<'a> {
             .or_else(|| self.t.procs.get(n).and_then(|s| s.sret.clone()))
     }
 
-    /// One call argument → its Temen value id. An **aggregate** argument is passed by address: an
-    /// aggregate *lvalue* by its own address, an aggregate *rvalue* (`(oconstr …)`) via a temp; a
-    /// scalar is evaluated and coerced to the param type.
+    /// Copy a **by-value aggregate lvalue** argument (e.g. `(deref ptr)` or a local struct passed
+    /// to `(param :x . T)`) into a fresh caller scratch slot (`mem.copy`) so the callee receives
+    /// an independent copy rather than an aliasing pointer into caller storage (#3063). Matches
+    /// the scratch reservation in [`Translator::agg_temp_bytes_at`].
+    fn agg_lvalue_temp(&mut self, arg: &Node) -> Result<Option<u32>, LengError> {
+        let Some(desc @ TyDesc::Agg(_)) = self.lvalue_type(arg) else {
+            return Ok(None);
+        };
+        let (src, _) = self.lvalue_addr(arg)?;
+        let sz = self.t.sizeof(&desc);
+        let dst = self.alloc_temp(sz);
+        if sz > 0 {
+            let len = self.emit_const(ValType::I64, sz as i64);
+            self.used_memory = true;
+            self.cur_buf
+                .push_str(&format!("  mem.copy v{dst} v{src} v{}\n", len.id));
+        }
+        Ok(Some(dst))
+    }
+
+    /// One call argument → its Temen value id. An **aggregate** argument is passed by address to a
+    /// private caller-side temp: an aggregate *rvalue* (`(oconstr …)`) is constructed there, an
+    /// aggregate *lvalue* is copied there so it never aliases caller storage (#3063); a scalar is
+    /// evaluated and coerced to the param type.
     fn call_arg(&mut self, arg: &Node, want: ValType) -> Result<u32, LengError> {
         if let Some((addr, _)) = self.agg_rvalue_temp(arg)? {
             return Ok(addr);
         }
-        if let Some(TyDesc::Agg(_)) = self.lvalue_type(arg) {
-            let (addr, _) = self.lvalue_addr(arg)?;
+        if let Some(addr) = self.agg_lvalue_temp(arg)? {
             return Ok(addr);
         }
         Ok(self.expr_typed(arg, want)?.id)
@@ -6591,10 +6663,11 @@ impl<'a> FuncGen<'a> {
     /// Marshal one argument of a **cross-module (import) call**, shared by [`call_import`] and its
     /// sret twin [`call_import_sret`]. Returns the `(value id, type)` to pass.
     ///
-    /// Aggregates go by address — an aggregate **rvalue** (an `(oconstr …)`/`(aconstr …)` literal,
-    /// e.g. a `string` argument) is built into a temp, an aggregate **lvalue** rides its own address
-    /// (#760). A scalar goes by value, coerced to the callee's declared param type when the linker
-    /// pooled one (`want`, from [`ext_proc_params`]) — so a narrow value passed to a wider param is
+    /// Aggregates go by address to a private caller temp — an aggregate **rvalue** (an
+    /// `(oconstr …)`/`(aconstr …)` literal, e.g. a `string` argument) is built into a temp, and an
+    /// aggregate **lvalue** is copied into a temp so it never aliases caller storage (#3063). A
+    /// scalar goes by value, coerced to the callee's declared param type when the linker pooled
+    /// one (`want`, from [`ext_proc_params`]) — so a narrow value passed to a wider param is
     /// widened, and a wide one passed to a narrow param is truncated, at the call site. Without that
     /// the import's signature is inferred from the *arg* types and the mismatch only surfaces
     /// post-link as a verify `TypeMismatch` (#1400/#1404).
@@ -6614,8 +6687,7 @@ impl<'a> FuncGen<'a> {
         if let Some((addr, _)) = self.agg_rvalue_temp(arg)? {
             return Ok((addr, ValType::I64));
         }
-        if let Some(TyDesc::Agg(_)) = self.lvalue_type(arg) {
-            let (addr, _) = self.lvalue_addr(arg)?;
+        if let Some(addr) = self.agg_lvalue_temp(arg)? {
             return Ok((addr, ValType::I64));
         }
         let v = match want {

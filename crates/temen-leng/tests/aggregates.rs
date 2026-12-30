@@ -188,3 +188,30 @@ fn a_branch_that_never_runs_may_dereference_a_typed_nil() {
     let m = temen_leng::translate(leng).unwrap_or_else(|e| panic!("translate: {e}"));
     assert_eq!(run(&m, 0, &[16512, 41]), 41);
 }
+
+/// #3063 — a by-value aggregate lvalue argument (`(param :elem . T)`, not `(ptr T)`) must be
+/// copied into a caller-side scratch temp at the call site rather than passing the lvalue's raw
+/// address directly. Otherwise mutating the caller's storage through another pointer argument
+/// (`gotcha(myseq, myseq[0])`) corrupts or frees the memory `elem` reads.
+#[test]
+fn by_value_aggregate_arg_is_copied_not_aliased_3063() {
+    let leng = "\
+(stmts
+ (type :T24.0. . (object . (fld :f0.0 . (i +64)) (fld :f1.0 . (i +64)) (fld :f2.0 . (i +64))))
+ (proc :clobber_and_read.0 (params (param :p.0 . (ptr T24.0.)) (param :elem.0 . T24.0.)) (i +64) .
+  (stmts .
+   (asgn (dot (deref p.0) f0.0 0) 999)
+   (asgn (dot (deref p.0) f1.0 0) 888)
+   (asgn (dot (deref p.0) f2.0 0) 777)
+   (ret (add (i +64) (dot elem.0 f0.0 0) (dot elem.0 f2.0 0)))))
+ (proc :caller.0 (params (param :v.0 . (i +64))) (i +64) .
+  (stmts .
+   (var :x.0 . T24.0. (oconstr T24.0. (kv f0.0 v.0) (kv f1.0 10) (kv f2.0 100)))
+   (var :px.0 . (ptr T24.0.) (haddr x.0))
+   (ret (call clobber_and_read.0 px.0 (deref px.0))))))";
+    let m = temen_leng::translate(leng).unwrap_or_else(|e| panic!("translate: {e}"));
+    // caller($sp, v): clobber_and_read overwrites *px to {999,888,777} before reading elem.f0+elem.f2.
+    // With a by-value copy at the call site, elem still holds {v, 10, 100} -> v + 100.
+    assert_eq!(run(&m, 1, &[24576, 42]), 142);
+    assert_eq!(run(&m, 1, &[24576, 7]), 107);
+}
