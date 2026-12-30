@@ -99,14 +99,18 @@ async function runPage({ noMultiMemory, bench }) {
     const burst = Array.from({ length: SPARE_MEMORIES + 2 }, () => mint(PAGE));
     burst.forEach(foreign_release);
     foreign_release(back);
+    const burstKept = burst.filter((id) => held(id) !== undefined).length;
+    const aLetGo = held(a) === undefined;
     // #2651 Part 2: sequential > SPARE_BYTES mint+release cycles recycle the retired id/table slots
-    // instead of growing `__indirect_function_table` monotonically.
-    const churnFirst = mint(SPARE_BYTES + PAGE);
+    // instead of growing `__indirect_function_table` monotonically. Use a distinct `maximum` so
+    // these mints allocate fresh instead of growing one of `burst`'s small spares.
+    const mintLarge = (window) => foreign_mint(desc, 1 + Math.ceil(window / PAGE), maximum - 1);
+    const churnFirst = mintLarge(SPARE_BYTES + PAGE);
     foreign_release(churnFirst);
     const tableLenBefore = table.length;
     let idRecycled = true;
     for (let i = 0; i < 12; i++) {
-      const next = mint(SPARE_BYTES + PAGE);
+      const next = mintLarge(SPARE_BYTES + PAGE);
       if (next !== churnFirst) idRecycled = false;
       foreign_release(next);
     }
@@ -116,9 +120,9 @@ async function runPage({ noMultiMemory, bench }) {
       reused: reused && dirtyReused,
       bigLetGo: held(big) === undefined,
       elsewhereLetGo: held(elsewhere) === undefined,
-      burstKept: burst.filter((id) => held(id) !== undefined).length,
+      burstKept,
       spareMemories: SPARE_MEMORIES,
-      aLetGo: held(a) === undefined,
+      aLetGo,
       idRecycled,
       tableBounded,
     };

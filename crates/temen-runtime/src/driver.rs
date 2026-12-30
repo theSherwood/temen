@@ -4054,6 +4054,7 @@ impl DomainWorld {
                             e.kind,
                             crate::powerbox::CapKind::SharedRegion { .. }
                                 | crate::powerbox::CapKind::RegionPost { .. }
+                                | crate::powerbox::CapKind::Budget(_)
                         ));
                     retire.then_some(slot)
                 })
