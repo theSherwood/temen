@@ -507,11 +507,23 @@ fn dev_fd_target(path: &str) -> Option<i64> {
     }
 }
 
-fn default_ignored(sig: i32) -> bool {
-    matches!(
-        sig,
-        17 /* SIGCHLD */ | 23 /* SIGURG */ | 28 /* SIGWINCH */
-    )
+/// POSIX default signal action (`#2896` — single source of truth shared across `deliver_signal`,
+/// `set_disposition`, `dispatch_default_actions`, and `take_upcall`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultAction {
+    Terminate,
+    Ignore,
+    Stop,
+    Continue,
+}
+
+pub(crate) fn default_action(sig: i32) -> DefaultAction {
+    match sig {
+        SIGCONT => DefaultAction::Continue,
+        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => DefaultAction::Stop,
+        17 /* SIGCHLD */ | 23 /* SIGURG */ | 28 /* SIGWINCH */ => DefaultAction::Ignore,
+        _ => DefaultAction::Terminate,
+    }
 }
 
 /// #798 slice 2 — `waitpid` option bits (Linux values).
@@ -794,12 +806,15 @@ const SEEK_SET: i64 = 0;
 const SEEK_CUR: i64 = 1;
 const SEEK_END: i64 = 2;
 
-/// One open **memfs file** entry: which file it refers to, the current offset, and whether it was opened
-/// for writing. Independent offsets per fd, shared file contents (POSIX file semantics).
+/// One open **memfs file** description: the underlying [`MemFile`] inode (`Arc`-shared so
+/// unlinked/renamed files stay live while any fd holds them, `#2900`), the current offset,
+/// writability, and `O_APPEND` mode. Independent offsets per open description; `dup`/`fork`
+/// share the `OpenFile` `Arc`.
 struct OpenFile {
-    path: String,
+    file: Arc<Mutex<MemFile>>,
     pos: usize,
     writable: bool,
+    append: bool,
 }
 
 /// A shared, in-personality **pipe buffer** — a byte FIFO both ends of a `pipe()` hold via `Arc`.
@@ -894,22 +909,23 @@ pub trait NetStream: Send {
     }
 }
 
-/// A memnet write-side liveness token: dropped when the **last** fd-table entry holding this end
-/// (the original plus every `dup`) closes, flipping the peer's empty reads from `-EAGAIN` ("no data
-/// *yet*") to `0` (EOF). `shutdown(SHUT_WR)` sets the flag directly, ahead of the drop.
-struct WriteToken {
+/// A memnet direction liveness token: dropped when the **last** fd-table entry holding this end
+/// (the original plus every `dup`) closes, setting `closed` so the peer observes EOF (for writes)
+/// or `-EPIPE` (for reads, `#2900`). `shutdown(SHUT_RD/SHUT_WR)` sets the flag directly ahead of
+/// the drop.
+struct CloseToken {
     closed: Arc<AtomicBool>,
 }
 
-impl Drop for WriteToken {
+impl Drop for CloseToken {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
     }
 }
 
 /// One end of a memnet connection: crosswise-shared byte FIFOs (my `tx` is the peer's `rx`) plus the
-/// liveness flags that give reads correct EOF-vs-would-block semantics. `Clone` shares everything —
-/// a `dup` is another reference to the same connection end.
+/// liveness flags that give reads EOF-vs-would-block and writes `-EPIPE` semantics. `Clone` shares
+/// everything — a `dup` is another reference to the same connection end.
 #[derive(Clone)]
 struct MemSock {
     rx: PipeBuf,
@@ -917,10 +933,13 @@ struct MemSock {
     /// Set when the **peer's** write side is gone (its token dropped or it shut down writing):
     /// an empty `rx` then reads `0` (EOF) instead of `-EAGAIN`.
     peer_write_closed: Arc<AtomicBool>,
-    /// Set by our own `shutdown(SHUT_RD)`: reads return `0` regardless of buffered data.
-    read_shut: Arc<AtomicBool>,
-    /// Our write-side token (shared by dups) — see [`WriteToken`].
-    write_token: Arc<WriteToken>,
+    /// Set when the **peer's** read side is gone (its last fd closed or it called
+    /// `shutdown(SHUT_RD/SHUT_RDWR)`): our writes return `-EPIPE` (`#2900`).
+    peer_read_closed: Arc<AtomicBool>,
+    /// Our read-side token (shared by dups): set by `shutdown(SHUT_RD)` or last close.
+    read_token: Arc<CloseToken>,
+    /// Our write-side token (shared by dups): set by `shutdown(SHUT_WR)` or last close.
+    write_token: Arc<CloseToken>,
     local: NetAddr,
     peer: NetAddr,
 }
@@ -934,8 +953,8 @@ struct MemListener {
 }
 
 /// Build a connected memnet pair for `client_addr → server_addr`: two FIFOs wired crosswise, with
-/// each side's write-liveness flag observed by the other, charged to `payer` (#2306). Returns
-/// `(client_end, server_end)`.
+/// each side's read- and write-liveness flags observed by the other, charged to `payer` (#2306).
+/// Returns `(client_end, server_end)`.
 fn mem_pair(
     client_addr: NetAddr,
     server_addr: NetAddr,
@@ -943,14 +962,19 @@ fn mem_pair(
 ) -> (MemSock, MemSock) {
     let c2s: PipeBuf = Arc::new(Mutex::new(HostBuffer::new(payer.clone())));
     let s2c: PipeBuf = Arc::new(Mutex::new(HostBuffer::new(payer)));
+    let client_rclosed = Arc::new(AtomicBool::new(false));
     let client_wclosed = Arc::new(AtomicBool::new(false));
+    let server_rclosed = Arc::new(AtomicBool::new(false));
     let server_wclosed = Arc::new(AtomicBool::new(false));
     let client = MemSock {
         rx: Arc::clone(&s2c),
         tx: Arc::clone(&c2s),
         peer_write_closed: Arc::clone(&server_wclosed),
-        read_shut: Arc::new(AtomicBool::new(false)),
-        write_token: Arc::new(WriteToken {
+        peer_read_closed: Arc::clone(&server_rclosed),
+        read_token: Arc::new(CloseToken {
+            closed: Arc::clone(&client_rclosed),
+        }),
+        write_token: Arc::new(CloseToken {
             closed: Arc::clone(&client_wclosed),
         }),
         local: client_addr,
@@ -960,8 +984,11 @@ fn mem_pair(
         rx: c2s,
         tx: s2c,
         peer_write_closed: client_wclosed,
-        read_shut: Arc::new(AtomicBool::new(false)),
-        write_token: Arc::new(WriteToken {
+        peer_read_closed: client_rclosed,
+        read_token: Arc::new(CloseToken {
+            closed: server_rclosed,
+        }),
+        write_token: Arc::new(CloseToken {
             closed: server_wclosed,
         }),
         local: server_addr,
@@ -1242,10 +1269,11 @@ struct World {
     /// point at — POSIX fork shares the offset.
     stdin: Vec<u8>,
     stdin_pos: usize,
-    /// The **in-memory filesystem**: path → contents. A memfs keeps the personality self-contained and
-    /// deterministic (the playground has no disk); a native embedder routing to a real `fs` cap is a
-    /// follow-up. Shared file bytes; per-fd offsets live in each fd's [`OpenFile`] description.
-    files: HashMap<String, MemFile>,
+    /// The **in-memory filesystem**: path → shared [`MemFile`] inode (`#2900`). A memfs keeps
+    /// the personality self-contained and deterministic (the playground has no disk); a native
+    /// embedder routing to a real `fs` cap is a follow-up. Open fds hold `Arc<Mutex<MemFile>>`
+    /// directly so unlinked/renamed files remain live while open.
+    files: HashMap<String, Arc<Mutex<MemFile>>>,
     /// The memfs **write clock**: a monotone logical tick, bumped on every write and stamped into
     /// the written file's `st_mtim`. Not a wall clock — the personality is granted no ambient time
     /// (`clock_gettime` writes a zero timespec for exactly that reason, #1422) — but the memfs does
@@ -1311,9 +1339,9 @@ struct World {
     /// wait-encoded status until `waitpid` reaps it. `kill(pid, sig)` and `waitpid(pid)` are lookups
     /// here; the root is pid `1`.
     procs: HashMap<i32, ProcEntry>,
-    /// The next pid the personality allocates itself ([`World::mint_pid`]). Starts at `1000` and
-    /// skips occupied pids (fork twins occupy their `TaskId`s in the same table — one space, no
-    /// collisions).
+    /// The next pid the personality allocates itself ([`World::mint_pid`], `#2891`). Allocates
+    /// exclusively from the disjoint high band `[MINT_PID_BASE, i32::MAX)` (disjoint from the
+    /// core's dense `TaskId` / `DomainId` counter starting at `1`) and skips occupied keys.
     next_pid: i32,
     /// #798 — the proto-terminal's **foreground process group** (`tcsetpgrp`/`tcgetpgrp`; the
     /// captured stdio stands in for the pty until #797). Init `1` — the root's group — so every
@@ -1333,17 +1361,43 @@ struct World {
     tables: HostCharge,
 }
 
+/// Start of the personality-local PID band (`#2891`), disjoint from the core's dense `TaskId` /
+/// `DomainId` allocator (`1, 2, 3, ...`) so host-command `pspawn` PIDs and core-forked twin PIDs
+/// can never collide.
+const MINT_PID_BASE: i32 = 1 << 30;
+
 impl World {
-    /// A pid the personality allocates itself (a spawn of a host command, an anonymous fork mint):
-    /// the next past every pid the table knows. Fork twins occupy their `TaskId`s in the same
-    /// table, the root holds `1`, so the space is one.
+    /// A pid the personality allocates itself (e.g. a host-command `pspawn`), drawn from the
+    /// disjoint high band `[MINT_PID_BASE, i32::MAX)` and skipping any occupied key (`#2891`).
     fn mint_pid(&mut self) -> i32 {
+        if self.next_pid < MINT_PID_BASE || self.next_pid == i32::MAX {
+            self.next_pid = MINT_PID_BASE;
+        }
         while self.procs.contains_key(&self.next_pid) {
-            self.next_pid += 1;
+            self.next_pid = if self.next_pid == i32::MAX - 1 {
+                MINT_PID_BASE
+            } else {
+                self.next_pid + 1
+            };
         }
         let pid = self.next_pid;
-        self.next_pid += 1;
+        self.next_pid = if pid == i32::MAX - 1 {
+            MINT_PID_BASE
+        } else {
+            pid + 1
+        };
         pid
+    }
+
+    /// Unified process-table registration (`#2891`): refuses to overwrite an existing live or
+    /// unreaped-zombie entry (or exceed `PID_MAX`), so every PID insertion path fails closed
+    /// instead of silently clobbering another process.
+    pub(crate) fn register_proc(&mut self, pid: i32, entry: ProcEntry) -> Result<(), ()> {
+        if self.procs.len() >= PID_MAX || self.procs.contains_key(&pid) {
+            return Err(());
+        }
+        self.procs.insert(pid, entry);
+        Ok(())
     }
 
     /// Register `name` in the PATH registry. A later registration of the same name shadows the
@@ -1365,10 +1419,10 @@ impl World {
         }
     }
 
-    /// Replace `path`'s contents, stamping it with the next tick of the write clock. Creating a
-    /// file and truncating one are both writes, so both come here. #2306: the embedder's way (a
-    /// seeded file, a host command's output), so the bytes and a name it creates are charged to the
-    /// payer past any ceiling; a guest makes a file with [`Self::file_create`], which can refuse.
+    /// Replace `path`'s contents, stamping it with the next tick of the write clock. #2306: the
+    /// embedder's way (a seeded file, a host command's output), so the bytes and a name it creates
+    /// are charged to the payer past any ceiling; a guest opens/creates via
+    /// [`Self::file_open_or_create`], which can refuse.
     fn file_put(&mut self, path: String, bytes: Vec<u8>) {
         if !self.files.contains_key(&path) {
             self.tables
@@ -1377,38 +1431,49 @@ impl World {
         self.fs_clock += 1;
         let mtime = self.fs_clock;
         let bytes = HostBuffer::forced(self.payer(), bytes);
-        self.files.insert(path, MemFile { bytes, mtime });
+        self.files
+            .insert(path, Arc::new(Mutex::new(MemFile { bytes, mtime })));
     }
 
-    /// #2306 — make `path` an empty file, as `O_CREAT`/`O_TRUNC` does: `false`, with nothing
-    /// changed, when the payer has no room for a name it creates.
-    fn file_create(&mut self, path: String) -> bool {
-        if !self.files.contains_key(&path) && !self.table(&path) {
-            return false;
+    /// Open (or `O_CREAT` / `O_TRUNC`) a memfs file, returning its shared [`MemFile`] inode
+    /// (`#2900`). `O_TRUNC` truncates the existing inode **in place** so already-open fds on the
+    /// same file observe the truncation per POSIX. `#2306`: refuses `-ENOSPC` when the payer has
+    /// no room for a newly-created name.
+    fn file_open_or_create(
+        &mut self,
+        path: String,
+        create: bool,
+        trunc: bool,
+    ) -> Result<Arc<Mutex<MemFile>>, i64> {
+        if let Some(existing) = self.files.get(&path).cloned() {
+            if trunc {
+                self.fs_clock += 1;
+                let mtime = self.fs_clock;
+                let mut f = existing.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = f.bytes.resize(0);
+                f.mtime = mtime;
+            }
+            return Ok(existing);
+        }
+        if !create {
+            return Err(ENOENT);
+        }
+        if !self.table(&path) {
+            return Err(ENOSPC);
         }
         self.fs_clock += 1;
         let mtime = self.fs_clock;
-        let bytes = HostBuffer::new(self.payer());
-        self.files.insert(path, MemFile { bytes, mtime });
-        true
+        let file = Arc::new(Mutex::new(MemFile {
+            bytes: HostBuffer::new(self.payer()),
+            mtime,
+        }));
+        self.files.insert(path, Arc::clone(&file));
+        Ok(file)
     }
 
-    /// `path`'s bytes for in-place mutation, stamped with the next tick: `None` when it is absent
-    /// and the payer has no room for its name. Creates the file if absent. Only call it when the
-    /// caller is about to write: it restamps unconditionally.
-    fn file_mut(&mut self, path: &str) -> Option<&mut HostBuffer> {
-        if !self.files.contains_key(path) && !self.file_create(path.to_string()) {
-            return None;
-        }
-        self.fs_clock += 1;
-        let mtime = self.fs_clock;
-        let f = self.files.get_mut(path).expect("just made");
-        f.mtime = mtime;
-        Some(&mut f.bytes)
-    }
-
-    /// #2306 — remove `path`'s name, handing back what it cost: its file, if one was there.
-    fn file_remove(&mut self, path: &str) -> Option<MemFile> {
+    /// #2306 — remove `path`'s name, handing back what it cost: its inode, if one was there.
+    /// Any already-open fd holding the `Arc<Mutex<MemFile>>` keeps it live until closed (`#2900`).
+    fn file_remove(&mut self, path: &str) -> Option<Arc<Mutex<MemFile>>> {
         let f = self.files.remove(path)?;
         self.untable(path);
         Some(f)
@@ -1456,11 +1521,6 @@ impl World {
     /// so locking that would deadlock the host.
     fn proc_at(&self, pid: i64) -> Option<&ProcEntry> {
         self.procs.get(&i32::try_from(pid).ok()?)
-    }
-
-    /// `path`'s length, or 0 when it does not exist — the read half, which never stamps.
-    fn file_len(&self, path: &str) -> usize {
-        self.files.get(path).map_or(0, |f| f.bytes.len())
     }
 
     /// Look up the live loopback listener queue on `port`, pruning any stale `Weak` entry whose
@@ -1778,7 +1838,11 @@ struct ProcessFiles<'c, 'a>(&'c mut Ctx<'a>);
 impl CommandFiles for ProcessFiles<'_, '_> {
     fn read(&mut self, path: &str) -> Option<Vec<u8>> {
         let file = self.0.resolve(path);
-        self.0.w.files.get(&file).map(|f| f.bytes.to_vec())
+        self.0
+            .w
+            .files
+            .get(&file)
+            .map(|f| f.lock().unwrap_or_else(|e| e.into_inner()).bytes.to_vec())
     }
 
     fn write(&mut self, path: &str, bytes: &[u8]) -> bool {
@@ -1850,22 +1914,41 @@ impl Posix {
         }
         w.tables.bind(payer);
         let w = &mut *w;
-        let files = w.files.values_mut().map(|f| &mut f.bytes);
-        for buf in files
-            .chain([&mut w.stdout, &mut w.stderr])
+        let mut bound_inodes: HashSet<*const Mutex<MemFile>> = HashSet::new();
+        for f in w.files.values() {
+            if bound_inodes.insert(Arc::as_ptr(f)) {
+                f.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bytes
+                    .bind(payer);
+            }
+        }
+        for buf in [&mut w.stdout, &mut w.stderr]
+            .into_iter()
             .chain(&mut w.transcript)
         {
             buf.bind(payer);
         }
         let mut p = root.lock().unwrap_or_else(|e| e.into_inner());
         for e in p.fds.iter().flatten() {
-            let queues = match e {
-                FdEntry::PipeRead(q) | FdEntry::PipeWrite(q) => vec![q],
-                FdEntry::NetSock(s) => vec![&s.rx, &s.tx],
-                _ => continue,
-            };
-            for q in queues {
-                q.lock().unwrap_or_else(|e| e.into_inner()).bind(payer);
+            match e {
+                FdEntry::File(of) => {
+                    let f = Arc::clone(&of.lock().unwrap_or_else(|e| e.into_inner()).file);
+                    if bound_inodes.insert(Arc::as_ptr(&f)) {
+                        f.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .bytes
+                            .bind(payer);
+                    }
+                }
+                FdEntry::PipeRead(q) | FdEntry::PipeWrite(q) => {
+                    q.lock().unwrap_or_else(|e| e.into_inner()).bind(payer);
+                }
+                FdEntry::NetSock(s) => {
+                    s.rx.lock().unwrap_or_else(|e| e.into_inner()).bind(payer);
+                    s.tx.lock().unwrap_or_else(|e| e.into_inner()).bind(payer);
+                }
+                _ => {}
             }
         }
         for d in p.dirs.iter_mut().flatten() {
@@ -1941,7 +2024,7 @@ impl Posix {
             .unwrap_or_else(|e| e.into_inner())
             .files
             .get(&rooted(path))
-            .map(|f| f.bytes.to_vec())
+            .map(|f| f.lock().unwrap_or_else(|e| e.into_inner()).bytes.to_vec())
     }
 
     /// Every memfs path that currently exists, sorted — how an embedder/test sees what the guest
@@ -1963,7 +2046,11 @@ impl Posix {
     /// they were made from and in this order, seeds outputs the tool finds up to date.
     pub fn file_names_by_write(&self) -> Vec<String> {
         let st = self.world.lock().unwrap_or_else(|e| e.into_inner());
-        let mut files: Vec<(i64, &String)> = st.files.iter().map(|(k, f)| (f.mtime, k)).collect();
+        let mut files: Vec<(i64, &String)> = st
+            .files
+            .iter()
+            .map(|(k, f)| (f.lock().unwrap_or_else(|e| e.into_inner()).mtime, k))
+            .collect();
         files.sort();
         files.into_iter().map(|(_, k)| k.clone()).collect()
     }
@@ -1981,10 +2068,12 @@ impl Posix {
         let mut dst = self.world.lock().unwrap_or_else(|e| e.into_inner());
         // #2306 — what moves is paid for here from now on.
         let payer = dst.payer();
-        for (path, mut f) in std::mem::take(&mut src.files) {
-            let bytes = HostBuffer::forced(payer.clone(), f.bytes.take());
-            let mtime = f.mtime;
-            dst.files.insert(path, MemFile { bytes, mtime });
+        for (path, f) in std::mem::take(&mut src.files) {
+            let mut fg = f.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes = HostBuffer::forced(payer.clone(), fg.bytes.take());
+            let mtime = fg.mtime;
+            dst.files
+                .insert(path, Arc::new(Mutex::new(MemFile { bytes, mtime })));
         }
         dst.explicit_dirs
             .extend(std::mem::take(&mut src.explicit_dirs));
@@ -2010,7 +2099,10 @@ impl Posix {
     pub fn write_file_if_changed(&self, path: &str, bytes: &[u8]) -> bool {
         let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
         let path = rooted(path);
-        if w.files.get(&path).is_some_and(|f| *f.bytes == *bytes) {
+        if w.files
+            .get(&path)
+            .is_some_and(|f| *f.lock().unwrap_or_else(|e| e.into_inner()).bytes == *bytes)
+        {
             return false;
         }
         w.file_put(path, bytes.to_vec());
@@ -2644,11 +2736,10 @@ fn px_vtable() -> (Vec<String>, Vec<temen_ir::FuncType>) {
 fn new_posix(heap_base: u64, heap_end: u64, stdin: Vec<u8>) -> Posix {
     let world = Arc::new(Mutex::new(new_world(stdin)));
     let root = Arc::new(Mutex::new(new_proc(heap_base, heap_end)));
-    world
+    let _ = world
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .procs
-        .insert(1, ProcEntry::Live(Arc::clone(&root)));
+        .register_proc(1, ProcEntry::Live(Arc::clone(&root)));
     Posix { world, root }
 }
 
@@ -2711,7 +2802,7 @@ fn new_world(stdin: Vec<u8>) -> World {
         exec_stdin_handle: 0,
         exec_stdin_fifo: None,
         procs: HashMap::new(),
-        next_pid: 1000,
+        next_pid: MINT_PID_BASE,
         fg_pgid: 1,
         tables: HostCharge::default(),
     }
@@ -2917,12 +3008,14 @@ impl Proc {
                     self.cont_fresh = true;
                     self.stop_fresh = false; // an unreported stop superseded by the continue
                 }
+                // POSIX: generating `SIGCONT` discards any pending stop signals.
+                self.sig_pending &= !((1u64 << SIGSTOP)
+                    | (1u64 << SIGTSTP)
+                    | (1u64 << SIGTTIN)
+                    | (1u64 << SIGTTOU));
                 if disposition(self, SIGCONT) > SIG_IGN {
                     self.sig_pending |= 1 << SIGCONT;
                     self.note_delivery_flags(SIGCONT); // #796 SA_RESTART
-                }
-                if was_stopped || disposition(self, SIGCONT) > SIG_IGN {
-                    self.arm_signals();
                 }
                 if was_stopped {
                     // #796 default actions — a fatal signal held while stopped runs its action at
@@ -2931,16 +3024,43 @@ impl Proc {
                     if let Some(kf) = self.dispatch_default_actions() {
                         return Some(kf);
                     }
-                    self.stop_fire(false)
-                } else if self.deliverable_now() {
-                    self.upcall_wake_fire()
+                    // #2896 — re-arm `UPCALL`/`sig_armed` now that `stopped_sig` is cleared so any
+                    // caught signal raised while stopped is delivered on resume.
+                    self.arm_signals();
+                    let stop_f = self.stop_fire(false);
+                    let wake_f = self
+                        .deliverable_now()
+                        .then(|| self.upcall_wake_fire())
+                        .flatten();
+                    match (stop_f, wake_f) {
+                        (Some(sf), Some(wf)) => Some(Arc::new(move || {
+                            sf();
+                            wf();
+                        })),
+                        (Some(sf), None) => Some(sf),
+                        (None, Some(wf)) => Some(wf),
+                        (None, None) => None,
+                    }
                 } else {
-                    None
+                    self.arm_signals();
+                    if self.deliverable_now() {
+                        self.upcall_wake_fire()
+                    } else {
+                        None
+                    }
                 }
             }
             SIGSTOP => self.enter_stop(SIGSTOP),
             SIGTSTP | SIGTTIN | SIGTTOU => match disposition(self, sig) {
-                SIG_DFL => self.enter_stop(sig),
+                SIG_DFL => {
+                    // `#2896` — masked or already-stopped `SIG_DFL` stop signals are held pending
+                    // until unmasked (or discarded by `SIGCONT` / `SIG_IGN`), matching POSIX.
+                    if self.stopped_sig.is_some() || (1u64 << sig) & self.sig_mask != 0 {
+                        self.sig_pending |= 1u64 << sig;
+                        return None;
+                    }
+                    self.enter_stop(sig)
+                }
                 SIG_IGN => None,
                 _ => {
                     self.sig_pending |= 1 << sig;
@@ -2956,9 +3076,10 @@ impl Proc {
             _ => {
                 let disp = disposition(self, sig);
                 // #796 default actions. Ignored — explicitly (`SIG_IGN`) or by default
-                // (CHLD/URG/WINCH) — is discarded at generation (POSIX). This replaces the L0
-                // posture of pending such signals forever.
-                if disp == SIG_IGN || (disp == SIG_DFL && default_ignored(sig)) {
+                // (CHLD/URG/WINCH) — is discarded at generation (POSIX).
+                if disp == SIG_IGN
+                    || (disp == SIG_DFL && default_action(sig) == DefaultAction::Ignore)
+                {
                     return None;
                 }
                 if disp == SIG_DFL {
@@ -2978,14 +3099,14 @@ impl Proc {
                     self.stopped_sig = None;
                     self.stop_fresh = false;
                     self.cont_fresh = false;
+                    self.arm_signals();
                     // #1259 — publish the terminate to the scheduler mirror SYNCHRONOUSLY (term_flag),
                     // so it is set before the deferred `kill` wake runs; the wake only pokes vCPUs to
                     // observe the already-set flag.
                     self.fire_kill_apply();
                     return self.kill_fire();
                 }
-                // Caught: pend + arm. A stopped process holds delivery until continued
-                // ([`SignalDoor::take_deliverable`]'s gate).
+                // Caught: pend + arm. A stopped process holds delivery until continued.
                 self.sig_pending |= 1 << sig;
                 self.note_delivery_flags(sig); // #796 SA_RESTART
                 self.arm_signals();
@@ -2998,6 +3119,36 @@ impl Proc {
         }
     }
 
+    /// Unified disposition setter (`#2896`, Invariant 15) called by both `signal()` and
+    /// `sigaction()`: updates handler (+ optional `sa_mask`/`sa_flags`), clears pending bits when
+    /// the new disposition is ignored (`SIG_IGN` or `SIG_DFL` on a default-ignore signal, even
+    /// while blocked, per POSIX), dispatches any newly-actionable `SIG_DFL` Terminate/Stop action,
+    /// and re-evaluates level-triggered signal arming.
+    fn set_disposition(
+        &mut self,
+        sig: i32,
+        handler: i64,
+        mask_flags: Option<(u64, i64)>,
+    ) -> (i64, Option<Arc<dyn Fn() + Send + Sync>>) {
+        let prev = self.sig_handler.insert(sig, handler).unwrap_or(SIG_DFL);
+        if let Some((mask, flags)) = mask_flags {
+            self.sig_action_mask.insert(sig, mask);
+            self.sig_action_flags.insert(sig, flags);
+        }
+        if handler == SIG_IGN
+            || (handler == SIG_DFL && default_action(sig) == DefaultAction::Ignore)
+        {
+            self.sig_pending &= !(1u64 << sig);
+        }
+        let fire = if handler == SIG_DFL {
+            self.dispatch_default_actions()
+        } else {
+            None
+        };
+        self.arm_signals();
+        (prev, fire)
+    }
+
     /// #796 `SA_RESTART` — record whether `sig`'s action wants interrupted blocking calls
     /// restarted, at every point a caught delivery can fire a park interrupt. Plain `signal()`
     /// installs leave `sa_flags` at 0 (the SysV flavor: no restart) — only a `sigaction` with
@@ -3006,34 +3157,48 @@ impl Proc {
         self.restart_ok = (self.sig_action_flags.get(&sig).copied().unwrap_or(0) & SA_RESTART) != 0;
     }
 
-    /// #796 default actions — run the default action for a pending, unmasked, `SIG_DFL`
-    /// **terminate**-action signal (lowest number first; POSIX leaves the order unspecified):
-    /// consume it, record it as this process's terminating signal, and hand back the core's
-    /// terminate fire for the caller's deferred-wake path. Job-control signals are excluded
-    /// (their default actions have their own arms in [`Proc::deliver_signal`]); a stopped
-    /// process holds everything until continued. Called wherever a held fatal signal can
-    /// become actionable: unblock (`sigprocmask`), continue (`SIGCONT`), and a disposition
-    /// reset to `SIG_DFL` (`signal`/`sigaction`).
+    /// #796 / #2896 default actions — run the default action for any pending, unmasked, `SIG_DFL`
+    /// signal: **Terminate** first (fatal beats stop), then **Stop** (for unmasked held
+    /// `SIGTSTP`/`SIGTTIN`/`SIGTTOU`). A stopped or fatally-signaled process holds everything
+    /// until continued/terminated. Called wherever a held default signal can become actionable:
+    /// unblock (`sigprocmask`), handler return (`upcall_finished`), continue (`SIGCONT`), and
+    /// disposition reset (`set_disposition`).
     fn dispatch_default_actions(&mut self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        if self.stopped_sig.is_some() {
+        if self.stopped_sig.is_some() || self.term_sig.is_some() {
             return None;
         }
+        let mut first_stop: Option<i32> = None;
         let mut cand = self.sig_pending & !self.sig_mask;
         while cand != 0 {
             let s = cand.trailing_zeros() as i32;
             cand &= !(1u64 << s);
-            if matches!(s, SIGCONT | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) || default_ignored(s) {
+            if self.sig_handler.get(&s).copied().unwrap_or(SIG_DFL) != SIG_DFL {
                 continue;
             }
-            if self.sig_handler.get(&s).copied().unwrap_or(SIG_DFL) == SIG_DFL {
-                self.sig_pending &= !(1u64 << s);
-                self.term_sig = Some(s);
-                self.stopped_sig = None;
-                self.stop_fresh = false;
-                self.cont_fresh = false;
-                self.fire_kill_apply(); // #1259 — publish term_flag synchronously before the deferred wake
-                return self.kill_fire();
+            match default_action(s) {
+                DefaultAction::Terminate => {
+                    self.sig_pending &= !(1u64 << s);
+                    self.term_sig = Some(s);
+                    self.stopped_sig = None;
+                    self.stop_fresh = false;
+                    self.cont_fresh = false;
+                    self.arm_signals();
+                    self.fire_kill_apply(); // #1259 — publish term_flag synchronously before the deferred wake
+                    return self.kill_fire();
+                }
+                DefaultAction::Stop => {
+                    if first_stop.is_none() {
+                        first_stop = Some(s);
+                    }
+                }
+                DefaultAction::Ignore | DefaultAction::Continue => {
+                    self.sig_pending &= !(1u64 << s);
+                }
             }
+        }
+        if let Some(s) = first_stop {
+            self.sig_pending &= !(1u64 << s);
+            return self.enter_stop(s);
         }
         None
     }
@@ -3048,6 +3213,7 @@ impl Proc {
         self.stopped_sig = Some(sig);
         self.stop_fresh = true;
         self.cont_fresh = false;
+        self.arm_signals();
         self.stop_fire(true)
     }
 
@@ -3058,15 +3224,15 @@ impl Proc {
         }
     }
 
-    /// authoritative and disarms if nothing is actually deliverable, so an over-eager arm costs only one
-    /// no-op poll. Called wherever a signal may become deliverable (raise / unblock / install a handler /
-    /// register a stack).
+    /// Level-triggered signal arming (`#2896`): sets both `sig_armed` and `rt_ctl`'s `UPCALL`
+    /// flag to match [`Self::deliverable_now`] (arming when deliverable, disarming when not).
+    /// Called after signal generation, mask change, disposition change, stop, continue, and
+    /// upcall take/return.
     fn arm_signals(&self) {
-        if self.sig_stack_base != 0 {
-            self.sig_armed.store(true, Ordering::Relaxed);
-        }
+        let deliverable = self.deliverable_now();
+        self.sig_armed.store(deliverable, Ordering::Relaxed);
         if let Some(ref ctl) = self.rt_ctl {
-            if self.deliverable_now() {
+            if deliverable {
                 ctl.arm_upcall();
             } else {
                 ctl.disarm_upcall();
@@ -3324,10 +3490,12 @@ impl Ctx<'_> {
             Sink::Stderr => self.w.stderr.push(data),
             Sink::File => return self.file_write(fd as usize, data),
             Sink::Pipe(p) => p.lock().unwrap_or_else(|e| e.into_inner()).push(data),
-            // A memnet write appends to the peer-facing FIFO; a shut-down write side is `-EPIPE`,
-            // matching a closed peer.
+            // A memnet write appends to the peer-facing FIFO; a shut-down write side or a peer
+            // that closed/shut down reading returns `-EPIPE` (`#2900`).
             Sink::Net(s) => {
-                if s.write_token.closed.load(Ordering::Acquire) {
+                if s.write_token.closed.load(Ordering::Acquire)
+                    || s.peer_read_closed.load(Ordering::Acquire)
+                {
                     return EPIPE;
                 }
                 s.tx.lock().unwrap_or_else(|e| e.into_inner()).push(data)
@@ -3352,10 +3520,10 @@ impl Ctx<'_> {
         let fd = *args.first().ok_or(Trap::MemoryFault)?;
         let buf = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
         let len = (*args.get(2).ok_or(Trap::MemoryFault)?).max(0) as usize;
-        // #797 — with the terminal enabled, fd 0 IS the terminal: tag-redirect to the input
-        // pipe (park on empty, EINTR, one-shot ^D EOF — the #972 path). The Stdin sentinel
-        // stays the preloaded-stdin world's binding.
-        if fd == 0 && self.w.terminal.is_some() && matches!(self.fd(fd), Some(FdEntry::Stdin)) {
+        // #797 / #2900 — with the terminal enabled, any fd bound to the `Stdin` sentinel
+        // (including `dup(0)`) IS the terminal: tag-redirect to the input pipe (park on empty,
+        // EINTR, one-shot ^D EOF — the #972 path).
+        if self.w.terminal.is_some() && matches!(self.fd(fd), Some(FdEntry::Stdin)) {
             // #798/#802 interactive rung 3 — a BACKGROUND read from the terminal rings SIGTTIN
             // (default action: STOP) before the tag mints, mirroring the write-side SIGTTOU
             // doorbell.
@@ -3424,7 +3592,7 @@ impl Ctx<'_> {
             // gone or our read side is shut, else `-EAGAIN` (blocking would deadlock a cooperative
             // guest waiting on itself — POSIX.md §5a).
             Src::Net(s) => {
-                if s.read_shut.load(Ordering::Acquire) {
+                if s.read_token.closed.load(Ordering::Acquire) {
                     Vec::new()
                 } else {
                     let mut g = s.rx.lock().unwrap_or_else(|e| e.into_inner());
@@ -3463,8 +3631,8 @@ impl Ctx<'_> {
     }
 
     /// `open(path_ptr, path_len, flags) -> fd | -errno`: open (or `O_CREAT`) a memfs file, returning a
-    /// fresh fd. `O_TRUNC` clears it, `O_APPEND` seeks to the end; a missing file without `O_CREAT` is
-    /// `-ENOENT`, a non-UTF-8 path `-EINVAL`.
+    /// fresh fd. `O_TRUNC` clears it in place, `O_APPEND` seeks to EOF before every write (`#2900`);
+    /// a missing file without `O_CREAT` is `-ENOENT`, a non-UTF-8 path `-EINVAL`.
     fn open(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
         let mem = mem.ok_or(Trap::MemoryFault)?;
         let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
@@ -3498,20 +3666,27 @@ impl Ctx<'_> {
         // existing file for reading must not restamp its mtime, or every `stat` would report the
         // last *reader* instead of the last writer. #2306: a name the payer has no room for is
         // refused, as a full disk refuses one.
-        if (!exists || flags & O_TRUNC != 0) && !self.w.file_create(path.clone()) {
-            return Ok(ENOSPC);
-        }
-        let pos = if flags & O_APPEND != 0 {
-            self.w.file_len(&path)
+        let file =
+            match self
+                .w
+                .file_open_or_create(path, flags & O_CREAT != 0, flags & O_TRUNC != 0)
+            {
+                Ok(f) => f,
+                Err(e) => return Ok(e),
+            };
+        let append = flags & O_APPEND != 0;
+        let pos = if append {
+            file.lock().unwrap_or_else(|e| e.into_inner()).bytes.len()
         } else {
             0
         };
         let acc = flags & O_ACCMODE;
         let writable = acc == O_WRONLY || acc == O_RDWR;
         Ok(self.alloc_fd(FdEntry::File(Arc::new(Mutex::new(OpenFile {
-            path,
+            file,
             pos,
             writable,
+            append,
         })))))
     }
 
@@ -3604,7 +3779,12 @@ impl Ctx<'_> {
             None => return EBADF,
         };
         let mut of = desc.lock().unwrap_or_else(|e| e.into_inner());
-        let size = self.w.file_len(&of.path) as i64;
+        let size = of
+            .file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes
+            .len() as i64;
         let newpos = match whence {
             SEEK_SET => Some(offset),
             SEEK_CUR => (of.pos as i64).checked_add(offset),
@@ -3950,17 +4130,14 @@ impl Ctx<'_> {
         if signum as i32 == SIGKILL || signum as i32 == SIGSTOP {
             return EINVAL;
         }
-        let prev = self
-            .p
-            .sig_handler
-            .insert(signum as i32, handler)
-            .unwrap_or(SIG_DFL);
-        self.p.arm_signals(); // #796 L2 — a handler installed for an already-pending signal may deliver now
-        if handler == SIG_DFL {
-            // #796 default actions — a reset to `SIG_DFL` runs a pending signal's action now.
-            if let Some(f) = self.p.dispatch_default_actions() {
-                self.wake_after.push(f);
-            }
+        let was_stopped = self.p.stopped_sig.is_some();
+        let (prev, fire) = self.p.set_disposition(signum as i32, handler, None);
+        if let Some(f) = fire {
+            self.wake_after.push(f);
+        }
+        if !was_stopped && self.p.stopped_sig.is_some() {
+            let ppid = self.p.ppid;
+            self.notify_parent_chld(ppid);
         }
         prev
     }
@@ -4364,12 +4541,17 @@ impl Ctx<'_> {
                 _ => return Ok(EINVAL),
             };
             self.p.sig_mask = new & !UNMASKABLE; // SIGKILL/SIGSTOP can never be blocked
-            self.p.arm_signals(); // #796 L2 — unblocking may free a held signal for async delivery
-                                  // #796 default actions — unblocking a held fatal signal runs its
-                                  // action now (deferred-fire discipline, like every kill).
+                                                 // #796 / #2896 default actions — unblocking a held fatal or stop signal runs its
+                                                 // action now (deferred-fire discipline, like every kill/stop).
+            let was_stopped = self.p.stopped_sig.is_some();
             if let Some(f) = self.p.dispatch_default_actions() {
                 self.wake_after.push(f);
             }
+            if !was_stopped && self.p.stopped_sig.is_some() {
+                let ppid = self.p.ppid;
+                self.notify_parent_chld(ppid);
+            }
+            self.p.arm_signals(); // #796 L2 / #2896 — level-triggered arm/disarm after mask update
         }
         Ok(0)
     }
@@ -4408,16 +4590,14 @@ impl Ctx<'_> {
             let handler = i64::from_le_bytes(b[0..8].try_into().map_err(|_| Trap::MemoryFault)?);
             let mask = u64::from_le_bytes(b[8..16].try_into().map_err(|_| Trap::MemoryFault)?);
             let flags = i64::from_le_bytes(b[16..24].try_into().map_err(|_| Trap::MemoryFault)?);
-            self.p.sig_handler.insert(s, handler);
-            self.p.sig_action_mask.insert(s, mask);
-            self.p.sig_action_flags.insert(s, flags);
-            self.p.arm_signals(); // #796 L2 — a handler for an already-pending signal may deliver now
-            if handler == SIG_DFL {
-                // #796 default actions — resetting a pending signal's disposition to `SIG_DFL`
-                // runs its default action now (deferred-fire discipline).
-                if let Some(f) = self.p.dispatch_default_actions() {
-                    self.wake_after.push(f);
-                }
+            let was_stopped = self.p.stopped_sig.is_some();
+            let (_, fire) = self.p.set_disposition(s, handler, Some((mask, flags)));
+            if let Some(f) = fire {
+                self.wake_after.push(f);
+            }
+            if !was_stopped && self.p.stopped_sig.is_some() {
+                let ppid = self.p.ppid;
+                self.notify_parent_chld(ppid);
             }
         }
         Ok(0)
@@ -4755,7 +4935,7 @@ impl Ctx<'_> {
             Some(FdEntry::NetSock(s)) => {
                 let s = s.clone();
                 if how == 0 || how == 2 {
-                    s.read_shut.store(true, Ordering::Release);
+                    s.read_token.closed.store(true, Ordering::Release);
                 }
                 if how == 1 || how == 2 {
                     s.write_token.closed.store(true, Ordering::Release);
@@ -4857,7 +5037,8 @@ impl Ctx<'_> {
             } else {
                 0o644
             };
-            Some((S_IFREG | perms, f.bytes.len() as i64, f.mtime))
+            let fg = f.lock().unwrap_or_else(|e| e.into_inner());
+            Some((S_IFREG | perms, fg.bytes.len() as i64, fg.mtime))
         } else if self.is_dir(path) {
             Some((S_IFDIR | 0o755, 0, 0))
         } else {
@@ -4904,15 +5085,25 @@ impl Ctx<'_> {
         let buf = (*args.get(1).ok_or(Trap::MemoryFault)?) as u64;
         let (mode, size, mtime) = match self.fd(fd) {
             Some(FdEntry::File(of)) => {
-                let path = {
-                    let of = of.lock().unwrap_or_else(|e| e.into_inner());
-                    of.path.clone()
+                // `#2900` — stat the open file's underlying `MemFile` inode directly so
+                // unlinked/renamed open files report their real size and mtime.
+                let file = Arc::clone(&of.lock().unwrap_or_else(|e| e.into_inner()).file);
+                let (size, mtime) = {
+                    let fg = file.lock().unwrap_or_else(|e| e.into_inner());
+                    (fg.bytes.len() as i64, fg.mtime)
                 };
-                // Same answer as the by-path entry, from the same place: an fd names a memfs key.
-                match self.stat_of_path(&path) {
-                    Some(t) => t,
-                    None => (S_IFREG | 0o644, 0, 0),
-                }
+                let perms = if !self.w.executables.is_empty()
+                    && self
+                        .w
+                        .files
+                        .iter()
+                        .any(|(k, v)| Arc::ptr_eq(v, &file) && self.w.executables.contains(k))
+                {
+                    0o755
+                } else {
+                    0o644
+                };
+                (S_IFREG | perms, size, mtime)
             }
             Some(_) => (S_IFIFO | 0o600, 0, 0),
             None => return Ok(EBADF),
@@ -5139,8 +5330,9 @@ impl Ctx<'_> {
                 Command::Host(run) => return Ok((ExecTarget::Host(Arc::clone(run)), 0)),
             }
         } else if let Some(f) = self.w.files.get(&file) {
-            let wl = temen_encode::module_window_log2(&f.bytes).ok_or(EACCES)?;
-            (ExecTarget::Image(f.bytes[..].into()), wl)
+            let fg = f.lock().unwrap_or_else(|e| e.into_inner());
+            let wl = temen_encode::module_window_log2(&fg.bytes).ok_or(EACCES)?;
+            (ExecTarget::Image(fg.bytes[..].into()), wl)
         } else {
             return Err(ENOENT);
         };
@@ -5368,14 +5560,20 @@ impl Ctx<'_> {
                 let status = run(&argv, &mut ProcessFiles(&mut cx));
                 let pgid = child.pgid;
                 let pid = self.w.mint_pid();
-                self.w.procs.insert(
-                    pid,
-                    ProcEntry::Zombie {
-                        status: (status & 0xff) << 8,
-                        pgid,
-                        ppid: self.p.pid,
-                    },
-                );
+                if self
+                    .w
+                    .register_proc(
+                        pid,
+                        ProcEntry::Zombie {
+                            status: (status & 0xff) << 8,
+                            pgid,
+                            ppid: self.p.pid,
+                        },
+                    )
+                    .is_err()
+                {
+                    return Ok(EAGAIN);
+                }
                 let _ = self.p.deliver_signal(SIGCHLD);
                 Ok(pid as i64)
             }
@@ -5482,46 +5680,50 @@ impl Ctx<'_> {
         (min..FD_MAX).find(|&i| self.p.fds.get(i).is_none_or(Option::is_none))
     }
 
-    /// Write `data` into fd `fd`'s memfs file at its offset (extending with zeros if the offset is
-    /// past the end), advancing the offset. Returns the count, or `-EBADF` for a non-file / read-only fd.
+    /// Write `data` into fd `fd`'s underlying [`MemFile`] inode at its offset (or at current EOF
+    /// when `O_APPEND` is set, `#2900`), extending with zeros if past EOF, and advancing the
+    /// offset. Operates directly on the open description's inode so unlinked/renamed files remain
+    /// writable without recreating any directory entry. Returns the count, `-EBADF` for a
+    /// non-file / read-only fd, or `-ENOSPC` past the budget ceiling.
     fn file_write(&mut self, fd: usize, data: &[u8]) -> i64 {
         let desc = match self.p.fds.get(fd).and_then(|s| s.as_ref()) {
             Some(FdEntry::File(of)) => Arc::clone(of),
             _ => return EBADF,
         };
-        let mut of = desc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut of_guard = desc.lock().unwrap_or_else(|e| e.into_inner());
+        let of = &mut *of_guard;
         if !of.writable {
             return EBADF;
         }
+        let mut file = of.file.lock().unwrap_or_else(|e| e.into_inner());
+        if of.append {
+            of.pos = file.bytes.len();
+        }
         // #2306 — a file the personality's payer has no room to grow refuses the write, as a full
-        // disk would; so does a name it would recreate.
-        let Some(file) = self.w.file_mut(&of.path) else {
-            return ENOSPC;
-        };
-        if !file.write_at(of.pos as u64, data) {
+        // disk would.
+        if !file.bytes.write_at(of.pos as u64, data) {
             return ENOSPC;
         }
+        self.w.fs_clock += 1;
+        file.mtime = self.w.fs_clock;
         of.pos += data.len();
         data.len() as i64
     }
 
-    /// Read up to `len` bytes from fd `fd`'s memfs file at its offset, advancing it. `Err(-EBADF)` for
-    /// a non-file fd.
+    /// Read up to `len` bytes from fd `fd`'s underlying [`MemFile`] inode at its offset,
+    /// advancing it (`#2900`: works on unlinked/renamed open files too). `Err(-EBADF)` for a
+    /// non-file fd.
     fn file_read(&mut self, fd: usize, len: usize) -> Result<Vec<u8>, i64> {
         let desc = match self.p.fds.get(fd).and_then(|s| s.as_ref()) {
             Some(FdEntry::File(of)) => Arc::clone(of),
             _ => return Err(EBADF),
         };
-        let mut of = desc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut of_guard = desc.lock().unwrap_or_else(|e| e.into_inner());
+        let of = &mut *of_guard;
         let pos = of.pos;
-        let file = self
-            .w
-            .files
-            .get(&of.path)
-            .map(|f| &f.bytes[..])
-            .unwrap_or(&[]);
-        let n = len.min(file.len().saturating_sub(pos));
-        let chunk = file.get(pos..pos + n).unwrap_or_default().to_vec();
+        let file = of.file.lock().unwrap_or_else(|e| e.into_inner());
+        let n = len.min(file.bytes.len().saturating_sub(pos));
+        let chunk = file.bytes.get(pos..pos + n).unwrap_or_default().to_vec();
         of.pos = pos + n;
         Ok(chunk)
     }
@@ -7557,7 +7759,8 @@ mod budget_tests {
             for n in 0..20 {
                 let name = format!("/d/{n:0>40}");
                 assert!(st.w.table(&name));
-                st.w.files.insert(name, MemFile::default());
+                st.w.files
+                    .insert(name, Arc::new(Mutex::new(MemFile::default())));
             }
             assert!(st.opendir(&[0, 2], Some(&mut mem)).unwrap() >= 0);
         }
@@ -8055,6 +8258,341 @@ block 2 (vpx2: i32, vpid2: i64) {{
             out.exit,
             temen_kernel::ContextExit::Returned(vec![20]),
             "parent must read 2 bytes then immediate EOF (0) after forked child exits"
+        );
+    }
+
+    /// `#2900` — unlinked and renamed open files stay live via their `Arc<Mutex<MemFile>>` inode,
+    /// writes do not recreate unlinked directory entries, `fstat` sees the real size, and
+    /// `O_TRUNC` on a linked path truncates the shared inode in place.
+    #[test]
+    fn unlinked_and_renamed_open_file_stays_live_2900() {
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; 4096]);
+        let path_a = b"/tmp/ghost";
+        let path_b = b"/tmp/renamed";
+        mem.write_bytes(0, path_a).unwrap();
+        mem.write_bytes(64, path_b).unwrap();
+        mem.write_bytes(128, b"abc").unwrap();
+        mem.write_bytes(160, b"def").unwrap();
+        {
+            ctx!(posix, w_g, p_g, st);
+            let fd = st
+                .open(&[0, path_a.len() as i64, O_RDWR | O_CREAT], Some(&mut mem))
+                .unwrap();
+            assert!(fd >= 3);
+            assert_eq!(st.write(&[fd, 128, 3], Some(&mut mem)).unwrap(), 3);
+            assert_eq!(
+                st.unlink(&[0, path_a.len() as i64], Some(&mut mem))
+                    .unwrap(),
+                0
+            );
+            assert!(!st.w.files.contains_key("/tmp/ghost"));
+            assert_eq!(
+                st.open(&[0, path_a.len() as i64, 0], Some(&mut mem))
+                    .unwrap(),
+                ENOENT
+            );
+
+            // Writing to the open unlinked fd must succeed AND must NOT recreate `/tmp/ghost`.
+            assert_eq!(st.write(&[fd, 160, 3], Some(&mut mem)).unwrap(), 3);
+            assert!(
+                !st.w.files.contains_key("/tmp/ghost"),
+                "write to unlinked fd must not recreate its path"
+            );
+
+            // fstat reports the real size (6) and non-zero mtime on the unlinked inode.
+            assert_eq!(st.fstat(&[fd, 512], Some(&mut mem)).unwrap(), 0);
+            let size = i64::from_le_bytes(mem.read_bytes(512 + 48, 8).unwrap().try_into().unwrap());
+            assert_eq!(size, 6, "fstat on unlinked fd must report live inode size");
+
+            // Seek back to 0 and read all 6 bytes from the unlinked inode.
+            assert_eq!(st.lseek(&[fd, 0, SEEK_SET]), 0);
+            assert_eq!(st.read(&[fd, 256, 16], Some(&mut mem)).unwrap(), 6);
+            assert_eq!(mem.read_bytes(256, 6).unwrap(), b"abcdef");
+            assert_eq!(st.close(&[fd]), 0);
+
+            // Rename while open + O_TRUNC in place on a second open of the same linked file.
+            let fd1 = st
+                .open(&[0, path_a.len() as i64, O_RDWR | O_CREAT], Some(&mut mem))
+                .unwrap();
+            assert_eq!(st.write(&[fd1, 128, 3], Some(&mut mem)).unwrap(), 3);
+            assert_eq!(
+                st.rename(
+                    &[0, path_a.len() as i64, 64, path_b.len() as i64],
+                    Some(&mut mem)
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(st.write(&[fd1, 160, 3], Some(&mut mem)).unwrap(), 3);
+            assert!(!st.w.files.contains_key("/tmp/ghost"));
+            assert_eq!(
+                st.w.files["/tmp/renamed"].lock().unwrap().bytes.to_vec(),
+                b"abcdef"
+            );
+            // Opening `/tmp/renamed` with `O_TRUNC` truncates the shared inode in place so `fd1` sees 0.
+            let fd2 = st
+                .open(
+                    &[64, path_b.len() as i64, O_WRONLY | O_TRUNC],
+                    Some(&mut mem),
+                )
+                .unwrap();
+            assert_eq!(
+                st.lseek(&[fd1, 0, SEEK_END]),
+                0,
+                "O_TRUNC must truncate shared inode in place"
+            );
+            assert_eq!(st.close(&[fd2]), 0);
+            assert_eq!(st.close(&[fd1]), 0);
+        }
+    }
+
+    /// `#2900` — `O_APPEND` seeks to current EOF before every write, even across two independent
+    /// open descriptions or after an explicit `lseek(fd, 0, SEEK_SET)`.
+    #[test]
+    fn o_append_seeks_to_eof_before_every_write_2900() {
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; 1024]);
+        let path = b"/log";
+        mem.write_bytes(0, path).unwrap();
+        mem.write_bytes(32, b"AA").unwrap();
+        mem.write_bytes(40, b"BB").unwrap();
+        mem.write_bytes(48, b"CC").unwrap();
+        {
+            ctx!(posix, w_g, p_g, st);
+            let fd1 = st
+                .open(
+                    &[0, path.len() as i64, O_WRONLY | O_CREAT | O_APPEND],
+                    Some(&mut mem),
+                )
+                .unwrap();
+            let fd2 = st
+                .open(&[0, path.len() as i64, O_WRONLY | O_APPEND], Some(&mut mem))
+                .unwrap();
+            assert_eq!(st.write(&[fd1, 32, 2], Some(&mut mem)).unwrap(), 2);
+            assert_eq!(st.write(&[fd2, 40, 2], Some(&mut mem)).unwrap(), 2);
+            assert_eq!(st.lseek(&[fd1, 0, SEEK_SET]), 0);
+            assert_eq!(st.write(&[fd1, 48, 2], Some(&mut mem)).unwrap(), 2);
+        }
+        assert_eq!(posix.read_file("/log"), Some(b"AABBCC".to_vec()));
+    }
+
+    /// `#2900` — writing to a memnet socket whose peer closed its last fd or called
+    /// `shutdown(SHUT_RD)` returns `-EPIPE`.
+    #[test]
+    fn memsock_write_returns_epipe_on_peer_close_or_shut_rd_2900() {
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; 256]);
+        mem.write_bytes(0, b"hi").unwrap();
+        // Case 1: peer calls shutdown(SHUT_RD).
+        {
+            let (a, b) = mem_pair(NetAddr::loopback(40001), NetAddr::loopback(40002), None);
+            ctx!(posix, w_g, p_g, st);
+            let fa = st.alloc_fd(FdEntry::NetSock(a));
+            let fb = st.alloc_fd(FdEntry::NetSock(b));
+            assert_eq!(st.write(&[fa, 0, 2], Some(&mut mem)).unwrap(), 2);
+            assert_eq!(st.net_shutdown(&[fb, 0]), 0);
+            assert_eq!(
+                st.write(&[fa, 0, 2], Some(&mut mem)).unwrap(),
+                EPIPE,
+                "write after peer SHUT_RD must return -EPIPE"
+            );
+            assert_eq!(st.close(&[fa]), 0);
+            assert_eq!(st.close(&[fb]), 0);
+        }
+        // Case 2: peer has a dup; closing first dup keeps socket alive, closing last dup gives -EPIPE.
+        {
+            let (a, b) = mem_pair(NetAddr::loopback(40003), NetAddr::loopback(40004), None);
+            ctx!(posix, w_g, p_g, st);
+            let fa = st.alloc_fd(FdEntry::NetSock(a));
+            let fb = st.alloc_fd(FdEntry::NetSock(b));
+            let fb_dup = st.dup(&[fb]);
+            assert_eq!(st.close(&[fb]), 0);
+            assert_eq!(
+                st.write(&[fa, 0, 2], Some(&mut mem)).unwrap(),
+                2,
+                "write must still succeed while peer dup is open"
+            );
+            assert_eq!(st.close(&[fb_dup]), 0);
+            assert_eq!(
+                st.write(&[fa, 0, 2], Some(&mut mem)).unwrap(),
+                EPIPE,
+                "write after peer's last fd closes must return -EPIPE"
+            );
+            assert_eq!(st.close(&[fa]), 0);
+        }
+    }
+
+    /// `#2896` — masked `SIG_DFL` `SIGTSTP` is held pending rather than stopping immediately,
+    /// stops when unblocked via `sigprocmask`, and is discarded if `SIGCONT` arrives first.
+    #[test]
+    fn masked_sigtstp_holds_pending_and_stops_on_unblock_2896() {
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; 256]);
+        let mask_tstp: u64 = 1u64 << SIGTSTP;
+        mem.write_bytes(64, &mask_tstp.to_le_bytes()).unwrap();
+        {
+            ctx!(posix, w_g, p_g, st);
+            assert_eq!(
+                st.sigprocmask(&[SIG_BLOCK, 64, 0], Some(&mut mem)).unwrap(),
+                0
+            );
+            assert_eq!(st.kill(&[0, SIGTSTP as i64]), 0);
+            assert_eq!(
+                st.p.stopped_sig, None,
+                "masked SIG_DFL SIGTSTP must not stop immediately"
+            );
+            assert_ne!(
+                st.p.sig_pending & mask_tstp,
+                0,
+                "masked SIG_DFL SIGTSTP must be held pending"
+            );
+            // SIGCONT discards the pending stop signal.
+            assert_eq!(st.kill(&[0, SIGCONT as i64]), 0);
+            assert_eq!(
+                st.p.sig_pending & mask_tstp,
+                0,
+                "SIGCONT must discard pending stop signals"
+            );
+            // Re-raise while still masked, then unblock -> must enter stop now.
+            assert_eq!(st.kill(&[0, SIGTSTP as i64]), 0);
+            assert_eq!(st.p.stopped_sig, None);
+            assert_eq!(
+                st.sigprocmask(&[SIG_UNBLOCK, 64, 0], Some(&mut mem))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                st.p.stopped_sig,
+                Some(SIGTSTP),
+                "unblocking held SIG_DFL SIGTSTP must stop immediately"
+            );
+            assert!(st.p.stop_fresh);
+            assert_eq!(st.p.sig_pending & mask_tstp, 0);
+        }
+    }
+
+    /// `#2896` — setting `SIG_IGN` (or `SIG_DFL` on a default-ignore signal like `SIGCHLD`)
+    /// clears any pending bit even while masked, and `arm_signals()` is level-triggered.
+    #[test]
+    fn ignoring_pending_signal_clears_pending_even_when_masked_2896() {
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; 256]);
+        let sigusr1: i32 = 10;
+        let block_mask: u64 = (1u64 << sigusr1) | (1u64 << SIGCHLD);
+        mem.write_bytes(64, &block_mask.to_le_bytes()).unwrap();
+        // Build sigaction struct at offset 96 with handler = SIG_DFL.
+        let mut sa_dfl = [0u8; 24];
+        sa_dfl[0..8].copy_from_slice(&SIG_DFL.to_le_bytes());
+        mem.write_bytes(96, &sa_dfl).unwrap();
+        {
+            ctx!(posix, w_g, p_g, st);
+            st.p.sig_stack_base = 0x4000;
+            // Catch both SIGUSR1 and SIGCHLD while masked, then raise both.
+            assert_eq!(st.signal(&[sigusr1 as i64, 0x100]), SIG_DFL);
+            assert_eq!(st.signal(&[SIGCHLD as i64, 0x200]), SIG_DFL);
+            assert_eq!(
+                st.sigprocmask(&[SIG_BLOCK, 64, 0], Some(&mut mem)).unwrap(),
+                0
+            );
+            assert_eq!(st.kill(&[0, sigusr1 as i64]), 0);
+            assert_eq!(st.kill(&[0, SIGCHLD as i64]), 0);
+            assert_eq!(st.p.sig_pending & block_mask, block_mask);
+            assert!(
+                !st.p.sig_armed.load(Ordering::Relaxed),
+                "masked signals must not arm sig_armed"
+            );
+
+            // Set SIGUSR1 to SIG_IGN via signal(), and SIGCHLD to SIG_DFL via sigaction().
+            assert_eq!(st.signal(&[sigusr1 as i64, SIG_IGN]), 0x100);
+            assert_eq!(
+                st.sigaction(&[SIGCHLD as i64, 96, 0], Some(&mut mem))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                st.p.sig_pending & block_mask,
+                0,
+                "setting SIG_IGN or default-ignore SIG_DFL must clear pending bits even while masked"
+            );
+
+            // Re-install handlers and unblock -> nothing pending, sig_armed stays false.
+            assert_eq!(st.signal(&[sigusr1 as i64, 0x100]), SIG_IGN);
+            assert_eq!(st.signal(&[SIGCHLD as i64, 0x200]), SIG_DFL);
+            assert_eq!(
+                st.sigprocmask(&[SIG_UNBLOCK, 64, 0], Some(&mut mem))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(st.sigcheck(), 0);
+            assert!(!st.p.sig_armed.load(Ordering::Relaxed));
+
+            // Raise unmasked caught SIGUSR1 -> arms; then set SIG_IGN -> level-triggered disarm.
+            assert_eq!(st.kill(&[0, sigusr1 as i64]), 0);
+            assert!(st.p.sig_armed.load(Ordering::Relaxed));
+            assert_eq!(st.signal(&[sigusr1 as i64, SIG_IGN]), 0x100);
+            assert!(
+                !st.p.sig_armed.load(Ordering::Relaxed),
+                "arm_signals must disarm sig_armed when no deliverable signal remains"
+            );
+        }
+    }
+
+    /// `#2891` — `World::mint_pid` allocates exclusively from `[MINT_PID_BASE, i32::MAX)`
+    /// (disjoint from low core `TaskId`s) and wraps cleanly; `register_proc` refuses collision.
+    #[test]
+    fn pid_disjoint_band_and_register_proc_refuses_collision_2891() {
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
+        let mut w = posix.world.lock().unwrap();
+        let p0 = w.mint_pid();
+        assert_eq!(p0, MINT_PID_BASE);
+        let p1 = w.mint_pid();
+        assert_eq!(p1, MINT_PID_BASE + 1);
+
+        // Wrap around at i32::MAX - 1 back to MINT_PID_BASE, skipping occupied keys.
+        assert!(w
+            .register_proc(
+                MINT_PID_BASE,
+                ProcEntry::Zombie {
+                    status: 0,
+                    pgid: 1,
+                    ppid: 1
+                }
+            )
+            .is_ok());
+        w.next_pid = i32::MAX - 1;
+        assert_eq!(w.mint_pid(), i32::MAX - 1);
+        assert_eq!(
+            w.mint_pid(),
+            MINT_PID_BASE + 1,
+            "wrap must skip occupied MINT_PID_BASE"
+        );
+
+        // Collision refusal: cannot overwrite live PID 1 or occupied zombie MINT_PID_BASE.
+        assert!(
+            w.register_proc(
+                1,
+                ProcEntry::Zombie {
+                    status: 99,
+                    pgid: 1,
+                    ppid: 0
+                }
+            )
+            .is_err(),
+            "register_proc must refuse overwriting live PID 1"
+        );
+        assert!(matches!(w.procs.get(&1), Some(ProcEntry::Live(_))));
+        assert!(
+            w.register_proc(
+                MINT_PID_BASE,
+                ProcEntry::Zombie {
+                    status: 77,
+                    pgid: 1,
+                    ppid: 1
+                }
+            )
+            .is_err(),
+            "register_proc must refuse overwriting occupied zombie PID"
         );
     }
 }
