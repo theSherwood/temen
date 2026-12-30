@@ -1276,6 +1276,13 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
   // pump; `answered` ends an idle wait when one comes.
   const answers = [];
   let answered = () => {};
+  // #2838: `webgpu.js` notifies here when a `mapAsync` readback completes or fails, waking any
+  // context parked on WebGPU `op::WAIT` and breaking an idle `COOP_RUN_IDLE` wait.
+  const webgpuWake = globalThis.__temen_webgpu_wake;
+  globalThis.__temen_webgpu_wake = (session, buffer) => {
+    ex.temen_webgpu_notify_readback?.(session >>> 0, buffer >>> 0);
+    answered();
+  };
   const deliverAnswers = () => {
     while (answers.length) {
       const a = answers.shift();
@@ -1493,6 +1500,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       ex.temen_dealloc(held.at, scratchBytes);
       held.at = 0;
     }
+    globalThis.__temen_webgpu_wake = webgpuWake;
     ex.temen_coop_close();
     handOutput();
     if (onOutput) globalThis.__temen_stream_chunk = sink;

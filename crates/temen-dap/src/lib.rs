@@ -35,6 +35,16 @@ struct DisasmFunc {
     lines: Vec<(u32, u32, u32)>,
 }
 
+/// Per-session launch options parsed atomically in `on_launch` (`#2921`).
+#[derive(Clone, Copy, Default)]
+struct LaunchConfig {
+    /// `launch` arg: pause at the entry op instead of running to the first breakpoint.
+    stop_on_entry: bool,
+    /// `launch` arg `justMyCode` (#2341): a library's code has no source line to step to
+    /// ([`step_position`](DapServer::step_position)), so a step does not end in it.
+    just_my_code: bool,
+}
+
 /// The DAP server: protocol state + (after `launch`) a debug [`Session`]. Drive it by feeding parsed
 /// request objects to [`handle`](DapServer::handle), or run the wire loop with [`run_stdio`].
 #[derive(Default)]
@@ -42,13 +52,8 @@ pub struct DapServer {
     /// Monotonic sequence number for messages this server emits.
     seq: i64,
     session: Option<Session>,
-    /// `launch` arg: pause at the entry op instead of running to the first breakpoint.
-    stop_on_entry: bool,
-    /// `launch` arg `justMyCode` (#2341): a library's code has no source line to step to
-    /// ([`step_position`](DapServer::step_position)), so a step does not end in it.
-    just_my_code: bool,
-    /// Set once the guest has finished (or the client disconnected).
-    terminated: bool,
+    /// Set once the client explicitly sends `disconnect` (`#2921`).
+    disconnected: bool,
     /// Optional embedder-staged binary `.temen` module bytes (`#3363`), avoiding base64 JSON
     /// overhead in wasm32 browser hosts.
     staged_module: Option<Vec<u8>>,
@@ -63,6 +68,12 @@ pub struct DapServer {
 /// (`temen-runtime::RuntimeDebugSession`).
 struct Session {
     inspector: BytecodeBackend,
+    /// Launch options committed atomically with this session (`#2921`).
+    config: LaunchConfig,
+    /// Whether `configurationDone` has already run for this session (makes repeats idempotent).
+    configured: bool,
+    /// Whether this session's guest has finished (`Stop::Finished`). Reset on relaunch (`#2921`).
+    terminated: bool,
     /// The session's memory model (INTERACTIVE_EMBEDDING.md slice 4), fed by the engine's access
     /// sink when the `launch` arg `memModel` armed one; read back by `memModelStats`. `None` = no
     /// model, no sink, no cost.
@@ -289,7 +300,7 @@ impl DapServer {
 
     /// Whether the session has ended (guest finished or client disconnected).
     pub fn is_terminated(&self) -> bool {
-        self.terminated
+        self.disconnected || self.session.as_ref().is_some_and(|s| s.terminated)
     }
 
     /// Process one DAP request, returning the response followed by any events to emit (each a
@@ -413,19 +424,22 @@ impl DapServer {
             return (false, Json::Null, vec![]);
         };
         // On `attach`, pause at the thawed frozen moment on `configurationDone` unless the client
-        // explicitly sets `stopOnEntry: false`.
-        self.stop_on_entry = args
-            .get("stopOnEntry")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(is_attach);
-        self.just_my_code = args
-            .get("justMyCode")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        // explicitly sets `stopOnEntry: false`. Kept local until `self.session` commits (`#2921`).
+        let config = LaunchConfig {
+            stop_on_entry: args
+                .get("stopOnEntry")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(is_attach),
+            just_my_code: args
+                .get("justMyCode")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        };
 
         // Optional `v61` frozen artifact bytes (`artifactBase64`, `artifactPath`, or embedder-staged
         // via `DapServer::stage_artifact`, `#3344`, `#3363`). Required on `attach`; optional on
         // `launch`.
+        let mut used_staged_artifact = false;
         let artifact: Option<Vec<u8>> = if let Some(b64) = args.get("artifactBase64") {
             let Some(bytes) = b64.as_str().and_then(base64_decode) else {
                 return (false, Json::Null, vec![]);
@@ -439,8 +453,9 @@ impl DapServer {
                 return (false, Json::Null, vec![]);
             };
             Some(bytes)
-        } else if let Some(staged) = self.staged_artifact.take() {
-            Some(staged)
+        } else if let Some(staged) = self.staged_artifact.as_ref() {
+            used_staged_artifact = true;
+            Some(staged.clone())
         } else if is_attach {
             return (false, Json::Null, vec![]);
         } else {
@@ -450,6 +465,7 @@ impl DapServer {
         // Module source: `programBase64` (binary `.temen`), `programText` (inline IR text),
         // `program` (path — `.temen` binary or text IR), or embedder-staged binary bytes
         // (`DapServer::stage_module`, `#3363`).
+        let mut used_staged_module = false;
         let module = if let Some(b64) = args.get("programBase64").and_then(|v| v.as_str()) {
             let Some(bytes) = base64_decode(b64) else {
                 return (false, Json::Null, vec![]);
@@ -478,8 +494,9 @@ impl DapServer {
             } else {
                 return (false, Json::Null, vec![]);
             }
-        } else if let Some(staged) = self.staged_module.take() {
-            let Ok(m) = temen_encode::decode_module(&staged) else {
+        } else if let Some(staged) = self.staged_module.as_ref() {
+            used_staged_module = true;
+            let Ok(m) = temen_encode::decode_module(staged) else {
                 return (false, Json::Null, vec![]);
             };
             m
@@ -491,8 +508,13 @@ impl DapServer {
                 return (false, Json::Null, vec![]);
             };
             idx
+        } else if let Some(v) = args.get("function") {
+            let Some(idx) = v.as_id() else {
+                return (false, Json::Null, vec![]);
+            };
+            idx
         } else {
-            args.get("function").and_then(|v| v.as_i64()).unwrap_or(0) as u32
+            0
         };
         let Some(fdef) = module.funcs.get(func as usize) else {
             return (false, Json::Null, vec![]);
@@ -706,8 +728,17 @@ impl DapServer {
         {
             return (false, Json::Null, vec![]);
         }
+        if used_staged_artifact {
+            self.staged_artifact = None;
+        }
+        if used_staged_module {
+            self.staged_module = None;
+        }
         self.session = Some(Session {
             inspector,
+            config,
+            configured: false,
+            terminated: false,
             mem_model,
             race_model,
             breakpoints: Vec::new(),
@@ -863,12 +894,14 @@ impl DapServer {
     /// `None` if the variable is neither (unknown, or not live here).
     fn watch_data_id(&mut self, args: Option<&Json>, name: &str) -> Option<String> {
         let session = self.session.as_ref()?;
-        let (tid, frame_idx) = args
-            .and_then(|a| a.get("variablesReference"))
-            .and_then(|v| v.as_i64())
-            .and_then(|v| v.checked_sub(1))
-            .and_then(|r| session.frame_refs.get(r as usize).copied())
-            .or_else(|| session.frame_refs.first().copied())?;
+        let (tid, frame_idx) = match args.and_then(|a| a.get("variablesReference")) {
+            Some(v) => {
+                let vref = v.as_id()?;
+                let idx = vref.checked_sub(1)? as usize;
+                session.frame_refs.get(idx).copied()?
+            }
+            None => session.frame_refs.first().copied()?,
+        };
         let session = self.session.as_mut()?;
         session.inspector.select_task(tid);
         let pc = *session.inspector.frame_pcs().get(frame_idx)?;
@@ -943,20 +976,25 @@ impl DapServer {
     }
 
     fn on_configuration_done(&mut self) -> (bool, Json, Vec<Event>) {
+        let Some(session) = self.session.as_mut() else {
+            return (false, Json::Null, vec![]);
+        };
+        // Idempotent (`#2921`): a repeat `configurationDone` succeeds with zero events rather than
+        // re-emitting an entry stop or resuming execution unexpectedly.
+        if session.configured {
+            return (true, Json::Null, vec![]);
+        }
+        session.configured = true;
+        let config = session.config;
+        let has_debug = session.inspector.debug_info(0).is_some();
         // The interpreter starts paused before the first op. If `stopOnEntry`, surface that as a
         // stop; otherwise run to the first breakpoint (or completion).
-        if self.stop_on_entry {
-            let has_debug = self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.inspector.debug_info(0).is_some());
-            if self.just_my_code && has_debug {
+        if config.stop_on_entry {
+            if config.just_my_code && has_debug {
                 return (true, Json::Null, self.enter_program());
             }
             let ev = stopped_event("entry", 1);
             (true, Json::Null, vec![ev])
-        } else if self.session.is_none() {
-            (false, Json::Null, vec![])
         } else {
             let stop = self.run_with_conditions(None);
             (true, Json::Null, self.stop_events(stop))
@@ -990,8 +1028,16 @@ impl DapServer {
     fn on_stack_trace(&mut self, args: Option<&Json>) -> (bool, Json, Vec<Event>) {
         // Focus the requested thread, then report *its* stack (multithreaded DAP). In a
         // single-threaded run `select_task` is a no-op and the sole vCPU is used.
+        let tid = match args.and_then(|a| a.get("threadId")) {
+            Some(v) => {
+                let Some(id) = v.as_id() else {
+                    return (false, Json::Null, vec![]);
+                };
+                u64::from(id.max(1) - 1)
+            }
+            None => 0,
+        };
         let arg = |key: &str| args.and_then(|a| a.get(key)).and_then(|v| v.as_i64());
-        let tid = arg("threadId").unwrap_or(1).max(1) as u64 - 1;
         let Some(session) = self.session.as_mut() else {
             return (false, Json::Null, vec![]);
         };
@@ -1128,15 +1174,21 @@ impl DapServer {
     }
 
     fn on_scopes(&mut self, args: Option<&Json>) -> (bool, Json, Vec<Event>) {
-        let frame_id = args
-            .and_then(|a| a.get("frameId"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let frame_id = match args.and_then(|a| a.get("frameId")) {
+            Some(v) => {
+                let Some(id) = v.as_id() else {
+                    return (false, Json::Null, vec![]);
+                };
+                id
+            }
+            None => 0,
+        };
         // A single "Locals" scope per frame; variablesReference = frameId+1 (nonzero ⇒ has children,
-        // and `variables` recovers the frame from `frame_refs[ref-1]`).
+        // and `variables` recovers the frame from `frame_refs[ref-1]`). `frame_id` is a `u32`, so
+        // `i64::from(frame_id) + 1` can never overflow (`#2921`).
         let scope = Json::obj(vec![
             ("name", Json::s("Locals")),
-            ("variablesReference", Json::i(frame_id + 1)),
+            ("variablesReference", Json::i(i64::from(frame_id) + 1)),
             ("expensive", Json::Bool(false)),
         ]);
         (
@@ -1206,10 +1258,15 @@ impl DapServer {
     }
 
     fn on_variables(&mut self, args: Option<&Json>) -> (bool, Json, Vec<Event>) {
-        let vref = args
-            .and_then(|a| a.get("variablesReference"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let vref = match args.and_then(|a| a.get("variablesReference")) {
+            Some(v) => {
+                let Some(id) = v.as_id() else {
+                    return (false, Json::Null, vec![]);
+                };
+                i64::from(id)
+            }
+            None => 0,
+        };
         let empty = (
             true,
             Json::obj(vec![("variables", Json::Arr(vec![]))]),
@@ -1538,10 +1595,9 @@ impl DapServer {
     fn on_set_variable(&mut self, args: Option<&Json>) -> (bool, Json, Vec<Event>) {
         let fail = (false, Json::Null, vec![]);
         let Some(args) = args else { return fail };
-        let vref = args
-            .get("variablesReference")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let Some(vref) = args.get("variablesReference").and_then(|v| v.as_id()) else {
+            return fail;
+        };
         let Some(name) = args.get("name").and_then(|n| n.as_str()).map(String::from) else {
             return fail;
         };
@@ -1706,10 +1762,15 @@ impl DapServer {
         let Some(session) = self.session.as_mut() else {
             return (false, Json::Null, vec![]);
         };
-        let target = args
-            .and_then(|a| a.get("threadId"))
-            .and_then(|v| v.as_i64())
-            .map(|tid| (tid - 1).max(0) as usize);
+        let target = match args.and_then(|a| a.get("threadId")) {
+            Some(v) => {
+                let Some(tid) = v.as_id() else {
+                    return (false, Json::Null, vec![]);
+                };
+                Some(tid.saturating_sub(1) as usize)
+            }
+            None => None,
+        };
         let Some(chosen) = session.inspector.force_switch(target) else {
             return (false, Json::Null, vec![]);
         };
@@ -1941,10 +2002,15 @@ impl DapServer {
         // one, the thread that stopped (a `stackTrace` of another thread must not redirect it). The
         // other threads keep running meanwhile, as the DAP spec has them do, unless `singleThread`
         // freezes them — a split view stepping one thread at a time.
-        let thread = args
-            .and_then(|a| a.get("threadId"))
-            .and_then(|v| v.as_i64())
-            .map(|t| t.max(1) as u64 - 1);
+        let thread = match args.and_then(|a| a.get("threadId")) {
+            Some(v) => {
+                let Some(t) = v.as_id() else {
+                    return (false, Json::Null, vec![]);
+                };
+                Some(u64::from(t.max(1) - 1))
+            }
+            None => None,
+        };
         let single_thread = args
             .and_then(|a| a.get("singleThread"))
             .and_then(|v| v.as_bool())
@@ -2029,14 +2095,18 @@ impl DapServer {
     /// line step passes them like any unmapped op instead of stopping there. Under `justMyCode` a
     /// library's code has no line either (#2341).
     fn step_position(&self) -> (Option<(String, u32)>, bool) {
-        let Some(src) = self
-            .session
-            .as_ref()
-            .and_then(|s| s.inspector.source_loc(*s.inspector.frame_pcs().first()?))
+        let Some(session) = self.session.as_ref() else {
+            return (None, false);
+        };
+        let Some(src) = session
+            .inspector
+            .frame_pcs()
+            .first()
+            .and_then(|pc| session.inspector.source_loc(*pc))
         else {
             return (None, false);
         };
-        let library = self.just_my_code && src.library;
+        let library = session.config.just_my_code && src.library;
         let line = (src.line != 0 && !library).then_some((src.file, src.line));
         (line, library)
     }
@@ -2068,12 +2138,9 @@ impl DapServer {
     /// Computed in a single backward scan of `stoppable_history` and executed with one
     /// checkpoint-ladder `seek` (`#3337`).
     fn step_back_source_line(&mut self) -> Stop {
-        let jmc = self.just_my_code;
-        self.session
-            .as_mut()
-            .unwrap()
-            .inspector
-            .step_back_source_line(jmc)
+        let session = self.session.as_mut().unwrap();
+        let jmc = session.config.just_my_code;
+        session.inspector.step_back_source_line(jmc)
     }
 
     fn on_reverse_continue(&mut self) -> (bool, Json, Vec<Event>) {
@@ -2142,16 +2209,13 @@ impl DapServer {
             .unwrap_or("")
             .trim()
             .to_string();
-        let Some(frame_id) = args.and_then(|a| a.get("frameId")).and_then(|v| v.as_i64()) else {
+        let Some(frame_id) = args.and_then(|a| a.get("frameId")).and_then(|v| v.as_id()) else {
             return fail; // no frame context to resolve names in
         };
         let Some(session) = self.session.as_mut() else {
             return fail;
         };
-        let Some(&(tid, frame_idx)) = usize::try_from(frame_id)
-            .ok()
-            .and_then(|i| session.frame_refs.get(i))
-        else {
+        let Some(&(tid, frame_idx)) = session.frame_refs.get(frame_id as usize) else {
             return fail;
         };
         session.inspector.select_task(tid); // focus the requested thread, then read it immutably
@@ -2235,7 +2299,7 @@ impl DapServer {
     }
 
     fn on_disconnect(&mut self) -> (bool, Json, Vec<Event>) {
-        self.terminated = true;
+        self.disconnected = true;
         self.session = None;
         (true, Json::Null, vec![])
     }
@@ -2264,7 +2328,9 @@ impl DapServer {
                 events.push(break_event(reason, tid, request));
             }
             Stop::Finished(result) => {
-                self.terminated = true;
+                if let Some(s) = self.session.as_mut() {
+                    s.terminated = true;
+                }
                 // Standard DAP: an `exited` event carrying the guest's exit code precedes
                 // `terminated`, so a client can show "exited with N". The on-ramp powerbox turns
                 // `main`'s return into an `exit` capability call (`Trap::Exit(code)`); a deny-all

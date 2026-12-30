@@ -706,6 +706,10 @@ impl KernelBridge for CraneliftBridge {
         self.world.record_trap_backtrace(converted);
     }
 
+    fn record_trap_fiber(&self, fiber: i64) {
+        self.world.record_trap_fiber(fiber);
+    }
+
     fn on_poll(
         &self,
         flags: u64,
@@ -1292,7 +1296,7 @@ impl KernelBridge for CraneliftBridge {
             return Err(Trap::FiberFault);
         };
         let bridge = self.world.cached_kernel_bridge();
-        let kfiber = KernelFiber::try_new_with_table(
+        let mut kfiber = KernelFiber::try_new_with_table(
             entry_compiled,
             entry_func,
             arg0,
@@ -1304,6 +1308,9 @@ impl KernelBridge for CraneliftBridge {
         )
         .ok();
         let (ctx, handle) = self.world.domain.create_fiber();
+        if let Some(ref mut f) = kfiber {
+            f.set_guest_handle(handle);
+        }
         self.world.fibers.insert(
             handle,
             ctx,
@@ -1595,6 +1602,7 @@ impl KernelBridge for CraneliftBridge {
                             return Ok((FIBER_RETURNED, rval));
                         }
                         KernelFiberStep::Trapped(t) => {
+                            self.world.record_trap_fiber(handle);
                             self.world.fibers.remove_by_handle_ctx(handle, ctx);
                             self.world.domain.finish_fiber(handle);
                             self.world.ctl.end(ContextExit::Trapped(t));

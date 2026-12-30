@@ -913,6 +913,10 @@ impl OnrampCaps {
                 gpu: self
                     .gpu
                     .then(|| std::sync::Mutex::new(temen_gpu::Gpu::new(webgpu::Js::new()))),
+                #[cfg(target_arch = "wasm32")]
+                ctls: std::sync::Mutex::new(std::collections::HashMap::new()),
+                #[cfg(target_arch = "wasm32")]
+                default_ctl: std::sync::Mutex::new(None),
             });
         for name in Self::NAMES {
             let (inner_handle, route_handler) = match name {
@@ -951,16 +955,161 @@ const ONRAMP_CAP_WEBGPU: i32 = 103;
 pub(crate) const ONRAMP_CAP_FS: i32 = 104;
 pub(crate) const ONRAMP_CAP_VM_FS: i32 = 200;
 
+/// Distinct waitable namespace for browser WebGPU `op::WAIT` parking (`#2838`).
+#[cfg(target_arch = "wasm32")]
+const BROWSER_WEBGPU_WAITABLE_BASE: u64 = 1u64 << 51;
+#[cfg(target_arch = "wasm32")]
+const BROWSER_WEBGPU_WAITABLE_LIMIT: u64 = 1u64 << 52;
+#[cfg(target_arch = "wasm32")]
+static NEXT_BROWSER_WEBGPU_WAITABLE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(BROWSER_WEBGPU_WAITABLE_BASE);
+
+#[cfg(target_arch = "wasm32")]
+struct BrowserWebGpuWaiter {
+    domain: temen_kernel::DomainId,
+    waitable: temen_kernel::WaitableId,
+    ctl: temen_kernel::DomainControl,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn webgpu_waiters(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(u32, u32), BrowserWebGpuWaiter>> {
+    static WAITERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(u32, u32), BrowserWebGpuWaiter>>,
+    > = std::sync::OnceLock::new();
+    WAITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn has_pending_webgpu_waiters() -> bool {
+    !webgpu_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+}
+
+/// #2838: invoked by `web/webgpu.js` (via `coop-driver.js`) when a pending `mapAsync` readback
+/// resolves, rejects, or its buffer is destroyed, waking any context parked in WebGPU `op::WAIT`.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn temen_webgpu_notify_readback(session: u32, buffer: u32) {
+    let waiter = webgpu_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(session, buffer));
+    if let Some(w) = waiter {
+        w.ctl
+            .notify_object_all(w.waitable, temen_kernel::WakeReason::Ready);
+    }
+}
+
 struct OnrampCapsRuntimeHandler {
     caps: OnrampCaps,
     #[cfg(target_arch = "wasm32")]
     gpu: Option<std::sync::Mutex<temen_gpu::Gpu<webgpu::Js>>>,
+    #[cfg(target_arch = "wasm32")]
+    ctls: std::sync::Mutex<
+        std::collections::HashMap<temen_kernel::DomainId, temen_kernel::DomainControl>,
+    >,
+    #[cfg(target_arch = "wasm32")]
+    default_ctl: std::sync::Mutex<Option<temen_kernel::DomainControl>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for OnrampCapsRuntimeHandler {
+    fn drop(&mut self) {
+        if let Some(gpu) = &self.gpu {
+            let sid = gpu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .backend
+                .session_id();
+            webgpu_waiters()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|&(s, _), _| s != sid);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl OnrampCapsRuntimeHandler {
+    fn ctl_for(&self, domain: temen_kernel::DomainId) -> Option<temen_kernel::DomainControl> {
+        if let Some(c) = self
+            .ctls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&domain)
+            .cloned()
+        {
+            return Some(c);
+        }
+        self.default_ctl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn webgpu_wait_readback(
+        &self,
+        domain: temen_kernel::DomainId,
+        args: &[i64],
+    ) -> temen_kernel::CapOutcome {
+        let Some(gpu_mtx) = self.gpu.as_ref() else {
+            return temen_kernel::CapOutcome::Ready(vec![-1]);
+        };
+        let raw_buf = args.first().copied().unwrap_or(-1);
+        if !(0..=u32::MAX as i64).contains(&raw_buf) {
+            return temen_kernel::CapOutcome::Ready(vec![temen_gpu::errno::EINVAL]);
+        }
+        let buf = raw_buf as u32;
+        let gpu = gpu_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let sid = gpu.backend.session_id();
+        let status = gpu.backend.readback_status(buf);
+        drop(gpu);
+        if status >= 0 {
+            webgpu_waiters()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(sid, buf));
+            return temen_kernel::CapOutcome::Ready(vec![0]);
+        }
+        if status != -11 {
+            webgpu_waiters()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(sid, buf));
+            return temen_kernel::CapOutcome::Ready(vec![temen_gpu::errno::ENOENT]);
+        }
+        let Some(ctl) = self.ctl_for(domain) else {
+            return temen_kernel::CapOutcome::Ready(vec![temen_gpu::errno::EAGAIN]);
+        };
+        let waitable = {
+            let mut map = webgpu_waiters().lock().unwrap_or_else(|e| e.into_inner());
+            map.entry((sid, buf))
+                .or_insert_with(|| {
+                    let id = NEXT_BROWSER_WEBGPU_WAITABLE
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    BrowserWebGpuWaiter {
+                        domain,
+                        waitable: temen_kernel::WaitableId(id),
+                        ctl,
+                    }
+                })
+                .waitable
+        };
+        temen_kernel::CapOutcome::Park {
+            key: temen_kernel::WaitKey::Object(waitable),
+            deadline: None,
+            interruptible: true,
+        }
+    }
 }
 
 impl temen_runtime::CapHandler for OnrampCapsRuntimeHandler {
     fn call(
         &self,
-        _domain: temen_kernel::DomainId,
+        #[allow(unused_variables)] domain: temen_kernel::DomainId,
         _ctx: temen_kernel::ContextId,
         handle: i32,
         _type_id: u32,
@@ -1015,19 +1164,70 @@ impl temen_runtime::CapHandler for OnrampCapsRuntimeHandler {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            ONRAMP_CAP_WEBGPU => match self.gpu.as_ref() {
-                Some(gpu) => {
-                    let mut gpu = gpu.lock().unwrap();
-                    match mem {
-                        Some(m) => gpu.call(op, args, Some(&mut webgpu::KernelWindow(m))),
-                        None => gpu.call(op, args, None),
-                    }
+            ONRAMP_CAP_WEBGPU => {
+                if op == temen_gpu::op::WAIT {
+                    return self.webgpu_wait_readback(domain, args);
                 }
-                None => -1,
-            },
+                match self.gpu.as_ref() {
+                    Some(gpu) => {
+                        let mut gpu = gpu.lock().unwrap();
+                        match mem {
+                            Some(m) => gpu.call(op, args, Some(&mut webgpu::KernelWindow(m))),
+                            None => gpu.call(op, args, None),
+                        }
+                    }
+                    None => -1,
+                }
+            }
             _ => return temen_kernel::CapOutcome::Trap(temen_kernel::Trap::CapFault),
         };
         temen_kernel::CapOutcome::Ready(vec![res])
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn bind_control(&self, domain: temen_kernel::DomainId, ctl: temen_kernel::DomainControl) {
+        self.ctls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(domain, ctl.clone());
+        let mut def = self.default_ctl.lock().unwrap_or_else(|e| e.into_inner());
+        if def.is_none() {
+            *def = Some(ctl);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn still_waiting(&self, key: temen_kernel::WaitKey) -> bool {
+        let temen_kernel::WaitKey::Object(wid) = key else {
+            return true;
+        };
+        if !(BROWSER_WEBGPU_WAITABLE_BASE..BROWSER_WEBGPU_WAITABLE_LIMIT).contains(&wid.0) {
+            return true;
+        }
+        webgpu_waiters()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|w| w.waitable == wid)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn has_in_flight_for_domain(&self, domain: temen_kernel::DomainId) -> bool {
+        webgpu_waiters()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|w| w.domain == domain)
+    }
+
+    fn handler_parks(&self, handle: i32, _type_id: u32) -> temen_runtime::OpParks {
+        #[cfg(target_arch = "wasm32")]
+        if handle == ONRAMP_CAP_WEBGPU && self.gpu.is_some() {
+            return temen_runtime::OpParks::OnHost;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = handle;
+        temen_runtime::OpParks::Never
     }
 
     fn check_durable(&self) -> Result<(), &'static str> {
@@ -7991,9 +8191,15 @@ fn emit_leaf(o: &temen_runtime::LeafOffer, shared: bool) -> Option<std::sync::Ar
 }
 
 impl CoopTierupRun {
-    /// #2557: whether the page owes the answer to a call it was told of.
+    /// #2557 / #2838: whether the page owes the answer to a declared cap call or a pending WebGPU
+    /// `mapAsync` readback.
     fn owes(&self) -> bool {
-        self.hub.as_ref().is_some_and(|h| h.has_pending())
+        let declared = self.hub.as_ref().is_some_and(|h| h.has_pending());
+        #[cfg(target_arch = "wasm32")]
+        let webgpu = has_pending_webgpu_waiters();
+        #[cfg(not(target_arch = "wasm32"))]
+        let webgpu = false;
+        declared || webgpu
     }
 
     fn over(run: temen_runtime::CoopPump) -> Self {
@@ -9524,6 +9730,7 @@ fn coop_pump(budget: Option<u64>) -> i32 {
                     memory: None,
                     snapshot: None,
                     trap_backtrace: Vec::new(),
+                    trap_fiber: None,
                     fault_addr: None,
                     notes: Vec::new(),
                     twin_traps: Vec::new(),

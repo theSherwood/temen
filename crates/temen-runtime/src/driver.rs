@@ -123,6 +123,9 @@ pub struct RunOutput {
     /// Symbolized guest source backtrace (innermost frame first) when the domain trapped and
     /// carried `-g` debug info (§5 W3). Empty on normal return/exit or without `-g`.
     pub trap_backtrace: Vec<TrapFrameLoc>,
+    /// Guest fiber handle (`Some(handle)`) when the domain trapped inside a resumed guest fiber,
+    /// or `None` when the trap originated in the root / a thread outside any fiber (`#3161`).
+    pub trap_fiber: Option<i64>,
     /// Window-relative faulting guest address when the run (or a detached child) trapped with
     /// `Trap::MemoryFault`.
     pub fault_addr: Option<u64>,
@@ -1129,6 +1132,7 @@ pub struct DomainWorld {
     /// (`#3034`: parent freeze must see them as unreached and refuse the cut).
     orphan_children_at_freeze: Mutex<Vec<Arc<DomainWorld>>>,
     pub(crate) trap_backtrace: Mutex<Vec<TrapFrameLoc>>,
+    pub(crate) trap_fiber: Mutex<Option<i64>>,
     pub(crate) fault_addr: Mutex<Option<u64>>,
     /// Bytes of private anonymous pages currently charged to `Budget.mem` above `initial_mem_bytes`
     /// (serialized with `AddressSpace` `map`/`unmap`/`protect` ops).
@@ -2149,6 +2153,7 @@ impl DomainWorld {
             pre_finish_powerbox: Mutex::new(None),
             orphan_children_at_freeze: Mutex::new(Vec::new()),
             trap_backtrace: Mutex::new(Vec::new()),
+            trap_fiber: Mutex::new(None),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
             os_threads: OsThreadPool::new(),
@@ -2290,6 +2295,7 @@ impl DomainWorld {
             pre_finish_powerbox: Mutex::new(None),
             orphan_children_at_freeze: Mutex::new(Vec::new()),
             trap_backtrace: Mutex::new(Vec::new()),
+            trap_fiber: Mutex::new(None),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
             os_threads: OsThreadPool::new(),
@@ -2420,6 +2426,22 @@ impl DomainWorld {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         )
+    }
+
+    /// Record the first trapping guest fiber handle (`#3161`).
+    pub(crate) fn record_trap_fiber(&self, fiber: i64) {
+        let mut guard = self.trap_fiber.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(fiber);
+        }
+    }
+
+    /// Take any recorded trapping guest fiber handle for [`RunOutput`].
+    pub(crate) fn take_trap_fiber(&self) -> Option<i64> {
+        self.trap_fiber
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Capture the root domain's §22 guest-JIT unit tables and installed slots for [`RunOutput`].
@@ -6426,6 +6448,11 @@ fn step_carrier_once_inner<O: StepObserver>(
             Step::Finished(exit) => {
                 if let ContextExit::Trapped(ref t) = exit {
                     world.record_bytecode_trap_backtrace(code, &task.exec);
+                    if task.kind == ContextKind::GuestFiber {
+                        if let Some(active) = task.fiber_stack.last() {
+                            world.record_trap_fiber(active.handle);
+                        }
+                    }
                     if matches!(t, Trap::MemoryFault) {
                         if let Some(ev) =
                             temen_bytecode::debug::inspect_mem_event_at(code, &task.exec, 1)
@@ -8830,6 +8857,7 @@ pub(crate) fn run_parallel_root(prepared: PreparedParallelRoot) -> RunOutput {
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        trap_fiber: world.take_trap_fiber(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
@@ -8859,6 +8887,7 @@ pub(crate) fn finish_parallel_root(world: &Arc<DomainWorld>, trap: Trap) -> RunO
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        trap_fiber: world.take_trap_fiber(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
@@ -11702,6 +11731,7 @@ fn trapped_run_output(t: Trap) -> RunOutput {
         memory: None,
         snapshot: None,
         trap_backtrace: Vec::new(),
+        trap_fiber: None,
         fault_addr: None,
         notes: Vec::new(),
         twin_traps: Vec::new(),
@@ -11740,6 +11770,7 @@ fn run_world_entry<G>(
                 memory: world.guest_mem_arc(),
                 snapshot: None,
                 trap_backtrace: Vec::new(),
+                trap_fiber: None,
                 fault_addr: None,
                 notes: world.runtime.take_notes(),
                 twin_traps: Vec::new(),
@@ -11770,6 +11801,7 @@ fn run_world_entry<G>(
                         memory: world.guest_mem_arc(),
                         snapshot: None,
                         trap_backtrace: Vec::new(),
+                        trap_fiber: None,
                         fault_addr: None,
                         notes: world.runtime.take_notes(),
                         twin_traps: Vec::new(),
@@ -11845,6 +11877,7 @@ fn run_world_entry<G>(
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        trap_fiber: world.take_trap_fiber(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
@@ -12505,6 +12538,21 @@ fn restore_domain_from_artifact(
     if depth > temen_snapshot::runtime::MAX_DETACHED_DEPTH {
         return Err(RuntimeSnapshotError::DepthExceeded);
     }
+
+    let engine = if let Some(dp) = art.demand_pager {
+        if depth == 0 || dp.demand_limit == 0 || dp.demand_limit > art.mapped_bytes {
+            return Err(RuntimeSnapshotError::Malformed(
+                "invalid demand_pager in snapshot",
+            ));
+        }
+        engine
+            .compile_demand_paged(Some(cut.runtime.code_cache().as_ref()), None)
+            .map_err(|_| {
+                RuntimeSnapshotError::Malformed("failed to compile demand-paged engine for thaw")
+            })?
+    } else {
+        engine
+    };
 
     let use_frames = art.has_frames();
     if !use_frames {
@@ -13306,6 +13354,13 @@ fn restore_domain_from_artifact(
                         RuntimeSnapshotError::Malformed("invalid va_reservations in snapshot")
                     })?;
                 }
+                if let Some(dp) = art.demand_pager {
+                    if !m.restore_demand_paging(dp.demand_limit) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "failed to restore demand paging on BytecodeMem",
+                        ));
+                    }
+                }
                 bytecode_mem = Some(m);
             }
         }
@@ -13340,6 +13395,13 @@ fn restore_domain_from_artifact(
                         RuntimeSnapshotError::Malformed("invalid va_reservations in snapshot")
                     })?;
                 }
+                if let Some(dp) = art.demand_pager {
+                    if !km.restore_demand_paging(dp.demand_limit) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "failed to restore demand paging on KernelMemory",
+                        ));
+                    }
+                }
                 kernel_mem = Some(km);
             } else {
                 kernel_mem = Some(temen_jit::kernel_engine::KernelMemory::empty());
@@ -13365,7 +13427,7 @@ fn restore_domain_from_artifact(
                 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
                 Engine::Cranelift(_) => 2,
             },
-            window_exposed: false,
+            window_exposed: art.demand_pager.is_some(),
             freeze_exposed: powerbox.holds_freeze_authority(),
         });
     domain.set_attestation(thaw_attestation);
@@ -13712,6 +13774,19 @@ fn restore_domain_from_artifact(
             .world
             .keep_alive_on_root_return
             .store(true, Ordering::Release);
+        if let Some(dp) = ch_art.demand_pager {
+            if !world.engine().is_pager_export(dp.pager_export) {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "detached child demand_pager export is not a pager export",
+                ));
+            }
+            child_restored
+                .world
+                .attach_pager(crate::powerbox::PagerBinding::new(
+                    Arc::clone(&world),
+                    dp.pager_export,
+                ));
+        }
         if temen_ir::handles::generation_of(ch.child_handle) > 0 {
             let slot = temen_ir::handles::slot_of(ch.child_handle) as u32;
             let gen = temen_ir::handles::generation_of(ch.child_handle);
@@ -14052,6 +14127,7 @@ pub(crate) fn run_thawed_entry(
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        trap_fiber: world.take_trap_fiber(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
@@ -14606,6 +14682,7 @@ impl DomainSession {
                 memory: self.world.guest_mem_arc(),
                 snapshot: None,
                 trap_backtrace: Vec::new(),
+                trap_fiber: None,
                 fault_addr: None,
                 notes: self.world.runtime.take_notes(),
                 twin_traps: Vec::new(),
@@ -14632,6 +14709,7 @@ impl DomainSession {
                     memory: self.world.guest_mem_arc(),
                     snapshot: None,
                     trap_backtrace: Vec::new(),
+                    trap_fiber: None,
                     fault_addr: None,
                     notes: self.world.runtime.take_notes(),
                     twin_traps: Vec::new(),
@@ -14659,6 +14737,7 @@ impl DomainSession {
                             memory: self.world.guest_mem_arc(),
                             snapshot: None,
                             trap_backtrace: Vec::new(),
+                            trap_fiber: None,
                             fault_addr: None,
                             notes: self.world.runtime.take_notes(),
                             twin_traps: Vec::new(),
@@ -14723,6 +14802,7 @@ impl DomainSession {
             memory: self.world.guest_mem_arc(),
             snapshot: self.world.take_captured_snapshot(),
             trap_backtrace: self.world.take_trap_backtrace(),
+            trap_fiber: self.world.take_trap_fiber(),
             fault_addr: self.world.take_fault_addr(),
             notes: self.world.runtime.take_notes(),
             twin_traps: self.world.collect_twin_traps(),
@@ -17108,6 +17188,7 @@ impl CoopPump {
             memory: self.root_world.guest_mem_arc(),
             snapshot: self.root_world.take_captured_snapshot(),
             trap_backtrace: self.root_world.take_trap_backtrace(),
+            trap_fiber: self.root_world.take_trap_fiber(),
             fault_addr: self.root_world.take_fault_addr(),
             notes: self.root_world.runtime.take_notes(),
             twin_traps: self.root_world.collect_twin_traps(),

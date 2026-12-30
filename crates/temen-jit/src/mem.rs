@@ -700,6 +700,17 @@ pub(crate) fn take_trap_frame() -> Option<(usize, Vec<usize>, i64)> {
     pal::take_trap_frame()
 }
 
+/// Publish the currently executing guest fiber handle (`-1` = root) into trap-capture TLS,
+/// returning the previous handle for save/restore discipline across nested fiber resumes (#3161).
+pub(crate) fn set_current_fiber(handle: i64) -> i64 {
+    pal::set_current_fiber(handle)
+}
+
+/// Peek the guest fiber handle currently published in trap-capture TLS (`-1` = root).
+pub(crate) fn current_fiber() -> i64 {
+    pal::current_fiber()
+}
+
 /// Walk a frame-pointer chain under the trap-time capture's own fault recovery (§5 W3, #1487),
 /// returning the return addresses it collected: `[0]` is this call's own return site, then one per
 /// frame the chain yielded before it ended or ran off a mapped page.
@@ -1026,6 +1037,8 @@ mod pal {
         ) -> i32;
         fn temen_take_trap_frame(pc: *mut usize, rets: *mut usize, max: i32) -> i32;
         fn temen_take_trap_fiber() -> i64;
+        fn temen_set_current_fiber(handle: i64) -> i64;
+        fn temen_current_fiber() -> i64;
         fn temen_try_call(
             f: unsafe extern "C" fn(*mut c_void),
             arg: *mut c_void,
@@ -1081,6 +1094,16 @@ mod pal {
         let n = unsafe { temen_take_trap_frame(&mut pc, rets.as_mut_ptr(), MAX as i32) };
         let fiber = unsafe { temen_take_trap_fiber() };
         (n >= 0).then(|| (pc, rets[..n as usize].to_vec(), fiber))
+    }
+
+    pub(super) fn set_current_fiber(handle: i64) -> i64 {
+        // SAFETY: updates this thread's `g_current_fiber` TLS word in `trap_capture.c`.
+        unsafe { temen_set_current_fiber(handle) }
+    }
+
+    pub(super) fn current_fiber() -> i64 {
+        // SAFETY: reads this thread's `g_current_fiber` TLS word in `trap_capture.c`.
+        unsafe { temen_current_fiber() }
     }
 
     pub(super) fn page_size() -> usize {
@@ -1880,6 +1903,22 @@ mod pal {
         (n >= 0).then(|| (pc, rets[..n as usize].to_vec(), fiber))
     }
 
+    pub(super) fn set_current_fiber(handle: i64) -> i64 {
+        extern "C" {
+            fn temen_set_current_fiber(handle: i64) -> i64;
+        }
+        // SAFETY: updates this thread's `g_current_fiber` TLS word in `trap_capture.c`.
+        unsafe { temen_set_current_fiber(handle) }
+    }
+
+    pub(super) fn current_fiber() -> i64 {
+        extern "C" {
+            fn temen_current_fiber() -> i64;
+        }
+        // SAFETY: reads this thread's `g_current_fiber` TLS word in `trap_capture.c`.
+        unsafe { temen_current_fiber() }
+    }
+
     /// The TEB stack-bound fields (`StackBase`/`StackLimit`/`DeallocationStack` — the same trio the
     /// fiber switch swaps, at the same x64 offsets as `temen-fiber`'s `switch_x86_64_windows.rs`).
     /// A trap inside a *fiber* unwinds to `run_guarded`'s recovery point on the root stack via a
@@ -2025,6 +2064,12 @@ mod pal {
     }
     pub(super) fn take_trap_frame() -> Option<(usize, Vec<usize>, i64)> {
         None
+    }
+    pub(super) fn set_current_fiber(_handle: i64) -> i64 {
+        -1
+    }
+    pub(super) fn current_fiber() -> i64 {
+        -1
     }
     pub(super) unsafe fn try_call(
         _f: unsafe extern "C" fn(*mut c_void),

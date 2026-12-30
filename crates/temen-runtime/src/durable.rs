@@ -403,6 +403,18 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 }
             }
         }
+        if let Some((pager_world, _)) = w.pager_target() {
+            if is_passive_inner {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "demand pager attached to passive domain",
+                ));
+            }
+            if !domain_indices.contains_key(&world_key(&pager_world)) {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "demand-paged child pager outside cut",
+                ));
+            }
+        }
         // Check `ServeQueue` in-flight & unread queued requests: cut-internal RPCs are durable
         // (`#3374`); external, cross-runtime, and demand-pager requests fail closed.
         {
@@ -1208,6 +1220,13 @@ pub(crate) fn capture_domain_artifact(
         pending_passive,
         va_reservations,
         fiber_notify,
+        demand_pager: world.pager_target().and_then(|(_, pager_export)| {
+            let demand_limit = world.demand_limit();
+            (demand_limit > 0).then_some(temen_snapshot::runtime::DemandPagerSnap {
+                pager_export,
+                demand_limit,
+            })
+        }),
     }
 }
 

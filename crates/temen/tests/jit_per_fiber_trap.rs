@@ -203,3 +203,248 @@ fn a_clean_run_clears_the_trap_fiber() {
         "a clean run leaves no trap-fiber attribution"
     );
 }
+
+/// `#3161`: a guest fiber's `i32.atomic.wait` on a refused address — unaligned (`16401`, emitted
+/// pre-thunk check), NULL guard (`0`, thunk-raised), and past the window (`65536`, thunk-raised)
+/// — must report the same `MemoryFault`, source line (`90`), and trapping fiber (`Some(0)`) on
+/// both `CompiledModule` and `temen-runtime` (Bytecode vs Cranelift).
+fn fiber_atomic_wait_module(addr: u64) -> String {
+    format!(
+        "memory 16\n\
+        func () -> (i64) {{\n\
+        block 0 () {{\n\
+          v0 = ref.func 1\n\
+          v1 = i64.const {addr}\n\
+          v2 = cont.new v0 v1\n\
+          v3 = i64.const 0\n\
+          v4, v5 = cont.resume v2 v3\n\
+          return v5\n\
+        }}\n\
+        }}\n\
+        func (i64, i64) -> (i64) {{\n\
+        block 0 (v0: i64, v1: i64) {{\n\
+          v2 = i32.const 0\n\
+          v3 = i64.const 0\n\
+          v4 = i32.atomic.wait v0 v2 v3\n\
+          return v3\n\
+        }}\n\
+        }}\n\
+        debug.file 0 \"wait.c\"\n\
+        debug.fname 0 \"root\"\n\
+        debug.fname 1 \"waiter\"\n\
+        debug.loc 1 0 2 0 90 5\n"
+    )
+}
+
+#[test]
+fn thunk_raised_fiber_wait_traps_report_backtrace_and_fiber() {
+    for (label, addr) in [
+        ("unaligned", 16401u64),
+        ("null-guard", 0u64),
+        ("past-window", 65536u64),
+    ] {
+        let src = fiber_atomic_wait_module(addr);
+
+        let mut cm = compile(&src);
+        let (outcome, _) = cm.run(&[], None, None).expect("run");
+        assert!(
+            matches!(outcome, JitOutcome::Trapped(TrapKind::MemoryFault)),
+            "{label} (CompiledModule): expected MemoryFault, got {outcome:?}"
+        );
+        assert_eq!(
+            cm.last_trap_fiber(),
+            Some(0),
+            "{label} (CompiledModule): expected fiber 0"
+        );
+        let bt = cm.last_trap_backtrace();
+        assert!(
+            bt.iter().any(|f| f.func == 1 && f.line == 90),
+            "{label} (CompiledModule): expected frame (func 1, line 90), got {bt:?}"
+        );
+
+        let m = parse_and_verify(&src);
+        for (eng_label, eng, mode) in [
+            (
+                "bytecode",
+                compile_bytecode(&m).expect("compile bytecode"),
+                RunMode::Cooperative,
+            ),
+            (
+                "cranelift",
+                compile_cranelift(&m).expect("compile cranelift"),
+                RunMode::Parallel,
+            ),
+        ] {
+            let out = run(
+                eng,
+                0,
+                &[],
+                RunConfig {
+                    mode,
+                    ..RunConfig::default()
+                },
+            );
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::MemoryFault),
+                "{label} ({eng_label}): expected MemoryFault"
+            );
+            assert_eq!(
+                out.trap_fiber,
+                Some(0),
+                "{label} ({eng_label}): expected trap_fiber Some(0)"
+            );
+            assert!(
+                out.trap_backtrace
+                    .iter()
+                    .any(|f| f.func == 1 && f.line == 90),
+                "{label} ({eng_label}): expected frame (func 1, line 90), got {:?}",
+                out.trap_backtrace
+            );
+        }
+    }
+}
+
+/// `#3161`: thunk-raised `i32.atomic.wait` trap in root (no fiber) reports backtrace and no fiber.
+#[test]
+fn thunk_raised_root_wait_traps_report_backtrace_and_no_fiber() {
+    for (label, addr) in [("null-guard", 0u64), ("past-window", 65536u64)] {
+        let src = format!(
+            "memory 16\n\
+            func () -> (i64) {{\n\
+            block 0 () {{\n\
+              v0 = i64.const {addr}\n\
+              v1 = i32.const 0\n\
+              v2 = i64.const 0\n\
+              v3 = i32.atomic.wait v0 v1 v2\n\
+              return v2\n\
+            }}\n\
+            }}\n\
+            debug.file 0 \"root_wait.c\"\n\
+            debug.fname 0 \"root\"\n\
+            debug.loc 0 0 3 0 42 5\n"
+        );
+        let mut cm = compile(&src);
+        let (outcome, _) = cm.run(&[], None, None).expect("run");
+        assert!(matches!(
+            outcome,
+            JitOutcome::Trapped(TrapKind::MemoryFault)
+        ));
+        assert_eq!(cm.last_trap_fiber(), Some(-1), "{label}: root sentinel -1");
+        assert!(
+            cm.last_trap_backtrace()
+                .iter()
+                .any(|f| f.func == 0 && f.line == 42),
+            "{label}: expected frame (func 0, line 42), got {:?}",
+            cm.last_trap_backtrace()
+        );
+
+        let m = parse_and_verify(&src);
+        for (eng_label, eng, mode) in [
+            (
+                "bytecode",
+                compile_bytecode(&m).expect("compile bytecode"),
+                RunMode::Cooperative,
+            ),
+            (
+                "cranelift",
+                compile_cranelift(&m).expect("compile cranelift"),
+                RunMode::Parallel,
+            ),
+        ] {
+            let out = run(
+                eng,
+                0,
+                &[],
+                RunConfig {
+                    mode,
+                    ..RunConfig::default()
+                },
+            );
+            assert_eq!(out.exit, ContextExit::Trapped(Trap::MemoryFault));
+            assert_eq!(
+                out.trap_fiber, None,
+                "{label} ({eng_label}): root has no fiber"
+            );
+            assert!(
+                out.trap_backtrace
+                    .iter()
+                    .any(|f| f.func == 0 && f.line == 42),
+                "{label} ({eng_label}): expected frame (func 0, line 42), got {:?}",
+                out.trap_backtrace
+            );
+        }
+    }
+}
+
+/// Hardware guard-page `SIGSEGV` inside a resumed fiber also attributes the trap to that fiber.
+#[test]
+fn hardware_mem_fault_in_fiber_attributes_to_that_fiber() {
+    let src = "memory 16\n\
+        func () -> (i64) {\n\
+        block 0 () {\n\
+          v0 = ref.func 1\n\
+          v1 = i64.const 0\n\
+          v2 = cont.new v0 v1\n\
+          v3 = i64.const 0\n\
+          v4, v5 = cont.resume v2 v3\n\
+          return v5\n\
+        }\n\
+        }\n\
+        func (i64, i64) -> (i64) {\n\
+        block 0 (v0: i64, v1: i64) {\n\
+          v2 = i64.load v0\n\
+          return v2\n\
+        }\n\
+        }\n\
+        debug.file 0 \"segv.c\"\n\
+        debug.fname 1 \"faulty\"\n\
+        debug.loc 1 0 0 0 77 3\n";
+    let mut cm = compile(src);
+    let (outcome, _) = cm.run(&[], None, None).expect("run");
+    assert!(matches!(
+        outcome,
+        JitOutcome::Trapped(TrapKind::MemoryFault)
+    ));
+    assert_eq!(cm.last_trap_fiber(), Some(0));
+    assert!(
+        cm.last_trap_backtrace()
+            .iter()
+            .any(|f| f.func == 1 && f.line == 77),
+        "expected frame (func 1, line 77), got {:?}",
+        cm.last_trap_backtrace()
+    );
+
+    let m = parse_and_verify(src);
+    for (eng_label, eng, mode) in [
+        (
+            "bytecode",
+            compile_bytecode(&m).expect("compile bytecode"),
+            RunMode::Cooperative,
+        ),
+        (
+            "cranelift",
+            compile_cranelift(&m).expect("compile cranelift"),
+            RunMode::Parallel,
+        ),
+    ] {
+        let out = run(
+            eng,
+            0,
+            &[],
+            RunConfig {
+                mode,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(out.exit, ContextExit::Trapped(Trap::MemoryFault));
+        assert_eq!(out.trap_fiber, Some(0), "{eng_label}: expected fiber 0");
+        assert!(
+            out.trap_backtrace
+                .iter()
+                .any(|f| f.func == 1 && f.line == 77),
+            "{eng_label}: expected frame (func 1, line 77), got {:?}",
+            out.trap_backtrace
+        );
+    }
+}

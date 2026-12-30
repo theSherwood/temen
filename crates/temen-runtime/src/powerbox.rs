@@ -7773,10 +7773,6 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     if parent_durable && !parent_freeze {
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Authority.errno()]);
     }
-    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-    if parent_durable && pager_export.is_some() && matches!(world.engine(), Engine::Cranelift(_)) {
-        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
-    }
 
     let child_decl_log2 = match (&child_engine, &linked_prog) {
         (Some(eng), None) => eng.memory_size_log2(),
