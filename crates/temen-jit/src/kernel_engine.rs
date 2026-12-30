@@ -42,9 +42,9 @@ use temen_ir::{
     CAP_DYN_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID, CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
 };
 use temen_kernel::{
-    find_free_va_range, va_reservation_insert, va_reservation_overlaps, va_reservation_remove,
-    BackedRun, FuelCell, GuestMem, MemSpaceId, PageProt, PageRun, SharedBacking, Trap, TypeId,
-    VaReservation, MAX_CAP_ARGS, MAX_VA_RESERVATIONS,
+    va_reservation_insert, va_reservation_overlaps, va_reservation_remove, BackedRun, FuelCell,
+    GuestMem, MemSpaceId, PageProt, PageRun, ProtTable, SharedBacking, Trap, TypeId, VaReservation,
+    MAX_CAP_ARGS, MAX_VA_RESERVATIONS,
 };
 use temen_snapshot::runtime::{ContextFramesKind, ContextFramesSnap, FrameSnap, FrameVal};
 
@@ -1473,7 +1473,7 @@ impl Drop for KernelBackedPage {
 }
 
 struct KernelMemState {
-    prots: Vec<PageProt>,
+    prots: ProtTable,
     backed: BTreeMap<u64, KernelBackedPage>,
     /// Sorted, disjoint uncommitted `PROT_NONE` VA reservations (`#3443`).
     reservations: Vec<VaReservation>,
@@ -1563,7 +1563,7 @@ impl KernelMemory {
             }
         }
         let npages = (initial_bytes as u64).div_ceil(p_u64) as usize;
-        let mut prots = vec![PageProt::Rw; npages];
+        let mut prots = ProtTable::from_fill(npages, PageProt::Rw);
         // Apply read-only protections on read-only data segments (page-aligned spans).
         for d in initial_data {
             if d.readonly && !d.bytes.is_empty() {
@@ -1573,11 +1573,9 @@ impl KernelMemory {
                 if !window.protect(aligned_off, aligned_len, Prot::Ro) {
                     return None;
                 }
-                let first_pg = (aligned_off / p_u64) as usize;
-                let last_pg = ((aligned_off + aligned_len) / p_u64) as usize;
-                for p in prots.iter_mut().take(last_pg.min(npages)).skip(first_pg) {
-                    *p = PageProt::Ro;
-                }
+                let first_pg = aligned_off / p_u64;
+                let last_pg = ((aligned_off + aligned_len) / p_u64).min(npages as u64);
+                prots.set_range(first_pg, last_pg, PageProt::Ro);
             }
         }
         // Invariant 13 (#1094): unconditionally unmap [0, POWERBOX_NULL_GUARD) when the window is
@@ -1587,10 +1585,8 @@ impl KernelMemory {
             if !window.seed_null_guard(guard) {
                 return None;
             }
-            let guard_pages = (guard / p_u64) as usize;
-            for p in prots.iter_mut().take(guard_pages.min(npages)) {
-                *p = PageProt::None;
-            }
+            let guard_pages = (guard / p_u64).min(npages as u64);
+            prots.set_range(0, guard_pages, PageProt::None);
             guard
         } else {
             0
@@ -1629,7 +1625,7 @@ impl KernelMemory {
             demand_limit: AtomicU64::new(0),
             access_table: std::sync::OnceLock::new(),
             state: Mutex::new(KernelMemState {
-                prots: Vec::new(),
+                prots: ProtTable::new(),
                 backed: BTreeMap::new(),
                 reservations: Vec::new(),
             }),
@@ -1647,18 +1643,17 @@ impl KernelMemory {
     ) -> bool {
         let page = self.page_size();
         let first_pg = (self.null_guard / page) as usize;
-        let max_pg = (limit_bytes.div_ceil(page) as usize).min(st.prots.len());
+        let prots = st.prots.as_slice();
+        let max_pg = (limit_bytes.div_ceil(page) as usize).min(prots.len());
         let mut ok = true;
         let mut pg = first_pg;
         while pg < max_pg {
-            if st.prots[pg] != PageProt::Rw || st.backed.contains_key(&(pg as u64)) {
+            if prots[pg] != PageProt::Rw || st.backed.contains_key(&(pg as u64)) {
                 pg += 1;
                 continue;
             }
             let run_start = pg;
-            while pg < max_pg
-                && st.prots[pg] == PageProt::Rw
-                && !st.backed.contains_key(&(pg as u64))
+            while pg < max_pg && prots[pg] == PageProt::Rw && !st.backed.contains_key(&(pg as u64))
             {
                 pg += 1;
             }
@@ -1748,7 +1743,7 @@ impl KernelMemory {
     /// Atomic snapshot of `(mapped_bytes, map_version, per_host_page_prots)` for `PageImage`.
     pub fn snapshot_state_meta(&self) -> (u64, u64, Vec<PageProt>) {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (self.mapped(), self.map_version(), st.prots.clone())
+        (self.mapped(), self.map_version(), st.prots.to_vec())
     }
 
     /// `#3004` — check that every host page spanned by `offset..offset+len` permits `write`
@@ -1766,10 +1761,11 @@ impl KernelMemory {
         let first = (offset / page) as usize;
         let last = ((end - 1) / page) as usize;
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if last >= st.prots.len() {
+        let prots = st.prots.as_slice();
+        if last >= prots.len() {
             return Err(Trap::MemoryFault);
         }
-        for &prot in &st.prots[first..=last] {
+        for &prot in &prots[first..=last] {
             let ok = if write {
                 prot == PageProt::Rw
             } else {
@@ -1824,8 +1820,7 @@ impl KernelMemory {
                     continue;
                 }
                 let hp = (off / page) as usize;
-                if hp < st.prots.len()
-                    && st.prots[hp] == PageProt::Rw
+                if st.prots.get(hp) == Some(PageProt::Rw)
                     && !st.backed.contains_key(&(hp as u64))
                     && dirty_hps.last().copied() != Some(hp)
                 {
@@ -1880,9 +1875,7 @@ impl KernelMemory {
             return false;
         }
         st.prots.resize(npages, PageProt::None);
-        for p in &mut st.prots {
-            *p = PageProt::None;
-        }
+        st.prots.fill(PageProt::None);
         let mut tbl: Vec<AtomicU8> = Vec::with_capacity(npages + 1);
         for _ in 0..npages {
             tbl.push(AtomicU8::new(0));
@@ -1911,10 +1904,7 @@ impl KernelMemory {
     /// Current page protection of page `page_idx` (`PageProt::None` if out of range).
     pub fn page_prot(&self, page_idx: u64) -> PageProt {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.prots
-            .get(page_idx as usize)
-            .copied()
-            .unwrap_or(PageProt::None)
+        st.prots.prot_or_none(page_idx)
     }
 
     /// Invariant 13 NULL-guard extent for this window.
@@ -1964,7 +1954,7 @@ impl KernelMemory {
         }
         let pg = (page_base / page) as usize;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.prots.get(pg).copied() != Some(PageProt::None) {
+        if st.prots.get(pg) != Some(PageProt::None) {
             return true;
         }
         if !self
@@ -1982,7 +1972,7 @@ impl KernelMemory {
                 expected_len,
             );
         }
-        st.prots[pg] = PageProt::Rw;
+        st.prots.set_one(pg as u64, PageProt::Rw);
         self.sync_access_table(pg as u64, pg as u64, PageProt::Rw);
         self.wp_note_rw_range(&st, pg, pg + 1, page_base, expected_len as u64);
         self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2088,12 +2078,7 @@ impl KernelMemory {
             if st.backed.contains_key(&pg) {
                 return Err(errno::EEXIST);
             }
-            if excl
-                && st
-                    .prots
-                    .get(pg as usize)
-                    .is_some_and(|&p| p != PageProt::None)
-            {
+            if excl && st.prots.prot_or_none(pg) != PageProt::None {
                 return Err(errno::EEXIST);
             }
         }
@@ -2105,8 +2090,8 @@ impl KernelMemory {
                 self.window.unmap_to_none(offset, unmap_end - offset)?;
             }
             let lim = (st.prots.len() as u64).min(last + 1);
-            for pg in first..lim {
-                st.prots[pg as usize] = PageProt::None;
+            if first < lim {
+                st.prots.set_range(first, lim, PageProt::None);
             }
             self.sync_access_table(first, last, PageProt::None);
             self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2121,13 +2106,7 @@ impl KernelMemory {
             self.wp_clear_range(first as usize, (last + 1) as usize);
         }
         self.window.map_anon_zeroed(offset, span_len, hw)?;
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
-        for pg in first..=last {
-            st.prots[pg as usize] = prot;
-        }
+        st.prots.set_range(first, last + 1, prot);
         if prot == PageProt::Rw {
             self.wp_note_rw_range(&st, first as usize, (last + 1) as usize, offset, span_len);
         }
@@ -2258,7 +2237,7 @@ impl KernelMemory {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .prots
-            .clone();
+            .to_vec();
         let mapped = self.mapped();
         let size_log2 = self.reserved.trailing_zeros() as u8;
         let win = temen_mask::Window::with_mapped(size_log2, mapped);
@@ -2295,9 +2274,10 @@ impl KernelMemory {
         self.window.unmap_to_none(offset, span_len)?;
         for pg in first..=last {
             st.backed.remove(&pg);
-            if (pg as usize) < st.prots.len() {
-                st.prots[pg as usize] = PageProt::None;
-            }
+        }
+        let lim = (st.prots.len() as u64).min(last + 1);
+        if first < lim {
+            st.prots.set_range(first, lim, PageProt::None);
         }
         self.sync_access_table(first, last, PageProt::None);
         self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2422,10 +2402,11 @@ impl GuestMem for KernelMemory {
         } else if !self.window.protect(offset, len, hw) {
             return Err(Trap::MemoryFault);
         }
+        let lim = st.prots.len().min(last);
+        if first < lim {
+            st.prots.set_range(first as u64, lim as u64, prot);
+        }
         for pg in first..last {
-            if let Some(p) = st.prots.get_mut(pg) {
-                *p = prot;
-            }
             let pg_u64 = pg as u64;
             match prot {
                 PageProt::None => {
@@ -2492,24 +2473,24 @@ impl GuestMem for KernelMemory {
     }
 
     fn page_runs(&self) -> Vec<PageRun> {
-        let page = self.page_size();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut runs: Vec<PageRun> = Vec::new();
-        for (i, &prot) in st.prots.iter().enumerate() {
-            let start = (i as u64) * page;
-            if let Some(last) = runs.last_mut() {
-                if last.prot == prot {
-                    last.len += page;
-                    continue;
-                }
-            }
-            runs.push(PageRun {
-                start,
-                len: page,
-                prot,
-            });
-        }
-        runs
+        st.prots.page_runs(self.page_size())
+    }
+
+    fn page_run_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prots
+            .run_count()
+    }
+
+    fn projected_page_run_count(&self, at: u64, len: u64, prot: PageProt) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prots
+            .projected_run_count(at, len, prot, self.page_size())
     }
 
     fn futex_key(&self, addr: u64, default_space: MemSpaceId) -> (MemSpaceId, u64) {
@@ -2537,9 +2518,8 @@ impl GuestMem for KernelMemory {
         let lo = search_lo.max(self.null_guard).max(demand);
         let hi = search_hi.min(self.reserved);
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        find_free_va_range(
-            &st.prots,
-            |pg| st.backed.contains_key(&pg),
+        st.prots.find_free_va_range(
+            |pg_lo, pg_hi| st.backed.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
             st.backed.keys().next_back().copied(),
             &st.reservations,
             lo,
@@ -2574,18 +2554,19 @@ impl GuestMem for KernelMemory {
         let lo = search_lo.max(self.null_guard).max(demand);
         let hi = search_hi.min(self.reserved);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let addr = find_free_va_range(
-            &st.prots,
-            |pg| st.backed.contains_key(&pg),
-            st.backed.keys().next_back().copied(),
-            &st.reservations,
-            lo,
-            hi,
-            span_len,
-            eff_align,
-            page,
-        )
-        .ok_or(errno::ENOMEM)?;
+        let addr = st
+            .prots
+            .find_free_va_range(
+                |pg_lo, pg_hi| st.backed.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
+                st.backed.keys().next_back().copied(),
+                &st.reservations,
+                lo,
+                hi,
+                span_len,
+                eff_align,
+                page,
+            )
+            .ok_or(errno::ENOMEM)?;
         if prot == PageProt::None {
             va_reservation_insert(&mut st.reservations, addr, span_len, MAX_VA_RESERVATIONS)?;
             self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2603,13 +2584,7 @@ impl GuestMem for KernelMemory {
             self.wp_clear_range(first as usize, (last + 1) as usize);
         }
         self.window.map_anon_zeroed(addr, span_len, hw)?;
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
-        for pg in first..=last {
-            st.prots[pg as usize] = prot;
-        }
+        st.prots.set_range(first, last + 1, prot);
         if prot == PageProt::Rw {
             self.wp_note_rw_range(&st, first as usize, (last + 1) as usize, addr, span_len);
         }
@@ -2633,17 +2608,17 @@ impl GuestMem for KernelMemory {
     fn tail_anon_bytes(&self, declared: u64) -> u64 {
         let page = self.page_size();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let first_tail = declared.div_ceil(page) as usize;
-        if first_tail >= st.prots.len() {
+        let first_tail = declared.div_ceil(page);
+        let non_none = st.prots.non_none_pages_from(first_tail);
+        if non_none == 0 {
             return 0;
         }
-        let mut pages = 0u64;
-        for (pg, &prot) in st.prots.iter().enumerate().skip(first_tail) {
-            if prot != PageProt::None && !st.backed.contains_key(&(pg as u64)) {
-                pages += 1;
-            }
-        }
-        pages * page
+        let backed_non_none = st
+            .backed
+            .range(first_tail..)
+            .filter(|(&pg, _)| st.prots.prot_or_none(pg) != PageProt::None)
+            .count() as u64;
+        non_none.saturating_sub(backed_non_none) * page
     }
 
     fn tail_unheld_bytes(&self, declared: u64, offset: u64, len: u64) -> u64 {
@@ -2667,8 +2642,7 @@ impl GuestMem for KernelMemory {
             if st.backed.contains_key(&pg) {
                 continue;
             }
-            let prot = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None);
-            if prot == PageProt::None {
+            if st.prots.prot_or_none(pg) == PageProt::None {
                 pages += 1;
             }
         }
@@ -2698,9 +2672,10 @@ impl GuestMem for KernelMemory {
                 } else if pg_off < cur_mapped && !self.window.protect(pg_off, page, Prot::None) {
                     return Err(errno::ENOMEM);
                 }
-                if (pg as usize) < st.prots.len() {
-                    st.prots[pg as usize] = PageProt::None;
-                }
+            }
+            let lim = (st.prots.len() as u64).min(last + 1);
+            if first < lim {
+                st.prots.set_range(first, lim, PageProt::None);
             }
             self.sync_access_table(first, last, PageProt::None);
             self.map_version.fetch_add(1, Ordering::AcqRel);
@@ -2721,16 +2696,15 @@ impl GuestMem for KernelMemory {
         let old = self.mapped();
         let mut pg = first;
         while pg <= last {
-            let uncommitted = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None)
-                == PageProt::None
-                && !st.backed.contains_key(&pg);
+            let uncommitted =
+                st.prots.prot_or_none(pg) == PageProt::None && !st.backed.contains_key(&pg);
             if !uncommitted {
                 pg += 1;
                 continue;
             }
             let run_start = pg;
             while pg <= last
-                && st.prots.get(pg as usize).copied().unwrap_or(PageProt::None) == PageProt::None
+                && st.prots.prot_or_none(pg) == PageProt::None
                 && !st.backed.contains_key(&pg)
             {
                 pg += 1;
@@ -2745,12 +2719,8 @@ impl GuestMem for KernelMemory {
         if !self.window.protect(offset, span_len, hw) {
             return Err(errno::ENOMEM);
         }
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
+        st.prots.set_range(first, last + 1, prot);
         for pg in first..=last {
-            st.prots[pg as usize] = prot;
             if let Some(bp) = st.backed.get_mut(&pg) {
                 bp.writable = prot == PageProt::Rw;
             }
@@ -2813,10 +2783,6 @@ impl GuestMem for KernelMemory {
             }
             return Err(e);
         }
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
         let prot = if writable { PageProt::Rw } else { PageProt::Ro };
         for pg in first..=last {
             let rel = (pg - first) * page;
@@ -2829,8 +2795,8 @@ impl GuestMem for KernelMemory {
                     max_writable: writable,
                 },
             );
-            st.prots[pg as usize] = prot;
         }
+        st.prots.set_range(first, last + 1, prot);
         self.sync_access_table(first, last, prot);
         let old = self.mapped();
         if rounded_end > old {
@@ -2868,18 +2834,19 @@ impl GuestMem for KernelMemory {
         let lo = search_lo.max(self.null_guard).max(demand);
         let hi = search_hi.min(self.reserved);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let addr = find_free_va_range(
-            &st.prots,
-            |pg| st.backed.contains_key(&pg),
-            st.backed.keys().next_back().copied(),
-            &st.reservations,
-            lo,
-            hi,
-            total_len,
-            gran,
-            page,
-        )
-        .ok_or(errno::ENOMEM)?;
+        let addr = st
+            .prots
+            .find_free_va_range(
+                |pg_lo, pg_hi| st.backed.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
+                st.backed.keys().next_back().copied(),
+                &st.reservations,
+                lo,
+                hi,
+                total_len,
+                gran,
+                page,
+            )
+            .ok_or(errno::ENOMEM)?;
         let rounded_end = addr.checked_add(total_len).ok_or(errno::EINVAL)?;
         let first = addr / page;
         let last = rounded_end / page - 1;
@@ -2907,10 +2874,6 @@ impl GuestMem for KernelMemory {
                 return Err(e);
             }
         }
-        let target_pages = (rounded_end / page) as usize;
-        if target_pages > st.prots.len() {
-            st.prots.resize(target_pages, PageProt::None);
-        }
         let prot = if writable { PageProt::Rw } else { PageProt::Ro };
         let pages_per_copy = len / page;
         for copy in 0..u64::from(repeat) {
@@ -2926,9 +2889,9 @@ impl GuestMem for KernelMemory {
                         max_writable: writable,
                     },
                 );
-                st.prots[pg as usize] = prot;
             }
         }
+        st.prots.set_range(first, last + 1, prot);
         self.sync_access_table(first, last, prot);
         let old = self.mapped();
         if rounded_end > old {
@@ -3024,7 +2987,7 @@ impl GuestMem for KernelMemory {
                 continue;
             }
             let chunk = ((mapped - off) as usize).min(page as usize);
-            let prot = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None);
+            let prot = st.prots.prot_or_none(pg);
             let temp_ro = prot == PageProt::None && self.window.protect(off, page, Prot::Ro);
             // SAFETY: `off + chunk <= mapped <= reserved`; `try_access` catches any unmapped page
             // fault cleanly without panicking.

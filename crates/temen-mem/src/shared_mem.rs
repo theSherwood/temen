@@ -278,6 +278,7 @@ mod imp {
         ptr: *mut u8,
         cap: usize,
         len: usize,
+        file_backed: bool,
         _guard: Option<Box<dyn core::any::Any + Send + Sync>>,
     }
 
@@ -353,6 +354,7 @@ mod imp {
                 ptr: ptr as *mut u8,
                 cap,
                 len,
+                file_backed: false,
                 _guard: None,
             })
         }
@@ -401,6 +403,7 @@ mod imp {
                 ptr: ptr as *mut u8,
                 cap,
                 len,
+                file_backed: true,
                 _guard: None,
             })
         }
@@ -422,40 +425,204 @@ mod imp {
             self.len == 0
         }
 
+        fn file_len_covers(&self, off: u64, n: usize) -> bool {
+            let Some(end) = off.checked_add(n as u64) else {
+                return false;
+            };
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            // SAFETY: `self.fd` is an owned open descriptor.
+            if unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) } != 0 {
+                return false;
+            }
+            st.st_size >= 0 && (st.st_size as u64) >= end
+        }
+
+        /// Fault-safe read (`#3005`): for externally backed host files, reads via `pread` so an
+        /// external `ftruncate` returns `false` instead of raising `SIGBUS` and crashing the host.
+        #[inline]
+        pub fn try_read_into(&self, off: u64, out: &mut [u8]) -> bool {
+            if !self.file_backed {
+                // SAFETY: `self.ptr` maps `[0, self.cap)` of an internal anonymous fd.
+                unsafe { ptr_read_into(self.ptr, self.len, off, out) };
+                return true;
+            }
+            if out.is_empty() {
+                return true;
+            }
+            let Some(end) = off.checked_add(out.len() as u64) else {
+                return false;
+            };
+            if end > self.len as u64 {
+                return false;
+            }
+            let mut done = 0usize;
+            while done < out.len() {
+                let Ok(pos) = libc::off_t::try_from(off + done as u64) else {
+                    return false;
+                };
+                // SAFETY: `out[done..]` is valid writable host memory and `self.fd` is valid.
+                let n = unsafe {
+                    libc::pread(
+                        self.fd.as_raw_fd(),
+                        out.as_mut_ptr().add(done) as *mut libc::c_void,
+                        out.len() - done,
+                        pos,
+                    )
+                };
+                if n > 0 {
+                    done += n as usize;
+                } else if n < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+
+        /// Fault-safe write (`#3005`): for externally backed host files, verifies the file has not
+        /// been truncated past `off + src.len()` and writes via `pwrite` so an external
+        /// `ftruncate` returns `false` instead of raising `SIGBUS` and crashing the host.
+        #[inline]
+        pub fn try_write_from(&self, off: u64, src: &[u8]) -> bool {
+            if !self.file_backed {
+                // SAFETY: `self.ptr` maps `[0, self.cap)` RW of an internal anonymous fd.
+                unsafe { ptr_write_from(self.ptr, self.len, off, src) };
+                return true;
+            }
+            if src.is_empty() {
+                return true;
+            }
+            let Some(end) = off.checked_add(src.len() as u64) else {
+                return false;
+            };
+            if end > self.len as u64 || !self.file_len_covers(off, src.len()) {
+                return false;
+            }
+            let mut done = 0usize;
+            while done < src.len() {
+                let Ok(pos) = libc::off_t::try_from(off + done as u64) else {
+                    return false;
+                };
+                // SAFETY: `src[done..]` is valid readable host memory and `self.fd` is valid.
+                let n = unsafe {
+                    libc::pwrite(
+                        self.fd.as_raw_fd(),
+                        src.as_ptr().add(done) as *const libc::c_void,
+                        src.len() - done,
+                        pos,
+                    )
+                };
+                if n > 0 {
+                    done += n as usize;
+                } else if n < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+
+        /// Fault-safe SeqCst atomic load (`#3005`): returns `None` if an externally backed host
+        /// file was truncated past `off + width`.
+        #[inline]
+        pub fn try_atomic_load(&self, off: u64, width: u32) -> Option<u64> {
+            if !self.file_backed {
+                // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` of an anonymous fd.
+                return Some(unsafe { ptr_atomic_load(self.ptr, self.len, off, width) });
+            }
+            let w = width as usize;
+            if !matches!(w, 1 | 2 | 4 | 8) {
+                return None;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 8];
+            if !self.try_read_into(off, &mut buf[..w]) {
+                return None;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            Some(u64::from_le_bytes(buf))
+        }
+
         #[inline]
         pub fn read_into(&self, off: u64, out: &mut [u8]) {
-            // SAFETY: `self.ptr` maps `[0, self.cap)` with `self.len <= self.cap`.
-            unsafe { ptr_read_into(self.ptr, self.len, off, out) }
+            if !self.try_read_into(off, out) {
+                out.fill(0);
+            }
         }
 
         #[inline]
         pub fn write_from(&self, off: u64, src: &[u8]) {
-            // SAFETY: `self.ptr` maps `[0, self.cap)` RW with `self.len <= self.cap`.
-            unsafe { ptr_write_from(self.ptr, self.len, off, src) }
+            let _ = self.try_write_from(off, src);
         }
 
         #[inline]
         pub fn atomic_load(&self, off: u64, width: u32) -> u64 {
-            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)`.
-            unsafe { ptr_atomic_load(self.ptr, self.len, off, width) }
+            self.try_atomic_load(off, width).unwrap_or(0)
+        }
+
+        #[inline]
+        pub fn try_atomic_store(&self, off: u64, width: u32, val: u64) -> bool {
+            if self.file_backed {
+                let w = width as usize;
+                if !matches!(w, 1 | 2 | 4 | 8) {
+                    return false;
+                }
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                let ok = self.try_write_from(off, &val.to_le_bytes()[..w]);
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                return ok;
+            }
+            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` RW.
+            unsafe { ptr_atomic_store(self.ptr, self.len, off, width, val) };
+            true
+        }
+
+        #[inline]
+        pub fn try_atomic_rmw(&self, off: u64, width: u32, op: RmwOp, val: u64) -> Option<u64> {
+            if self.file_backed && !self.file_len_covers(off, width as usize) {
+                return None;
+            }
+            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` RW.
+            Some(unsafe { ptr_atomic_rmw(self.ptr, self.len, off, width, op, val) })
+        }
+
+        #[inline]
+        pub fn try_atomic_cmpxchg(
+            &self,
+            off: u64,
+            width: u32,
+            expected: u64,
+            replacement: u64,
+        ) -> Option<u64> {
+            if self.file_backed && !self.file_len_covers(off, width as usize) {
+                return None;
+            }
+            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` RW.
+            Some(unsafe {
+                ptr_atomic_cmpxchg(self.ptr, self.len, off, width, expected, replacement)
+            })
         }
 
         #[inline]
         pub fn atomic_store(&self, off: u64, width: u32, val: u64) {
-            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` RW.
-            unsafe { ptr_atomic_store(self.ptr, self.len, off, width, val) }
+            let _ = self.try_atomic_store(off, width, val);
         }
 
         #[inline]
         pub fn atomic_rmw(&self, off: u64, width: u32, op: RmwOp, val: u64) -> u64 {
-            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` RW.
-            unsafe { ptr_atomic_rmw(self.ptr, self.len, off, width, op, val) }
+            self.try_atomic_rmw(off, width, op, val).unwrap_or(0)
         }
 
         #[inline]
         pub fn atomic_cmpxchg(&self, off: u64, width: u32, expected: u64, replacement: u64) -> u64 {
-            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` RW.
-            unsafe { ptr_atomic_cmpxchg(self.ptr, self.len, off, width, expected, replacement) }
+            self.try_atomic_cmpxchg(off, width, expected, replacement)
+                .unwrap_or(0)
         }
 
         #[inline]
@@ -576,6 +743,45 @@ mod imp {
         }
 
         #[inline]
+        pub fn try_read_into(&self, off: u64, out: &mut [u8]) -> bool {
+            self.read_into(off, out);
+            true
+        }
+
+        #[inline]
+        pub fn try_write_from(&self, off: u64, src: &[u8]) -> bool {
+            self.write_from(off, src);
+            true
+        }
+
+        #[inline]
+        pub fn try_atomic_load(&self, off: u64, width: u32) -> Option<u64> {
+            Some(self.atomic_load(off, width))
+        }
+
+        #[inline]
+        pub fn try_atomic_store(&self, off: u64, width: u32, val: u64) -> bool {
+            self.atomic_store(off, width, val);
+            true
+        }
+
+        #[inline]
+        pub fn try_atomic_rmw(&self, off: u64, width: u32, op: RmwOp, val: u64) -> Option<u64> {
+            Some(self.atomic_rmw(off, width, op, val))
+        }
+
+        #[inline]
+        pub fn try_atomic_cmpxchg(
+            &self,
+            off: u64,
+            width: u32,
+            expected: u64,
+            replacement: u64,
+        ) -> Option<u64> {
+            Some(self.atomic_cmpxchg(off, width, expected, replacement))
+        }
+
+        #[inline]
         pub fn atomic_load(&self, off: u64, width: u32) -> u64 {
             // SAFETY: `self.ptr` is 64 KiB-aligned and maps `[0, self.len)`.
             unsafe { ptr_atomic_load(self.ptr, self.len, off, width) }
@@ -683,6 +889,45 @@ mod imp {
         }
 
         #[inline]
+        pub fn try_read_into(&self, off: u64, out: &mut [u8]) -> bool {
+            self.read_into(off, out);
+            true
+        }
+
+        #[inline]
+        pub fn try_write_from(&self, off: u64, src: &[u8]) -> bool {
+            self.write_from(off, src);
+            true
+        }
+
+        #[inline]
+        pub fn try_atomic_load(&self, off: u64, width: u32) -> Option<u64> {
+            Some(self.atomic_load(off, width))
+        }
+
+        #[inline]
+        pub fn try_atomic_store(&self, off: u64, width: u32, val: u64) -> bool {
+            self.atomic_store(off, width, val);
+            true
+        }
+
+        #[inline]
+        pub fn try_atomic_rmw(&self, off: u64, width: u32, op: RmwOp, val: u64) -> Option<u64> {
+            Some(self.atomic_rmw(off, width, op, val))
+        }
+
+        #[inline]
+        pub fn try_atomic_cmpxchg(
+            &self,
+            off: u64,
+            width: u32,
+            expected: u64,
+            replacement: u64,
+        ) -> Option<u64> {
+            Some(self.atomic_cmpxchg(off, width, expected, replacement))
+        }
+
+        #[inline]
         pub fn atomic_load(&self, off: u64, width: u32) -> u64 {
             self.region.atomic_load(off, width)
         }
@@ -777,5 +1022,53 @@ mod tests {
         let m2 = SharedMem::from_bytes(&snap).expect("restore shared mem");
         assert_eq!(m2.atomic_load(0, 8), 0xff);
         assert_eq!(m2.atomic_load(8, 4), 7);
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn file_backed_truncation_returns_fault_without_sigbus_3005() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "temen_shared_mem_3005_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("create temp file");
+        let page = host_page_size() as usize;
+        f.write_all(&vec![0xABu8; page * 2]).expect("write");
+        f.flush().expect("flush");
+
+        let m = SharedMem::try_from_file(&f, page * 2).expect("try_from_file");
+        let mut buf = [0u8; 8];
+        assert!(m.try_read_into(page as u64, &mut buf));
+        assert_eq!(buf, [0xABu8; 8]);
+        assert!(m.try_write_from(page as u64, b"12345678"));
+        assert_eq!(
+            m.try_atomic_load(page as u64, 8),
+            Some(u64::from_le_bytes(*b"12345678"))
+        );
+
+        // External truncation below the mapped second page — must NOT SIGBUS!
+        f.set_len(0).expect("truncate");
+        assert!(!m.try_read_into(page as u64, &mut buf));
+        assert!(!m.try_write_from(page as u64, b"zzzzzzzz"));
+        assert_eq!(m.try_atomic_load(page as u64, 8), None);
+        // Legacy non-fallible read_into also does not SIGBUS (zeroes output on EOF).
+        buf.fill(0x55);
+        m.read_into(page as u64, &mut buf);
+        assert_eq!(buf, [0u8; 8]);
+
+        drop(m);
+        drop(f);
+        let _ = std::fs::remove_file(&path);
     }
 }

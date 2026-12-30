@@ -27,11 +27,12 @@ use temen_bytecode::{
 };
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
-    BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, Domain,
-    DomainControl, EpochLock, FiberResumeClaim, FuelCell, GuestMem, LaneGuard, LifecycleHooks,
-    MemSpaceId, ParkDecision, PollAction, PollFlags, ServeQueue, Step, Trap, TypeId, WaitIndex,
-    WaitKey, WaitSlot, WaitableId, WaiterSpec, WakeReason, YieldReason, ERRNO_EBADF, FIBER_PARKED,
-    FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_OK, WAIT_TIMED_OUT,
+    BudgetId, BudgetRef, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind,
+    Domain, DomainControl, EpochLock, FiberResumeClaim, FuelCell, GuestMem, LaneGuard,
+    LifecycleHooks, MemSpaceId, ParkDecision, PollAction, PollFlags, ServeQueue, Step, Trap,
+    TypeId, WaitIndex, WaitKey, WaitSlot, WaitableId, WaiterSpec, WakeReason, YieldReason,
+    ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_OK,
+    WAIT_TIMED_OUT,
 };
 
 /// One symbolized source frame captured at a guest trap (`-g` debug info, §5 W3).
@@ -801,6 +802,8 @@ pub struct DomainWorld {
     pub domain: Arc<Domain>,
     pub waits: Arc<WaitIndex>,
     pub budgets: Arc<BudgetTree>,
+    /// Strong RAII ref pinning `domain.budget` until `finish_domain` completes (`#2391`).
+    budget_ref: Mutex<Option<BudgetRef>>,
     pub ctl: DomainControl,
     pub serve: Arc<ServeQueue>,
     pub(crate) image: RwLock<Arc<DomainImage>>,
@@ -1867,11 +1870,13 @@ impl DomainWorld {
         let observe_stats = runtime
             .observer()
             .map(|_| Arc::new(crate::observe::DomainStats::default()));
+        let budget_ref = BudgetTree::hold(&budgets, domain.budget);
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
             waits,
             budgets,
+            budget_ref: Mutex::new(budget_ref),
             ctl,
             serve,
             image: RwLock::new(Arc::new(image)),
@@ -2005,11 +2010,13 @@ impl DomainWorld {
         let observe_stats = runtime
             .observer()
             .map(|_| Arc::new(crate::observe::DomainStats::default()));
+        let budget_ref = BudgetTree::hold(&budgets, domain.budget);
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
             waits,
             budgets,
+            budget_ref: Mutex::new(budget_ref),
             ctl,
             serve,
             image: RwLock::new(Arc::new(image)),
@@ -2944,13 +2951,12 @@ impl DomainWorld {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or_else(|| self.capture_powerbox_summary());
-        let snaps = self.budgets.snapshot();
         for (slot, _, kind) in &mut summary.slots {
             if let PowerboxSlotKind::Budget {
                 rt_id, used_mem, ..
             } = kind
             {
-                if let Some(b) = snaps.iter().find(|b| b.id.0 == *rt_id) {
+                if let Some(b) = self.budgets.node_snapshot_entry(BudgetId(*rt_id)) {
                     *used_mem = b.used_mem;
                     if let Some(entry) = summary.budget_usage.iter_mut().find(|(s, _, _)| s == slot)
                     {
@@ -2972,7 +2978,6 @@ impl DomainWorld {
         let mut jit_codes = Vec::new();
         let mut budget_usage = Vec::new();
         let mut slots = Vec::new();
-        let budget_snaps = self.budgets.snapshot();
         for (slot, entry) in pb.caps.live() {
             let slot_u32 = slot as u32;
             let gen = slot_generations.get(slot).copied().unwrap_or(1);
@@ -3074,8 +3079,9 @@ impl DomainWorld {
                         },
                     ));
                 }
-                CapKind::Budget(bid) => {
-                    if let Some(b) = budget_snaps.iter().find(|b| b.id == *bid) {
+                CapKind::Budget(bref) => {
+                    let bid = bref.id();
+                    if let Some(b) = self.budgets.node_snapshot_entry(bid) {
                         budget_usage.push((slot_u32, b.used_mem, b.used_tasks));
                         slots.push((
                             slot_u32,
@@ -3513,7 +3519,7 @@ impl DomainWorld {
                         if let Some(exit) = ch.world.child_join_exit() {
                             detached_children.push(temen_snapshot::runtime::DetachedChildSnap {
                                 child_handle: handle,
-                                budget_id: ch.world.domain.budget.0,
+                                budget_id: cut_plan.remap_budget(ch.world.domain.budget),
                                 entry_func: 0,
                                 completed: Some(ctx_exit_to_completed_snap(&exit)),
                                 artifact: None,
@@ -3565,7 +3571,7 @@ impl DomainWorld {
             let module_ir = child_module_ir(&ch, ch_art.module_digest);
             detached_children.push(temen_snapshot::runtime::DetachedChildSnap {
                 child_handle: handle,
-                budget_id: ch.domain.budget.0,
+                budget_id: cut_plan.remap_budget(ch.domain.budget),
                 entry_func,
                 completed: None,
                 artifact: Some(Box::new(ch_art)),
@@ -3586,7 +3592,7 @@ impl DomainWorld {
                 let module_ir = child_module_ir(&ch, ch_art.module_digest);
                 detached_children.push(temen_snapshot::runtime::DetachedChildSnap {
                     child_handle: ch.domain.id.0 as i32,
-                    budget_id: ch.domain.budget.0,
+                    budget_id: cut_plan.remap_budget(ch.domain.budget),
                     entry_func,
                     completed: None,
                     artifact: Some(Box::new(ch_art)),
@@ -4136,6 +4142,10 @@ impl DomainWorld {
                 self.budgets.refund_mem(self.domain.budget, mem_bytes);
                 self.budgets.refund_tasks(self.domain.budget, 1);
                 temen_mem::va_pool::give(self.va_pool_charge);
+                self.budget_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
                 *cleaned = true;
             }
         }
@@ -12833,10 +12843,14 @@ fn restore_domain_from_artifact(
                 temen_ir::cap_id::FREEZE_AUTHORITY,
                 crate::powerbox::CapKind::FreezeAuthority,
             ),
-            temen_snapshot::runtime::DurableHandleKind::Budget { budget_id } => (
-                temen_ir::cap_id::BUDGET,
-                crate::powerbox::CapKind::Budget(BudgetId(*budget_id)),
-            ),
+            temen_snapshot::runtime::DurableHandleKind::Budget { budget_id } => {
+                let bref = BudgetTree::hold(&cut.budgets, BudgetId(*budget_id))
+                    .ok_or(RuntimeSnapshotError::Malformed("handle budget_id OOB"))?;
+                (
+                    temen_ir::cap_id::BUDGET,
+                    crate::powerbox::CapKind::Budget(bref),
+                )
+            }
             temen_snapshot::runtime::DurableHandleKind::PipeEnd { pipe_idx, is_write } => {
                 let pipe = live_pipes
                     .get(*pipe_idx as usize)
@@ -14461,6 +14475,11 @@ impl DomainSession {
     /// Access this session's live [`GuestMem`] window (if the module declared memory).
     pub fn memory(&self) -> Option<Arc<dyn GuestMem>> {
         self.world.guest_mem_arc()
+    }
+
+    /// Access this session's shared [`BudgetTree`] (e.g. to inspect live node count / reclamation).
+    pub fn budgets(&self) -> &Arc<BudgetTree> {
+        &self.world.budgets
     }
 
     /// Access this session's live [`BytecodeMem`] window (if running `Engine::Bytecode` with memory).

@@ -20,10 +20,10 @@ use temen_ir::{
 };
 use temen_kernel::trust::{is_valid_trust_path, TrustLabel, TrustPattern, TrustSet};
 use temen_kernel::{
-    Attestation, BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind,
-    Domain, DomainId, FuelCell, GuestMem, HostMemCaps, LaneGuard, LateHooks, Limits, MemSpaceId,
-    PageProt, ServeQueue, SharedBacking, SvcNotifier, SvcReply, SvcReplySlot, SvcRequest, Trap,
-    WaitIndex, WaitKey, WaitableId, WaiterSpec, WakeReason,
+    Attestation, BudgetId, BudgetRef, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId,
+    ContextKind, Domain, DomainId, FuelCell, GuestMem, HostMemCaps, LaneGuard, LateHooks, Limits,
+    MemSpaceId, PageProt, ServeQueue, SharedBacking, SvcNotifier, SvcReply, SvcReplySlot,
+    SvcRequest, Trap, WaitIndex, WaitKey, WaitableId, WaiterSpec, WakeReason,
 };
 
 use crate::driver::{
@@ -324,7 +324,7 @@ pub enum CapKind {
     Instantiator,
     ModuleLoader,
     Code(CodeCap),
-    Budget(BudgetId),
+    Budget(BudgetRef),
     AddressSpace {
         base: u64,
         size: u64,
@@ -2291,16 +2291,8 @@ impl Powerbox {
                 // #1524: flat function-symbol imports whose arity disagrees with the pinned
                 // built-in op (e.g. C-ABI functions carrying a leading data-SP parameter) must
                 // not bind to the capability.
-                let shape_ok = match (im.shape, canonical_op_arity(rc.type_id, rc.op)) {
-                    (temen_ir::ImportShape::Func(t), Some((exp_p, exp_r))) => {
-                        matches!(
-                            types.get(t as usize),
-                            Some(TypeEntry::Func(ft))
-                                if ft.params.len() == exp_p && ft.results.len() == exp_r
-                        )
-                    }
-                    _ => true,
-                };
+                let shape_ok =
+                    temen_ir::canonical_op_arity_matches(im.shape, types, rc.type_id, rc.op);
                 if shape_ok {
                     let h_opt = match rc.type_id {
                         cap_id::STREAM => {
@@ -2507,16 +2499,6 @@ pub(crate) fn entry_covers_ops(
         return coverage_remap(req_ops, &prov_ops);
     }
     None
-}
-
-/// Pinned `(params, results)` arity of pre-seeded built-in capability ops (`#1524`).
-fn canonical_op_arity(type_id: u32, op: u32) -> Option<(usize, usize)> {
-    match (type_id, op) {
-        (cap_id::STREAM, 0 | 1) => Some((2, 1)),
-        (cap_id::STREAM, 2) => Some((0, 0)),
-        (cap_id::EXIT, 0) => Some((1, 0)),
-        _ => None,
-    }
 }
 
 pub(crate) fn interface_named_ops_from_types(
@@ -2804,27 +2786,31 @@ fn materialize_grant_kind(
             kind: CapKind::Code(CodeCap::LinkedProgram(Arc::clone(prog))),
             trust,
         }),
-        GrantKind::Budget(bid) => Ok(CapEntry {
-            type_id: cap_id::BUDGET,
-            label,
-            kind: CapKind::Budget(*bid),
-            trust,
-        }),
-        GrantKind::OwnBudget => Ok(CapEntry {
-            type_id: cap_id::BUDGET,
-            label,
-            kind: CapKind::Budget(parent_budget),
-            trust,
-        }),
+        GrantKind::Budget(bid) => {
+            let bref = BudgetTree::hold(&runtime.budgets, *bid).ok_or(Trap::CapFault)?;
+            Ok(CapEntry {
+                type_id: cap_id::BUDGET,
+                label,
+                kind: CapKind::Budget(bref),
+                trust,
+            })
+        }
+        GrantKind::OwnBudget => {
+            let bref = BudgetTree::hold(&runtime.budgets, parent_budget).ok_or(Trap::CapFault)?;
+            Ok(CapEntry {
+                type_id: cap_id::BUDGET,
+                label,
+                kind: CapKind::Budget(bref),
+                trust,
+            })
+        }
         GrantKind::BudgetLimits(limits) => {
-            let bid = runtime
-                .budgets
-                .split(parent_budget, *limits)
+            let bref = BudgetTree::split_ref(&runtime.budgets, parent_budget, *limits)
                 .ok_or(Trap::CapFault)?;
             Ok(CapEntry {
                 type_id: cap_id::BUDGET,
                 label,
-                kind: CapKind::Budget(bid),
+                kind: CapKind::Budget(bref),
                 trust,
             })
         }
@@ -5436,7 +5422,11 @@ fn dispatch_powerbox_entry(
             SlowDispatchOutcome::Result(CapResult::Kernel(dispatch_code_cap(world, code, op, args)))
         }
         CapKind::Budget(bid) => SlowDispatchOutcome::Result(CapResult::Kernel(dispatch_budget(
-            world, handle, *bid, op, args,
+            world,
+            handle,
+            bid.id(),
+            op,
+            args,
         ))),
         CapKind::AddressSpace { base, size } => SlowDispatchOutcome::Result(CapResult::Kernel(
             dispatch_address_space(world, *base, *size, op, args),
@@ -6266,46 +6256,6 @@ fn confine_subrange(base: u64, size: u64, off: u64, len: u64) -> Option<u64> {
     base.checked_add(off)
 }
 
-/// Compute the number of contiguous page runs in `runs` after setting `[at, at + len)` to `prot`.
-/// Used to enforce `HostMemCaps::maps_limit` (`#2268`) *before* mutating page protections.
-fn projected_run_count(runs: &[temen_kernel::PageRun], at: u64, len: u64, prot: PageProt) -> u64 {
-    if len == 0 {
-        return runs.len() as u64;
-    }
-    let end = at.saturating_add(len);
-    let mut segs: Vec<(u64, u64, PageProt)> = Vec::with_capacity(runs.len() + 3);
-    for r in runs {
-        let rs = r.start;
-        let re = r.start.saturating_add(r.len);
-        if re <= at || rs >= end {
-            segs.push((rs, re, r.prot));
-        } else {
-            if rs < at {
-                segs.push((rs, at, r.prot));
-            }
-            if re > end {
-                segs.push((end, re, r.prot));
-            }
-        }
-    }
-    segs.push((at, end, prot));
-    segs.sort_by_key(|s| s.0);
-    let mut merged: Vec<(u64, u64, PageProt)> = Vec::with_capacity(segs.len());
-    for (s, e, p) in segs {
-        if s >= e {
-            continue;
-        }
-        if let Some(last) = merged.last_mut() {
-            if last.1 == s && last.2 == p {
-                last.1 = e;
-                continue;
-            }
-        }
-        merged.push((s, e, p));
-    }
-    merged.len() as u64
-}
-
 fn dispatch_address_space(
     world: &Arc<DomainWorld>,
     base: u64,
@@ -6332,9 +6282,8 @@ fn dispatch_address_space(
                 .grown_mem_bytes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let old_runs = mem.page_runs();
-            let old_run_n = old_runs.len() as u64;
-            let proj_runs = projected_run_count(&old_runs, at, len, prot);
+            let old_run_n = mem.page_run_count();
+            let proj_runs = mem.projected_page_run_count(at, len, prot);
             let extra_maps = proj_runs.saturating_sub(old_run_n);
             if extra_maps > 0 && !world.runtime.host_caps.try_charge_maps(extra_maps) {
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
@@ -6355,7 +6304,7 @@ fn dispatch_address_space(
             } else {
                 mem.map_anon(at, len, prot)
             };
-            let actual_runs = mem.page_runs().len() as u64;
+            let actual_runs = mem.page_run_count();
             let map_refund = old_run_n
                 .saturating_add(extra_maps)
                 .saturating_sub(actual_runs);
@@ -6388,15 +6337,14 @@ fn dispatch_address_space(
                 .grown_mem_bytes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let old_runs = mem.page_runs();
-            let old_run_n = old_runs.len() as u64;
-            let proj_runs = projected_run_count(&old_runs, at, len, PageProt::None);
+            let old_run_n = mem.page_run_count();
+            let proj_runs = mem.projected_page_run_count(at, len, PageProt::None);
             let extra_maps = proj_runs.saturating_sub(old_run_n);
             if extra_maps > 0 && !world.runtime.host_caps.try_charge_maps(extra_maps) {
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
             }
             let res = mem.unmap_range(at, len);
-            let actual_runs = mem.page_runs().len() as u64;
+            let actual_runs = mem.page_run_count();
             let map_refund = old_run_n
                 .saturating_add(extra_maps)
                 .saturating_sub(actual_runs);
@@ -6432,9 +6380,8 @@ fn dispatch_address_space(
                 .grown_mem_bytes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let old_runs = mem.page_runs();
-            let old_run_n = old_runs.len() as u64;
-            let proj_runs = projected_run_count(&old_runs, at, len, prot);
+            let old_run_n = mem.page_run_count();
+            let proj_runs = mem.projected_page_run_count(at, len, prot);
             let extra_maps = proj_runs.saturating_sub(old_run_n);
             if extra_maps > 0 && !world.runtime.host_caps.try_charge_maps(extra_maps) {
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
@@ -6451,7 +6398,7 @@ fn dispatch_address_space(
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
             }
             let res = mem.protect_range(at, len, prot);
-            let actual_runs = mem.page_runs().len() as u64;
+            let actual_runs = mem.page_run_count();
             let map_refund = old_run_n
                 .saturating_add(extra_maps)
                 .saturating_sub(actual_runs);
@@ -6550,9 +6497,8 @@ fn dispatch_address_space(
             let Some(cand) = mem.find_free_va(search_lo, search_hi, span_len, eff_align) else {
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
             };
-            let old_runs = mem.page_runs();
-            let old_run_n = old_runs.len() as u64;
-            let proj_runs = projected_run_count(&old_runs, cand, span_len, prot);
+            let old_run_n = mem.page_run_count();
+            let proj_runs = mem.projected_page_run_count(cand, span_len, prot);
             let extra_maps = proj_runs.saturating_sub(old_run_n);
             if extra_maps > 0 && !world.runtime.host_caps.try_charge_maps(extra_maps) {
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
@@ -6565,7 +6511,7 @@ fn dispatch_address_space(
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
             }
             let res = mem.map_anon_any(search_lo, search_hi, span_len, eff_align, prot);
-            let actual_runs = mem.page_runs().len() as u64;
+            let actual_runs = mem.page_run_count();
             let map_refund = old_run_n
                 .saturating_add(extra_maps)
                 .saturating_sub(actual_runs);
@@ -7322,15 +7268,17 @@ fn dispatch_code_cap(
                 },
                 Some("addrspace"),
             );
-            let _ = pb.insert(
-                CapEntry {
-                    type_id: cap_id::BUDGET,
-                    label: Some("budget".into()),
-                    kind: CapKind::Budget(world.domain.budget),
-                    trust: TrustLabel::for_host_name("budget"),
-                },
-                Some("budget"),
-            );
+            if let Some(bref) = BudgetTree::hold(&world.budgets, world.domain.budget) {
+                let _ = pb.insert(
+                    CapEntry {
+                        type_id: cap_id::BUDGET,
+                        label: Some("budget".into()),
+                        kind: CapKind::Budget(bref),
+                        trust: TrustLabel::for_host_name("budget"),
+                    },
+                    Some("budget"),
+                );
+            }
             for (name, entry) in parsed.grants {
                 if pb.insert(entry, Some(&name)).is_err() {
                     return CapOutcome::Trap(Trap::CapFault);
@@ -7387,14 +7335,14 @@ fn dispatch_budget(
                 tasks: opt_u64(2),
                 lanes,
             };
-            let Some(child_bid) = world.budgets.split(bid, req) else {
+            let Some(child_bref) = BudgetTree::split_ref(&world.budgets, bid, req) else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
             let mut pb = world.powerbox.lock_mut();
             let entry = CapEntry {
                 type_id: cap_id::BUDGET,
                 label: None,
-                kind: CapKind::Budget(child_bid),
+                kind: CapKind::Budget(child_bref),
                 trust: TrustLabel::Untrusted,
             };
             match pb.insert(entry, None) {
@@ -7436,8 +7384,8 @@ fn dispatch_budget(
             let target_bid = {
                 let pb = world.powerbox.lock_read();
                 match pb.caps.name(dst_h) {
-                    Named::Live(slot) => match pb.caps.get(slot).unwrap().kind {
-                        CapKind::Budget(b) => Some(b),
+                    Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
+                        CapKind::Budget(b) => Some(b.id()),
                         _ => return CapOutcome::Ready(vec![errno::EINVAL]),
                     },
                     Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
@@ -7830,11 +7778,11 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     };
 
     // 6. Resolve optional budget handle & optional pre-map SharedRegion.
-    let (child_budget, premap_region) = {
+    let (child_budget_ref, premap_region) = {
         let pb = world.powerbox.lock_read();
-        let bid = match pb.caps.name(rec.budget) {
-            Named::Live(slot) => match pb.caps.get(slot).unwrap().kind {
-                CapKind::Budget(b) => b,
+        let bref = match pb.caps.name(rec.budget) {
+            Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
+                CapKind::Budget(b) => b.clone(),
                 _ => return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Budget.errno()]),
             },
             Named::Spent | Named::Forged => {
@@ -7854,8 +7802,9 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
                 Named::Forged | Named::Spent => return CapOutcome::Trap(Trap::CapFault),
             }
         };
-        (bid, premap)
+        (bref, premap)
     };
+    let child_budget = child_budget_ref.id();
 
     if let Some((ref reg, _)) = premap_region {
         let Some(child_log2) = size_override.or(child_decl_log2) else {
@@ -7949,7 +7898,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         CapEntry {
             type_id: cap_id::BUDGET,
             label: Some("budget".into()),
-            kind: CapKind::Budget(child_budget),
+            kind: CapKind::Budget(child_budget_ref),
             trust: TrustLabel::for_host_name("budget"),
         },
     ));
