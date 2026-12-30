@@ -2659,6 +2659,22 @@ fn i128_pair(ty: &Type) -> Option<Vec<ValType>> {
         .then(|| vec![ValType::I64, ValType::I64])
 }
 
+/// Lane count `N` for a fixed-width `<N x i128>` vector (LLVM's SLP vectorizer packs scalar `i128`s
+/// into `<2 x i128>` to vectorize `trunc <2 x i128> to <2 x i64>/<2 x i32>` in 128-bit limb math),
+/// held lane-wise as `2 * N` `i64` scalars `[lo_0, hi_0, ...]` in `agg`.
+fn i128_vector_lanes(ty: &Type) -> Option<usize> {
+    match ty {
+        Type::VectorType {
+            element_type,
+            num_elements,
+            scalable: false,
+        } if matches!(element_type.as_ref(), Type::IntegerType { bits: 128 }) => {
+            Some(*num_elements)
+        }
+        _ => None,
+    }
+}
+
 /// The Temen **signature slots** of one LLVM parameter/argument type. An `i128` takes two `i64`
 /// slots `(lo, hi)` — the pair it is held as ([`i128_pair`]), and exactly the `(i64, i64)` coercion
 /// clang ≤21 applied itself on x86-64; LLVM 22's clang passes `__int128` params/returns as a bare
@@ -3674,6 +3690,13 @@ fn scan_func(f: &Function, types: &Types) -> Result<Scan, Error> {
                             Type::IntegerType { bits } if (65..=128).contains(bits)) =>
                     {
                         s.agg_layout.insert(id, vec![ValType::I64, ValType::I64]);
+                        ValType::I64
+                    }
+                    // `<N x i128>` (LLVM SLP packs scalar i128s before a vector `trunc`): held lane-wise
+                    // as `[lo_0, hi_0, ..., lo_{N-1}, hi_{N-1}]` in `agg_layout`.
+                    Err(_) if i128_vector_lanes(ty.as_ref()).is_some() => {
+                        let n = i128_vector_lanes(ty.as_ref()).unwrap();
+                        s.agg_layout.insert(id, vec![ValType::I64; n * 2]);
                         ValType::I64
                     }
                     // An `i256` result is held as a 4×`i64` limb vector — the tier-3 `lower_i256` idiom
@@ -19223,16 +19246,214 @@ fn i128_shift(
     Ok(true)
 }
 
+/// Read a `<N x i128>` operand as `N` `(lo, hi)` `i64` value pairs (stored flat as `2 * N` scalars
+/// in `ctx.agg`, matching the `agg_layout` registered in `Scan`).
+fn i128_vec_parts(
+    ctx: &mut BlockCtx,
+    op: &Operand,
+    n: usize,
+) -> Result<Vec<(ValIdx, ValIdx)>, Error> {
+    match op {
+        Operand::LocalOperand { name, .. } => {
+            let vid = *ctx
+                .s
+                .name2id
+                .get(name)
+                .ok_or_else(|| Error::Unsupported(format!("unresolved local {name:?}")))?;
+            let flat = ctx.agg.get(&vid).ok_or_else(|| {
+                Error::Unsupported(format!("<{n} x i128> value {vid} not available in block"))
+            })?;
+            if flat.len() != n * 2 {
+                return unsup(format!(
+                    "<{n} x i128> value {vid} has {} parts (expected {})",
+                    flat.len(),
+                    n * 2
+                ));
+            }
+            Ok(flat.chunks_exact(2).map(|c| (c[0], c[1])).collect())
+        }
+        Operand::ConstantOperand(c) => match c.as_ref() {
+            Constant::Vector(elems) if elems.len() == n => {
+                let mut out = Vec::with_capacity(n);
+                for e in elems {
+                    let (lo, hi) = match e.as_ref() {
+                        Constant::Int { bits: 128, value } => (
+                            ctx.const_i64(*value as u64 as i64),
+                            ctx.const_i64((*value >> 64) as u64 as i64),
+                        ),
+                        Constant::Undef(_) | Constant::Poison(_) => {
+                            let z = ctx.const_i64(0);
+                            (z, z)
+                        }
+                        other => {
+                            return unsup(format!(
+                                "unsupported <{n} x i128> lane constant {other:?}"
+                            ))
+                        }
+                    };
+                    out.push((lo, hi));
+                }
+                Ok(out)
+            }
+            Constant::AggregateZero(_) | Constant::Undef(_) | Constant::Poison(_) => {
+                let z = ctx.const_i64(0);
+                Ok(vec![(z, z); n])
+            }
+            other => unsup(format!("unsupported <{n} x i128> constant {other:?}")),
+        },
+        Operand::MetadataOperand => unsup("metadata <N x i128> operand"),
+    }
+}
+
+/// Bind a `<N x i128>` destination to its `N` `(lo, hi)` `i64` pairs in `ctx.agg`.
+fn set_i128_vec(ctx: &mut BlockCtx, dest: &Name, lanes: &[(ValIdx, ValIdx)]) {
+    if let Some(&vid) = ctx.s.name2id.get(dest) {
+        let mut flat = Vec::with_capacity(lanes.len() * 2);
+        for &(lo, hi) in lanes {
+            flat.push(lo);
+            flat.push(hi);
+        }
+        ctx.agg.insert(vid, flat);
+    }
+}
+
 /// I14 tier 3 — general i128 legalization: every i128 SSA value is a materialized `(lo, hi)` i64 pair
 /// (the unified `agg`-pair representation, shared with `load i128` / `icmp i128`), and each i128 op
 /// lowers to 64-bit ops over the parts. Covers `zext`/`sext`/`trunc`, `and`/`or`/`xor`, `add`/`sub`
-/// (carry/borrow chains), `mul` (the schoolbook 64×64 expansion), and double-word `shl`/`lshr`/`ashr`.
-/// Cross-block i128 values (no `agg` entry in the new block), i128 call args/results, and wide/negative
-/// i128 constants fail closed — never a miscompile. `Ok(true)` ⇒ handled an i128 op.
+/// (carry/borrow chains), `mul` (the schoolbook 64×64 expansion), double-word `shl`/`lshr`/`ashr`,
+/// and SLP-packed `<N x i128>` vectors (`insertelement`/`extractelement`/`shufflevector`/`trunc`/
+/// `zext`/`sext`/`freeze`). Cross-block i128 values without `agg_layout` fail closed — never a
+/// miscompile. `Ok(true)` ⇒ handled an i128 op.
 fn lower_i128(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<bool, Error> {
     use Instruction as I;
     let is_i128 = |o: &Operand| int_bits(o.get_type(types).as_ref()) == Some(128);
     match instr {
+        // `<N x i128>` vector pack/unpack/truncate (LLVM SLP vectorizes consecutive `trunc i128`
+        // lanes in 128-bit crypto limb math into `insertelement <2 x i128>` + `trunc <2 x i128>`).
+        I::InsertElement(ie) if i128_vector_lanes(ie.vector.get_type(types).as_ref()).is_some() => {
+            let n = i128_vector_lanes(ie.vector.get_type(types).as_ref()).unwrap();
+            let k = const_int(&ie.index).ok_or_else(|| {
+                Error::Unsupported("<N x i128> insertelement: dynamic lane".into())
+            })? as usize;
+            if k >= n {
+                return unsup("<N x i128> insertelement: lane out of range");
+            }
+            let mut lanes = i128_vec_parts(ctx, &ie.vector, n)?;
+            lanes[k] = i128_parts(ctx, &ie.element)?;
+            set_i128_vec(ctx, &ie.dest, &lanes);
+            Ok(true)
+        }
+        I::ExtractElement(ee)
+            if i128_vector_lanes(ee.vector.get_type(types).as_ref()).is_some() =>
+        {
+            let n = i128_vector_lanes(ee.vector.get_type(types).as_ref()).unwrap();
+            let k = const_int(&ee.index).ok_or_else(|| {
+                Error::Unsupported("<N x i128> extractelement: dynamic lane".into())
+            })? as usize;
+            if k >= n {
+                return unsup("<N x i128> extractelement: lane out of range");
+            }
+            let lanes = i128_vec_parts(ctx, &ee.vector, n)?;
+            set_i128(ctx, &ee.dest, lanes[k].0, lanes[k].1);
+            Ok(true)
+        }
+        I::ShuffleVector(sv)
+            if i128_vector_lanes(sv.operand0.get_type(types).as_ref()).is_some() =>
+        {
+            let n = i128_vector_lanes(sv.operand0.get_type(types).as_ref()).unwrap();
+            let a = i128_vec_parts(ctx, &sv.operand0, n)?;
+            let b = i128_vec_parts(ctx, &sv.operand1, n)?;
+            let mask = extract_shuffle_mask(sv.mask.as_ref())?;
+            let mut out = Vec::with_capacity(mask.len());
+            for &mr in &mask {
+                let idx = if mr < 0 { 0 } else { mr as usize };
+                out.push(if idx < n {
+                    a[idx]
+                } else if idx < 2 * n {
+                    b[idx - n]
+                } else {
+                    a[0]
+                });
+            }
+            set_i128_vec(ctx, &sv.dest, &out);
+            Ok(true)
+        }
+        I::Trunc(x) if i128_vector_lanes(x.operand.get_type(types).as_ref()).is_some() => {
+            let n = i128_vector_lanes(x.operand.get_type(types).as_ref()).unwrap();
+            let to_bits = vec_int_lane_bits(x.to_type.as_ref()).ok_or_else(|| {
+                Error::Unsupported("<N x i128> trunc to non-integer vector".into())
+            })?;
+            let lanes = i128_vec_parts(ctx, &x.operand, n)?;
+            let mut out = Vec::with_capacity(n);
+            for (lo, _hi) in lanes {
+                out.push(if to_bits == 64 {
+                    lo
+                } else {
+                    emit_trunc(ctx, lo, 64, to_bits)
+                });
+            }
+            vec_implode(ctx, &x.dest, &out, x.to_type.as_ref(), types)?;
+            Ok(true)
+        }
+        I::ZExt(x) if i128_vector_lanes(x.to_type.as_ref()).is_some() => {
+            let n = i128_vector_lanes(x.to_type.as_ref()).unwrap();
+            let from_ty = x.operand.get_type(types);
+            let (lanes_in, from_bits) = if i1_vector_lanes(from_ty.as_ref()).is_some() {
+                (mask_operand(ctx, &x.operand, n)?, 1)
+            } else {
+                let fb = vec_int_lane_bits(from_ty.as_ref()).ok_or_else(|| {
+                    Error::Unsupported("zext to <N x i128> from non-integer vector".into())
+                })?;
+                (vec_explode(ctx, &x.operand, types, false)?, fb)
+            };
+            let zero = ctx.const_i64(0);
+            let out: Vec<(ValIdx, ValIdx)> = lanes_in
+                .into_iter()
+                .map(|v| {
+                    let lo = if from_bits == 64 {
+                        v
+                    } else {
+                        emit_ext(ctx, v, from_bits, 64, false)
+                    };
+                    (lo, zero)
+                })
+                .collect();
+            set_i128_vec(ctx, &x.dest, &out);
+            Ok(true)
+        }
+        I::SExt(x) if i128_vector_lanes(x.to_type.as_ref()).is_some() => {
+            let n = i128_vector_lanes(x.to_type.as_ref()).unwrap();
+            let from_ty = x.operand.get_type(types);
+            let (lanes_in, from_bits) = if i1_vector_lanes(from_ty.as_ref()).is_some() {
+                (mask_operand(ctx, &x.operand, n)?, 1)
+            } else {
+                let fb = vec_int_lane_bits(from_ty.as_ref()).ok_or_else(|| {
+                    Error::Unsupported("sext to <N x i128> from non-integer vector".into())
+                })?;
+                (vec_explode(ctx, &x.operand, types, false)?, fb)
+            };
+            let c63 = ctx.const_i64(63);
+            let out: Vec<(ValIdx, ValIdx)> = lanes_in
+                .into_iter()
+                .map(|v| {
+                    let lo = if from_bits == 64 {
+                        v
+                    } else {
+                        emit_ext(ctx, v, from_bits, 64, true)
+                    };
+                    let hi = i64bin(ctx, BinOp::ShrS, lo, c63);
+                    (lo, hi)
+                })
+                .collect();
+            set_i128_vec(ctx, &x.dest, &out);
+            Ok(true)
+        }
+        I::Freeze(x) if i128_vector_lanes(x.operand.get_type(types).as_ref()).is_some() => {
+            let n = i128_vector_lanes(x.operand.get_type(types).as_ref()).unwrap();
+            let lanes = i128_vec_parts(ctx, &x.operand, n)?;
+            set_i128_vec(ctx, &x.dest, &lanes);
+            Ok(true)
+        }
         // `llvm.bswap.i128` (SHA-512's 128-bit length counter, #2146): each half byte-swapped,
         // and the halves exchanged.
         I::Call(c) if callee_name(c).as_deref() == Some("llvm.bswap.i128") => {

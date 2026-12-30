@@ -12,6 +12,7 @@
 //!   native   `clang -O2 -march=native` — the oracle, self-timed (per-iter ns via large/small subtraction)
 //!   temen-jit  production LLVM on-ramp (`clang -O2 -emit-llvm` → `temen_llvm` → `temen_jit`), in-process
 //!   temen-bc   the bytecode interpreter (`temen_interp::bytecode`), in-process — the same IR, tree-executed
+//!   tw/w64   `clang --target=wasm64` → `temen_wasm::transpile` → `temen_jit` (Wasm on-ramp, same wasm64 bytes as wt/w64)
 //!   v8/w32   `clang --target=wasm32` on V8 (Node), self-timed via `bench/embench/wasm/run.mjs`
 //!   v8/w64   `clang --target=wasm64` (memory64) on V8 (Node)
 //!   wt/w32   `clang --target=wasm32` on in-process Wasmtime (Cranelift)
@@ -27,12 +28,14 @@
 //!
 //! Run from `bench/`:
 //!   cargo run --release --bin confine                    # human table
+//!   cargo run --release --bin confine -- --only x25519,blake2b  # filter kernels
 //!   cargo run --release --bin confine -- --csv           # machine-readable: kernel,temen_ns,wt64_ns,ratio
 //!   cargo run --release --bin confine -- --save baseline # write bench/confine/baseline.txt
 //!   cargo run --release --bin confine -- --check baseline --tol 0.15   # exit 1 if temen÷wt64 regressed >tol
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use temen_runtime::{compile_bytecode, run, RunConfig};
@@ -53,6 +56,11 @@ const KERNELS: &[(&str, i64, i64)] = &[
     ("edn", 100, 40_000),
     ("fir", 1_000, 12_000_000),
     ("bytes", 1_000, 12_000_000),
+    // Real libsodium C crypto primitives (#3541): end-to-end C -> LLVM/Wasm -> Temen pipeline.
+    ("chacha20_poly1305", 5, 2_000),
+    ("x25519", 2, 200),
+    ("blake2b", 5, 4_000),
+    ("argon2_fill", 10, 10_000),
 ];
 
 fn confine_dir() -> PathBuf {
@@ -60,6 +68,15 @@ fn confine_dir() -> PathBuf {
 }
 fn kernels_dir() -> PathBuf {
     confine_dir().join("kernels")
+}
+fn temp_path(tag: &str, ext: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "confine_{}_{}_{tag}.{ext}",
+        std::process::id(),
+        seq
+    ))
 }
 
 /// Min-over-reps per-iteration ns, isolated by the large/small subtraction.
@@ -81,7 +98,7 @@ fn per_iter(small: i64, large: i64, reps: u32, mut run: impl FnMut(i64) -> i64) 
 /// Native `clang -O2 -march=native` oracle: compile `kernel.c` + the self-timing driver, run it, and
 /// parse `(per_iter_ns, run(small))`.
 fn native_lane(cfile: &Path, small: i64, large: i64) -> Option<(f64, i64)> {
-    let exe = std::env::temp_dir().join(format!("confine_{}.exe", std::process::id()));
+    let exe = temp_path("native", "exe");
     let ok = Command::new("clang")
         .args(["-O2", "-march=native"])
         .arg(cfile)
@@ -164,7 +181,7 @@ fn temenc_lane(cfile: &Path, small: i64, large: i64) -> Option<(f64, i64)> {
 /// is the **scalar** kernels (bytes ≈ parity) and kernels whose ratio is stable across the flag (edn).
 /// Returns the module path.
 fn build_wasm(cfile: &Path, target: &str) -> Option<PathBuf> {
-    let wasm = std::env::temp_dir().join(format!("confine_{}.{target}.wasm", std::process::id()));
+    let wasm = temp_path(target, "wasm");
     let ok = Command::new("clang")
         .args([
             &format!("--target={target}"),
@@ -174,6 +191,7 @@ fn build_wasm(cfile: &Path, target: &str) -> Option<PathBuf> {
             "-nostdlib",
             "-Wl,--no-entry",
             "-Wl,--export=run",
+            "-Wl,--global-base=16384",
             "-Wl,--gc-sections",
         ])
         .arg(cfile)
@@ -184,6 +202,23 @@ fn build_wasm(cfile: &Path, target: &str) -> Option<PathBuf> {
         .map(|s| s.success())
         .unwrap_or(false);
     ok.then_some(wasm)
+}
+
+/// Transpile a prebuilt `wasm64` module through `temen-wasm` and JIT it on `temen-jit`. Exercises
+/// the full C → Wasm → Temen IR → Cranelift JIT path on the exact same wasm64 bytes as `wt/w64`.
+fn temenwasm_runner(wasm: &Path, small: i64) -> Option<(impl FnMut(i64) -> i64, i64)> {
+    let bytes = std::fs::read(wasm).ok()?;
+    let t = temen_wasm::transpile(&bytes).ok()?;
+    let entry = t.exports.iter().find(|(n, _)| n == "run")?.1;
+    let mut cm = temen_jit::compile(&t.module, entry).ok()?;
+    let mut runner = move |n: i64| -> i64 {
+        match cm.run(&[n], None, None).expect("temen-wasm run") {
+            (temen_jit::JitOutcome::Returned(v), _) => v[0],
+            (other, _) => panic!("temen-wasm did not return: {other:?}"),
+        }
+    };
+    let want = runner(small);
+    Some((runner, want))
 }
 
 /// Instantiate a prebuilt wasm module on Wasmtime (Cranelift, default Spectre mitigation on). Returns
@@ -237,7 +272,7 @@ fn v8_lane(run_mjs: &Path, wasm: &Path, small: i64, large: i64) -> Option<(f64, 
 /// flips the vectorizable-kernel gap to parity-or-faster than Wasmtime-w64 (matmul 1.42x→0.89x), at
 /// +0 escape-TCB (more `v128` ops are value-only; the verifier re-checks). See DESIGN.md D64.
 fn translate(cfile: &Path) -> Option<(temen_ir::Module, i64, u32)> {
-    let bc = std::env::temp_dir().join(format!("confine_{}.ll", std::process::id()));
+    let bc = temp_path("llvm", "ll");
     let ok = Command::new("clang")
         .args([
             "-O2",
@@ -276,6 +311,7 @@ struct Row {
     native: Option<f64>,
     temenjit: Option<f64>,
     temenc: Option<f64>,
+    tw_64: Option<f64>,
     v8_32: Option<f64>,
     v8_64: Option<f64>,
     wt_32: Option<f64>,
@@ -294,6 +330,10 @@ fn main() {
         .iter()
         .position(|a| a == "--check")
         .map(|i| args[i + 1].clone());
+    let only: Option<Vec<String>> = args
+        .iter()
+        .position(|a| a == "--only")
+        .map(|i| args[i + 1].split(',').map(|s| s.to_string()).collect());
     let tol: f64 = args
         .iter()
         .position(|a| a == "--tol")
@@ -314,11 +354,12 @@ fn main() {
 
     if !quiet {
         println!(
-            "{:<10} {:>11} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9}   correctness",
+            "{:<18} {:>11} {:>9} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10}   correctness",
             "kernel",
             "native(ns)",
             "temen-jit",
             "temen-bc",
+            "tw/w64",
             "v8/w32",
             "v8/w64",
             "wt/w32",
@@ -327,6 +368,11 @@ fn main() {
         );
     }
     for &(name, small, large) in KERNELS {
+        if let Some(ref filter) = only {
+            if !filter.iter().any(|f| f == name) {
+                continue;
+            }
+        }
         let cfile = dir.join(format!("{name}.c"));
         // Build/compile every artifact first (nothing timed yet). The temen-jit lane is mandatory (the
         // whole point); everything else is best-effort.
@@ -337,6 +383,7 @@ fn main() {
         let wasm32 = build_wasm(&cfile, "wasm32");
         let wasm64 = build_wasm(&cfile, "wasm64");
         let wt64 = wasm64.as_deref().and_then(|w| wt_runner(w, true, small));
+        let tw64 = wasm64.as_deref().and_then(|w| temenwasm_runner(w, small));
 
         // Headline timing block: temen-jit and wt/w64 **back-to-back**, so the tracked `temen÷wt64` ratio
         // is measured under one consistent machine state (not straddling the slow native/interp/v8
@@ -346,6 +393,7 @@ fn main() {
         let temen_over_wt64 = wt_64.map(|(ns, _)| temen_ns / ns);
 
         // Informational lanes (timed after the headline; native subprocess + interp are slow).
+        let tw_64 = tw64.map(|(mut r, c)| (per_iter(small, large, REPS, &mut r), c));
         let native = native_lane(&cfile, small, large);
         let native_chk = native.map(|(_, c)| c);
         let temenc = temenc_lane(&cfile, small, large);
@@ -386,6 +434,7 @@ fn main() {
         };
         chk("temen-jit", Some(temen_want));
         chk("temen-bc", temenc.map(|(_, c)| c));
+        chk("tw/w64", tw_64.map(|(_, c)| c));
         chk("v8/w64", v8_64.map(|(_, c)| c));
         chk("wt/w64", wt_64.map(|(_, c)| c));
         assert!(
@@ -399,6 +448,7 @@ fn main() {
             native: native.map(|(ns, _)| ns),
             temenjit: Some(temen_ns),
             temenc: temenc.map(|(ns, _)| ns),
+            tw_64: tw_64.map(|(ns, _)| ns),
             v8_32: v8_32.map(|(ns, _)| ns),
             v8_64: v8_64.map(|(ns, _)| ns),
             wt_32: wt_32.map(|(ns, _)| ns),
@@ -416,10 +466,11 @@ fn main() {
                 .temen_over_wt64
                 .map_or("—".to_string(), |r| format!("{r:.3}x"));
             println!(
-                "{:<10} {nat:>11} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {hl:>9}   OK",
+                "{:<18} {nat:>11} {:>9} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {hl:>10}   OK",
                 row.name,
                 rel(row.temenjit),
                 rel(row.temenc),
+                rel(row.tw_64),
                 rel(row.v8_32),
                 rel(row.v8_64),
                 rel(row.wt_32),
@@ -430,12 +481,12 @@ fn main() {
     }
 
     if csv {
-        // kernel,native_ns,temenjit_ns,temenc_ns,v8w32_ns,v8w64_ns,wtw32_ns,wtw64_ns,temen_over_wt64
+        // kernel,native_ns,temenjit_ns,temenc_ns,v8w32_ns,v8w64_ns,wtw32_ns,wtw64_ns,temen_over_wt64,tww64_ns
         let f = |x: Option<f64>| x.map_or("".to_string(), |v| format!("{v:.4}"));
-        println!("kernel,native,temenjit,temenc,v8w32,v8w64,wtw32,wtw64,temen_over_wt64");
+        println!("kernel,native,temenjit,temenc,v8w32,v8w64,wtw32,wtw64,temen_over_wt64,tww64");
         for r in &rows {
             println!(
-                "{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{}",
                 r.name,
                 f(r.native),
                 f(r.temenjit),
@@ -445,6 +496,7 @@ fn main() {
                 f(r.wt_32),
                 f(r.wt_64),
                 f(r.temen_over_wt64),
+                f(r.tw_64),
             );
         }
     }
@@ -481,7 +533,7 @@ fn main() {
                 "ok"
             };
             eprintln!(
-                "{kn:<10} baseline {bratio:.3}x  now {now:.3}x  ({:+.1}%) {flag}",
+                "{kn:<18} baseline {bratio:.3}x  now {now:.3}x  ({:+.1}%) {flag}",
                 grew * 100.0
             );
         }
@@ -491,6 +543,110 @@ fn main() {
                 tol * 100.0
             );
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify all 4 real libsodium C crypto kernels (#3541) compile end-to-end through
+    /// `clang -> temen-llvm -> temen-jit` and `temen-bc` (plus `temen-wasm` & Wasmtime when
+    /// `wasm-ld` is installed), match native C bit-for-bit, and reproduce known RFC test vectors
+    /// on iteration 1 (`chacha20_poly1305` RFC 8439, `x25519` RFC 7748 §5.2, `blake2b` RFC 7693).
+    #[test]
+    fn libsodium_kernels_end_to_end_parity_and_rfc_vectors() {
+        let have_clang = Command::new("clang")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !have_clang {
+            eprintln!("skipping libsodium_kernels_end_to_end_parity_and_rfc_vectors: no clang");
+            return;
+        }
+
+        // (kernel, small_n, expected run(1) from independent RFC implementation)
+        let cases: &[(&str, i64, Option<i64>)] = &[
+            ("chacha20_poly1305", 3, Some(5_819_442_799_565_936_001)),
+            ("x25519", 2, Some(2_489_289_850_949_594_791)),
+            ("blake2b", 3, Some(8_154_795_478_183_683_489)),
+            ("argon2_fill", 3, None),
+        ];
+
+        let dir = kernels_dir();
+        for &(name, small, rfc_iter1) in cases {
+            let cfile = dir.join(format!("{name}.c"));
+            let (_, native_chk) = native_lane(&cfile, small, small + 1)
+                .unwrap_or_else(|| panic!("{name}: native clang lane failed"));
+            let bc = temp_path(name, "ll");
+            let ok = Command::new("clang")
+                .args([
+                    "-O2",
+                    "-march=x86-64-v3",
+                    "-mprefer-vector-width=128",
+                    "-emit-llvm",
+                    "-S",
+                ])
+                .arg(&cfile)
+                .arg("-o")
+                .arg(&bc)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            assert!(ok, "{name}: clang -emit-llvm failed");
+            let tr = temen_llvm::translate_ll_path(&bc)
+                .unwrap_or_else(|e| panic!("{name}: temen_llvm::translate_ll_path failed: {e:?}"));
+            let _ = std::fs::remove_file(&bc);
+            let entry = tr
+                .exports
+                .iter()
+                .find(|(n, _)| n == "run")
+                .unwrap_or_else(|| panic!("{name}: missing run export"))
+                .1;
+            let mut cm = temen_jit::compile(&tr.module, entry)
+                .unwrap_or_else(|e| panic!("{name}: temen_jit::compile failed: {e:?}"));
+            let sp = tr.entry_sp as i64;
+            let mut jit_run = move |n: i64| -> i64 {
+                match cm.run(&[sp, n], None, None).expect("temen-jit run") {
+                    (temen_jit::JitOutcome::Returned(v), _) => v[0],
+                    (other, _) => panic!("temen-jit did not return: {other:?}"),
+                }
+            };
+            let jit_chk = jit_run(small);
+            assert_eq!(
+                jit_chk, native_chk,
+                "{name}: temen-jit run({small}) mismatch vs native"
+            );
+
+            let iter1_jit = jit_run(1);
+            if let Some(want_rfc) = rfc_iter1 {
+                assert_eq!(
+                    iter1_jit, want_rfc,
+                    "{name}: run(1) diverged from RFC reference vector"
+                );
+            }
+
+            // Bytecode interpreter parity on run(1).
+            let eng = compile_bytecode(&tr.module).expect("bytecode compile");
+            let out = run(eng, entry, &[sp, 1], RunConfig::default());
+            let bc_chk = match temen_runtime::exit_values(&out.exit) {
+                Some(&[v]) => v,
+                other => panic!("{name}: bytecode did not return i64: {other:?}"),
+            };
+            assert_eq!(bc_chk, iter1_jit, "{name}: temen-bc run(1) mismatch");
+
+            // If wasm-ld is installed, verify C -> wasm64 -> temen-wasm -> temen-jit and Wasmtime.
+            if let Some(wasm64) = build_wasm(&cfile, "wasm64") {
+                let (_, wt_chk) = wt_runner(&wasm64, true, small)
+                    .unwrap_or_else(|| panic!("{name}: wt/w64 lane failed"));
+                assert_eq!(wt_chk, native_chk, "{name}: wt/w64 run({small}) mismatch");
+                let (_, tw_chk) = temenwasm_runner(&wasm64, small)
+                    .unwrap_or_else(|| panic!("{name}: tw/w64 (temen-wasm) lane failed"));
+                assert_eq!(tw_chk, native_chk, "{name}: tw/w64 run({small}) mismatch");
+                let _ = std::fs::remove_file(&wasm64);
+            }
         }
     }
 }

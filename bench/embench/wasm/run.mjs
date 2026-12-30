@@ -27,7 +27,7 @@ const run = new WebAssembly.Instance(mod, {}).exports.run;
 let wide = false;
 try { run(0); } catch { wide = true; }
 const arg = (n) => (wide ? BigInt(n) : n);
-const num = (r) => Number(r); // BigInt or Number -> Number for printing
+const fmt = (r) => String(r); // exact decimal for both BigInt (wasm64) and Number (wasm32)
 
 const REPS = 10;
 const best = (n) => {
@@ -44,4 +44,4 @@ const best = (n) => {
 
 const perIter = (best(large) - best(small)) / (large - small);
 console.log(perIter.toFixed(6));
-console.log(num(run(arg(vn))));
+console.log(fmt(run(arg(vn))));
