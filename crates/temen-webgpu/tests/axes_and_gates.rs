@@ -976,3 +976,220 @@ block 0 () {{
         );
     }
 }
+
+/// `#2838`: `op::WAIT(buffer)` parks the calling guest context until the GPU readback map completes,
+/// allowing a single non-polling `op::READ` (no `-EAGAIN` spin loop) across Bytecode Cooperative,
+/// Bytecode Parallel, and Cranelift Parallel, and returns `-ENOENT` / `-EINVAL` on invalid waits.
+#[test]
+fn webgpu_op_wait_parks_without_eagain_polling_2838() {
+    common::require_adapter();
+
+    let stream = sample_compute_stream();
+    let tid = temen_ir::cap_id::GUEST_IMPL_BASE;
+    let self_tid = u32::MAX;
+    let stream_len = stream.len();
+    let mut m = parse_verified(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  vnp = i64.const 32760
+  vnl = i64.const 6
+  vh = call.cap {self_tid} 2 (i64, i64) -> (i32) vh0 (vnp, vnl)
+
+  ; Negative buffer id -> -EINVAL
+  vneg = i64.const -1
+  vr_neg = call.cap {tid} {wt} (i64) -> (i64) vh (vneg)
+  veinval = i64.const {einval}
+  vbad_neg = i64.ne vr_neg veinval
+  br_if vbad_neg 1 () 2 (vh)
+}}
+block 1 () {{
+  vf = i64.const -901
+  return vf
+}}
+block 2 (vh: i32) {{
+  ; Nonexistent readback -> -ENOENT
+  vnone = i64.const 999
+  vr_none = call.cap {tid} {wt} (i64) -> (i64) vh (vnone)
+  venoent = i64.const {enoent}
+  vbad_none = i64.ne vr_none venoent
+  br_if vbad_none 3 () 4 (vh)
+}}
+block 3 () {{
+  vf = i64.const -902
+  return vf
+}}
+block 4 (vh: i32) {{
+  vp = i64.const 32768
+  vlen = i64.const {stream_len}
+  vrc = call.cap {tid} {sub} (i64, i64) -> (i64) vh (vp, vlen)
+  vz = i64.const 0
+  vbad_sub = i64.ne vrc vz
+  br_if vbad_sub 5 () 6 (vh)
+}}
+block 5 () {{
+  vf = i64.const -903
+  return vf
+}}
+block 6 (vh: i32) {{
+  ; Park until buffer 1 readback arrives, then issue a SINGLE op::READ (no -EAGAIN loop!).
+  vbid = i64.const 1
+  vw = call.cap {tid} {wt} (i64) -> (i64) vh (vbid)
+  vz = i64.const 0
+  vbad_w = i64.ne vw vz
+  br_if vbad_w 7 () 8 (vh)
+}}
+block 7 () {{
+  vf = i64.const -904
+  return vf
+}}
+block 8 (vh: i32) {{
+  vbid = i64.const 1
+  vout = i64.const 40960
+  volen = i64.const 16
+  vn = call.cap {tid} {rd} (i64, i64, i64) -> (i64) vh (vbid, vout, volen)
+  v16 = i64.const 16
+  vbad_r = i64.ne vn v16
+  br_if vbad_r 9 () 10 ()
+}}
+block 9 () {{
+  vf = i64.const -905
+  return vf
+}}
+block 10 () {{
+  vp0 = i64.const 40960
+  vp1 = i64.const 40964
+  vp2 = i64.const 40968
+  vp3 = i64.const 40972
+  w0 = i32.load vp0
+  w1 = i32.load vp1
+  w2 = i32.load vp2
+  w3 = i32.load vp3
+  s01 = i32.add w0 w1
+  s23 = i32.add w2 w3
+  s = i32.add s01 s23
+  s64 = i64.extend_i32_u s
+  return s64
+}}
+}}
+"#,
+        sub = op::SUBMIT,
+        rd = op::READ,
+        wt = op::WAIT,
+        einval = errno::EINVAL,
+        enoent = errno::ENOENT,
+    ));
+    m.data.push(temen_ir::Data {
+        readonly: false,
+        offset: 32760,
+        bytes: b"webgpu".to_vec(),
+    });
+    m.data.push(temen_ir::Data {
+        readonly: false,
+        offset: 32768,
+        bytes: stream,
+    });
+    temen_verify::verify_module(&m).expect("verify op::WAIT guest");
+
+    let hub = WebGpuHub::new();
+    for (label, mode, eng) in all_engines(&m) {
+        let out = run(eng, 0, &[], webgpu_run_config(mode, &hub));
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![204]),
+            "op::WAIT single-shot readback on {label}"
+        );
+    }
+}
+
+/// `#2838`: a §12 guest fiber calling `op::WAIT(buffer)` parks cleanly across the GPU readback
+/// without spinning, then completes a single `op::READ` on Bytecode Cooperative, Bytecode Parallel,
+/// and Cranelift Parallel.
+#[test]
+fn webgpu_op_wait_parks_guest_fiber_2838() {
+    common::require_adapter();
+
+    let stream = sample_compute_stream();
+    let tid = temen_ir::cap_id::GUEST_IMPL_BASE;
+    let self_tid = u32::MAX;
+    let stream_len = stream.len();
+    let mut m = parse_verified(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vfn = ref.func 1
+  vstk = i64.const 4096
+  vf = cont.new vfn vstk
+  varg = i64.const 0
+  vtag, vval = cont.resume vf varg
+  return vval
+}}
+}}
+func (i64, i64) -> (i64) {{
+block 0 (va: i64, vb: i64) {{
+  vh0 = i32.const 0
+  vnp = i64.const 32760
+  vnl = i64.const 6
+  vh = call.cap {self_tid} 2 (i64, i64) -> (i32) vh0 (vnp, vnl)
+  vp = i64.const 32768
+  vlen = i64.const {stream_len}
+  vrc = call.cap {tid} {sub} (i64, i64) -> (i64) vh (vp, vlen)
+  vbid = i64.const 1
+  vw = call.cap {tid} {wt} (i64) -> (i64) vh (vbid)
+  vout = i64.const 40960
+  volen = i64.const 16
+  vn = call.cap {tid} {rd} (i64, i64, i64) -> (i64) vh (vbid, vout, volen)
+  v16 = i64.const 16
+  vbad = i64.ne vn v16
+  br_if vbad 1 () 2 ()
+}}
+block 1 () {{
+  vfail = i64.const -998
+  return vfail
+}}
+block 2 () {{
+  vp0 = i64.const 40960
+  vp1 = i64.const 40964
+  vp2 = i64.const 40968
+  vp3 = i64.const 40972
+  w0 = i32.load vp0
+  w1 = i32.load vp1
+  w2 = i32.load vp2
+  w3 = i32.load vp3
+  s01 = i32.add w0 w1
+  s23 = i32.add w2 w3
+  s = i32.add s01 s23
+  s64 = i64.extend_i32_u s
+  return s64
+}}
+}}
+"#,
+        sub = op::SUBMIT,
+        rd = op::READ,
+        wt = op::WAIT,
+    ));
+    m.data.push(temen_ir::Data {
+        readonly: false,
+        offset: 32760,
+        bytes: b"webgpu".to_vec(),
+    });
+    m.data.push(temen_ir::Data {
+        readonly: false,
+        offset: 32768,
+        bytes: stream,
+    });
+    temen_verify::verify_module(&m).expect("verify fiber op::WAIT guest");
+
+    let hub = WebGpuHub::new();
+    for (label, mode, eng) in all_engines(&m) {
+        let out = run(eng, 0, &[], webgpu_run_config(mode, &hub));
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![204]),
+            "fiber op::WAIT on {label}"
+        );
+    }
+}

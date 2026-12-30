@@ -50,6 +50,18 @@ impl Js {
             session: NEXT.fetch_add(1, Ordering::Relaxed),
         }
     }
+
+    /// This session's unique id in `web/webgpu.js` (`#2838`).
+    pub fn session_id(&self) -> u32 {
+        self.session
+    }
+
+    /// Non-consuming status probe for `buffer`'s readback: `>= 0` (byte length) if ready,
+    /// `-11` (`-EAGAIN`) if still in flight, `-2` (`-ENOENT`) if none is pending (`#2838`).
+    pub fn readback_status(&self, buffer: Id) -> i64 {
+        // SAFETY: a null destination with capacity 0 copies nothing and does not release the readback.
+        unsafe { webgpu_read(self.session, buffer, core::ptr::null_mut(), 0) }
+    }
 }
 
 impl Drop for Js {

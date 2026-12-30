@@ -1037,6 +1037,21 @@ impl BytecodeMem {
         self.map_version.fetch_add(1, Ordering::Release);
     }
 
+    /// §2.2 / #2489: re-enable demand paging on a thawed child window after `PageImage` restore,
+    /// preserving already-supplied `Ro`/`Rw` pages while keeping unsupplied `PageProt::None` pages
+    /// faulting into the re-linked pager.
+    pub fn restore_demand_paging(&self, demand_limit: u64) -> bool {
+        if demand_limit == 0 || demand_limit > self.mapped() {
+            return false;
+        }
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.all_rw_above_guard = false;
+        self.demand_limit.store(demand_limit, Ordering::Release);
+        self.sync_live_pagestate_all(&st);
+        self.map_version.fetch_add(1, Ordering::Release);
+        true
+    }
+
     /// Declared window byte limit for §2.2 demand paging (`0` when not demand-paged).
     #[inline]
     pub fn demand_limit(&self) -> u64 {

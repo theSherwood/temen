@@ -2140,3 +2140,166 @@ fn dap_stack_trace_returns_the_requested_window() {
         assert_eq!(n.as_deref(), Some("7"), "{engine:?}: frame 7's n");
     }
 }
+
+/// `#2921`: malformed/overflowing numeric ids (`1e300`, `-1e300`, `NaN`, fractions, `i64::MAX`)
+/// fail cleanly instead of panicking on arithmetic overflow in debug builds.
+#[test]
+fn overflowing_f64_ids_fail_cleanly() {
+    let mut s = DapServer::new();
+    s.handle(&req(1, "initialize", Json::obj(vec![])));
+    let launch = s.handle(&req(
+        2,
+        "launch",
+        Json::obj(vec![
+            (
+                "programText",
+                Json::s("func () -> (i64) { block 0 () { v0 = i64.const 1\n return v0 } }"),
+            ),
+            ("stopOnEntry", Json::Bool(true)),
+        ]),
+    ));
+    assert_eq!(response(&launch).get("success"), Some(&Json::Bool(true)));
+    s.handle(&req(3, "configurationDone", Json::obj(vec![])));
+
+    for bad in [
+        Json::Num(1e300),
+        Json::Num(-1e300),
+        Json::Num(f64::NAN),
+        Json::Num(1.5),
+        Json::Num(9_223_372_036_854_775_808.0),
+    ] {
+        let out = s.handle(&req(4, "scopes", Json::obj(vec![("frameId", bad.clone())])));
+        assert_eq!(
+            response(&out).get("success"),
+            Some(&Json::Bool(false)),
+            "scopes with bad frameId {bad:?} must fail cleanly"
+        );
+        let out = s.handle(&req(
+            5,
+            "forceSwitch",
+            Json::obj(vec![("threadId", bad.clone())]),
+        ));
+        assert_eq!(
+            response(&out).get("success"),
+            Some(&Json::Bool(false)),
+            "forceSwitch with bad threadId {bad:?} must fail cleanly"
+        );
+        let out = s.handle(&req(
+            6,
+            "variables",
+            Json::obj(vec![("variablesReference", bad.clone())]),
+        ));
+        assert_eq!(
+            response(&out).get("success"),
+            Some(&Json::Bool(false)),
+            "variables with bad variablesReference {bad:?} must fail cleanly"
+        );
+        let out = s.handle(&req(
+            7,
+            "evaluate",
+            Json::obj(vec![("expression", Json::s("1")), ("frameId", bad.clone())]),
+        ));
+        assert_eq!(
+            response(&out).get("success"),
+            Some(&Json::Bool(false)),
+            "evaluate with bad frameId {bad:?} must fail cleanly"
+        );
+    }
+}
+
+/// `#2921`: a failed `launch { stopOnEntry: true }` must not leave config behind or allow a
+/// subsequent `configurationDone` to succeed with a bogus `stopped` event.
+#[test]
+fn failed_launch_does_not_leak_config_to_configuration_done() {
+    let mut s = DapServer::new();
+    s.handle(&req(1, "initialize", Json::obj(vec![])));
+    let launch = s.handle(&req(
+        2,
+        "launch",
+        Json::obj(vec![
+            ("program", Json::s("/nonexistent/temen_dap_2921.temen")),
+            ("stopOnEntry", Json::Bool(true)),
+        ]),
+    ));
+    assert_eq!(response(&launch).get("success"), Some(&Json::Bool(false)));
+
+    let cfg = s.handle(&req(3, "configurationDone", Json::obj(vec![])));
+    assert_eq!(response(&cfg).get("success"), Some(&Json::Bool(false)));
+    assert!(
+        event(&cfg, "stopped").is_none(),
+        "failed launch must not produce a stopped event on configurationDone"
+    );
+}
+
+/// `#2921`: `configurationDone` is idempotent — a second call returns success with zero events
+/// rather than emitting a duplicate entry stop or resuming execution.
+#[test]
+fn configuration_done_is_idempotent() {
+    let mut s = DapServer::new();
+    s.handle(&req(1, "initialize", Json::obj(vec![])));
+    let launch = s.handle(&req(
+        2,
+        "launch",
+        Json::obj(vec![
+            (
+                "programText",
+                Json::s("func () -> (i64) { block 0 () { v0 = i64.const 7\n return v0 } }"),
+            ),
+            ("stopOnEntry", Json::Bool(true)),
+        ]),
+    ));
+    assert_eq!(response(&launch).get("success"), Some(&Json::Bool(true)));
+
+    let first = s.handle(&req(3, "configurationDone", Json::obj(vec![])));
+    assert_eq!(response(&first).get("success"), Some(&Json::Bool(true)));
+    assert!(event(&first, "stopped").is_some());
+
+    let second = s.handle(&req(4, "configurationDone", Json::obj(vec![])));
+    assert_eq!(response(&second).get("success"), Some(&Json::Bool(true)));
+    assert_eq!(
+        second.len(),
+        1,
+        "repeat configurationDone must emit zero events: {second:?}"
+    );
+    assert!(!s.is_terminated());
+}
+
+/// `#2921`: finishing a session sets `is_terminated()`, and relaunching on the same `DapServer`
+/// starts a fresh un-terminated session (`is_terminated() == false`).
+#[test]
+fn relaunch_after_finish_resets_is_terminated() {
+    let prog = "func () -> (i64) { block 0 () { v0 = i64.const 42\n return v0 } }";
+    let mut s = DapServer::new();
+    s.handle(&req(1, "initialize", Json::obj(vec![])));
+    let l1 = s.handle(&req(
+        2,
+        "launch",
+        Json::obj(vec![("programText", Json::s(prog))]),
+    ));
+    assert_eq!(response(&l1).get("success"), Some(&Json::Bool(true)));
+    let c1 = s.handle(&req(3, "configurationDone", Json::obj(vec![])));
+    assert!(event(&c1, "terminated").is_some());
+    assert!(s.is_terminated());
+
+    let l2 = s.handle(&req(
+        4,
+        "launch",
+        Json::obj(vec![
+            ("programText", Json::s(prog)),
+            ("stopOnEntry", Json::Bool(true)),
+        ]),
+    ));
+    assert_eq!(response(&l2).get("success"), Some(&Json::Bool(true)));
+    assert!(
+        !s.is_terminated(),
+        "relaunch must reset per-session terminated state"
+    );
+
+    let c2 = s.handle(&req(5, "configurationDone", Json::obj(vec![])));
+    assert!(event(&c2, "stopped").is_some());
+    assert!(!s.is_terminated());
+
+    let cont = s.handle(&req(6, "continue", Json::obj(vec![])));
+    assert!(event(&cont, "terminated").is_some());
+    assert!(s.is_terminated());
+}

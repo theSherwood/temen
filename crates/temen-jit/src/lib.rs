@@ -950,6 +950,13 @@ mod leaf {
             *self.trap_bt.lock().unwrap_or_else(|e| e.into_inner()) = frames;
         }
 
+        fn record_trap_fiber(&self, fiber: i64) {
+            let mut tf = self.trap_fiber.lock().unwrap_or_else(|e| e.into_inner());
+            if tf.is_none() {
+                *tf = Some(fiber);
+            }
+        }
+
         fn on_fuel_refill(&self, _fuel: &mut FuelCell) -> Result<(), Trap> {
             Err(Trap::OutOfFuel)
         }
@@ -1024,7 +1031,7 @@ mod leaf {
                 return Err(Trap::FiberFault);
             };
             let slot_idx = ((func_idx as u64) & compiled.fn_table_mask) as u32;
-            let kfiber = KernelFiber::try_new(
+            let mut kfiber = KernelFiber::try_new(
                 Arc::clone(compiled),
                 slot_idx,
                 arg0,
@@ -1036,7 +1043,6 @@ mod leaf {
             let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
             let (idx, gen) = if let Some(idx) = fibers.free_slots.pop() {
                 let entry = &mut fibers.entries[idx];
-                entry.state = LeafFiberSlot::Ready(kfiber);
                 (idx, entry.gen)
             } else {
                 if fibers.entries.len() >= MAX_LEAF_FIBERS {
@@ -1045,11 +1051,17 @@ mod leaf {
                 let idx = fibers.entries.len();
                 fibers.entries.push(LeafFiberEntry {
                     gen: 0,
-                    state: LeafFiberSlot::Ready(kfiber),
+                    state: LeafFiberSlot::Finished,
                 });
                 (idx, 0)
             };
-            Ok((((gen & LEAF_FIBER_GEN_MASK) << LEAF_FIBER_GEN_SHIFT) | (idx as u64)) as i64)
+            let handle =
+                (((gen & LEAF_FIBER_GEN_MASK) << LEAF_FIBER_GEN_SHIFT) | (idx as u64)) as i64;
+            if let Some(ref mut f) = kfiber {
+                f.set_guest_handle(handle);
+            }
+            fibers.entries[idx].state = LeafFiberSlot::Ready(kfiber);
+            Ok(handle)
         }
 
         fn fiber_resume(

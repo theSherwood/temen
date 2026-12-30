@@ -25,6 +25,7 @@ enum {
   GPU_OP_EXPORT_TEXTURE = 4,
   GPU_OP_IMPORT_TEXTURE = 5,
   GPU_OP_REVOKE_TEXTURE = 6,
+  GPU_OP_WAIT = 7,
 };
 enum { GPU_TEX_OP_INFO = 0, GPU_TEX_OP_STAGE = 1, GPU_TEX_OP_CLOSE = 2 };
 
@@ -446,13 +447,17 @@ static long gpu_read(unsigned buffer, void *dst, long len) {
   return __vm_host_call(gpu_cap(), GPU_OP_READ, buffer, (long)dst, len, 0);
 }
 
-/* For a guest that may wait where it runs: asks until the readback arrives. (A reactor in a page
- * asks on its next tick instead; #2838 makes the wait a park.) */
+/* Parks the caller (§12) until the readback of `buffer` arrives (#2838): 0 when ready,
+ * GPU_ENOENT with none asked for (or failed). */
+static long gpu_wait(unsigned buffer) {
+  return __vm_host_call(gpu_cap(), GPU_OP_WAIT, buffer, 0, 0, 0);
+}
+
+/* Parks until the readback arrives, then copies up to `len` bytes to `dst` (#2838). */
 static long gpu_read_wait(unsigned buffer, void *dst, long len) {
-  long r;
-  while ((r = gpu_read(buffer, dst, len)) == GPU_EAGAIN) {
-  }
-  return r;
+  long w = gpu_wait(buffer);
+  if (w < 0) return w;
+  return gpu_read(buffer, dst, len);
 }
 
 /* The first error since the last call, as text, NUL-terminated in `dst`: its length, or 0. */

@@ -1203,6 +1203,10 @@ pub trait KernelBridge: Send + Sync {
     /// info, §5 W3). Default no-op.
     fn record_trap_backtrace(&self, _frames: Vec<crate::JitFrameLoc>) {}
 
+    /// Record the trapping guest fiber handle when a trap originated inside a resumed fiber
+    /// (`#3161`). Not called for traps originating in the root or a thread outside any fiber.
+    fn record_trap_fiber(&self, _fiber: i64) {}
+
     /// Refill `fuel` from the domain's `BudgetTree` and charge 1 unit for the current safepoint.
     fn on_fuel_refill(&self, fuel: &mut FuelCell) -> Result<(), Trap>;
 
@@ -1882,6 +1886,32 @@ impl KernelMemory {
         }
         tbl.push(AtomicU8::new(temen_ir::PAGE_READ | temen_ir::PAGE_WRITE));
         self.demand_limit.store(initial_bytes, Ordering::Release);
+        let _ = self.access_table.set(tbl.into());
+        self.map_version.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// §2.2 / #2489: re-enable demand paging on a thawed child window after `PageImage` restore,
+    /// preserving every already-supplied `Ro`/`Rw` page while keeping unsupplied `PageProt::None`
+    /// pages faulting through `access_table` and hardware `PROT_NONE`.
+    pub fn restore_demand_paging(&self, demand_limit: u64) -> bool {
+        if demand_limit == 0 || demand_limit > self.mapped() {
+            return false;
+        }
+        let page = self.page_size();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let npages = demand_limit.div_ceil(page) as usize;
+        let mut tbl: Vec<AtomicU8> = Vec::with_capacity(npages + 1);
+        for pg in 0..npages {
+            let bits = match st.prots.prot_or_none(pg as u64) {
+                PageProt::None => 0,
+                PageProt::Ro => temen_ir::PAGE_READ,
+                PageProt::Rw => temen_ir::PAGE_READ | temen_ir::PAGE_WRITE,
+            };
+            tbl.push(AtomicU8::new(bits));
+        }
+        tbl.push(AtomicU8::new(temen_ir::PAGE_READ | temen_ir::PAGE_WRITE));
+        self.demand_limit.store(demand_limit, Ordering::Release);
         let _ = self.access_table.set(tbl.into());
         self.map_version.fetch_add(1, Ordering::AcqRel);
         true
@@ -4120,6 +4150,10 @@ impl CompiledKernelModule {
         holder.clamp_fuel(fuel, poll_pending);
         let saved_fiber_depth = active_fiber_depth();
         let saved_running_depth = running_kfiber_depth();
+        let saved_trap_fiber = mem::current_fiber();
+        if saved_fiber_depth == 0 {
+            let _ = mem::take_trap_frame();
+        }
         let entry_sp_anchor: usize = 0;
         let _entry_sp_guard = EntrySpGuard::enter((&entry_sp_anchor as *const usize) as usize);
         // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
@@ -4136,10 +4170,11 @@ impl CompiledKernelModule {
         };
         drop(_entry_sp_guard);
         // If a hardware `SIGSEGV`/VEH unwound across a nested `KernelFiber::resume_owned`, trim any
-        // orphaned thread-local active-fiber frames and drop the orphaned `KernelFiber`s (freeing
-        // their native stacks and releasing their `Arc<dyn KernelBridge>`).
+        // orphaned thread-local active-fiber frames, drop the orphaned `KernelFiber`s, and restore
+        // the trap-capture fiber TLS.
         truncate_active_fibers(saved_fiber_depth);
         truncate_running_kfibers(saved_running_depth);
+        let _ = mem::set_current_fiber(saved_trap_fiber);
         if faulted {
             let captured_frame = mem::take_trap_frame();
             // Fail-closed Invariant 3: hardware trap bypassed `emit_fuel_flush`; forfeit the
@@ -4148,27 +4183,35 @@ impl CompiledKernelModule {
                 fuel.remaining = 0;
             }
             holder.unbank_fuel(fuel);
-            if let Some((pc, rets, _)) = captured_frame {
+            if let Some((pc, rets, fiber)) = captured_frame {
                 let bt = self.trap_backtrace(pc, &rets);
                 if !bt.is_empty() {
                     holder.bridge.record_trap_backtrace(bt);
+                }
+                if fiber >= 0 {
+                    holder.bridge.record_trap_fiber(fiber);
                 }
             }
             return KernelRunOutcome::Trapped(Trap::MemoryFault);
         }
         holder.unbank_fuel(fuel);
         if vmctx.is_freeze() {
+            let _ = mem::take_trap_frame();
             return KernelRunOutcome::Frozen(holder.take_captured_frames());
         }
         if vmctx.is_host_unwind() {
+            let _ = mem::take_trap_frame();
             return KernelRunOutcome::HostUnwind;
         }
         if let Some(trap) = vmctx.take_trap() {
             let captured_frame = mem::take_trap_frame();
-            if let Some((pc, rets, _)) = captured_frame {
+            if let Some((pc, rets, fiber)) = captured_frame {
                 let bt = self.trap_backtrace(pc, &rets);
                 if !bt.is_empty() {
                     holder.bridge.record_trap_backtrace(bt);
+                }
+                if fiber >= 0 {
+                    holder.bridge.record_trap_fiber(fiber);
                 }
             }
             return KernelRunOutcome::Trapped(trap);
@@ -4778,6 +4821,7 @@ struct KernelFiberInner {
     _module: Option<Arc<CompiledKernelModule>>,
     _fn_table: Option<Arc<KernelFnTable>>,
     started: bool,
+    guest_handle: i64,
 }
 
 #[cfg(fiber_rt)]
@@ -4819,6 +4863,7 @@ impl KernelFiberInner {
             _module: None,
             _fn_table: None,
             started: false,
+            guest_handle: -1,
         }
     }
 }
@@ -4864,6 +4909,7 @@ unsafe fn release_fiber_inner(raw: *mut KernelFiberInner) {
     (*raw).serve_results.clear();
     (*raw).is_serve = false;
     (*raw).started = false;
+    (*raw).guest_handle = -1;
     (*raw).vmctx.domain_poll = core::ptr::null();
     (*raw).vmctx.fuel = core::ptr::null_mut();
     (*raw).vmctx.runtime_ctx = core::ptr::null_mut();
@@ -5201,6 +5247,16 @@ impl KernelFiber {
         Ok(KernelFiber { inner: raw })
     }
 
+    /// Bind the guest fiber handle (`>= 0`) for per-fiber trap attribution (`#3161`).
+    pub fn set_guest_handle(&mut self, handle: i64) {
+        if !self.inner.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive access while parked/unstarted.
+            unsafe {
+                (*self.inner).guest_handle = handle;
+            }
+        }
+    }
+
     /// Take the multi-result vector produced by a completed [`Self::try_new_serve`] fiber.
     pub fn take_serve_results(&mut self) -> Vec<i64> {
         if self.inner.is_null() {
@@ -5235,10 +5291,14 @@ impl KernelFiber {
         (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
 
         // Push onto the *resuming* OS thread's `ACTIVE_FIBERS` stack so migrated fibers always
-        // resolve their own `Yielder` on whichever Carrier runs their next slice (D57).
-        struct ActiveGuard;
+        // resolve their own `Yielder` on whichever Carrier runs their next slice (D57), and
+        // publish `guest_handle` into trap-capture TLS with stack discipline (#3161).
+        struct ActiveGuard {
+            prev_fiber: i64,
+        }
         impl Drop for ActiveGuard {
             fn drop(&mut self) {
+                let _ = mem::set_current_fiber(self.prev_fiber);
                 ACTIVE_FIBERS.with(|s| {
                     let _ = s.borrow_mut().pop();
                 });
@@ -5261,7 +5321,8 @@ impl KernelFiber {
                 caller_sp,
             });
         });
-        let _active_guard = ActiveGuard;
+        let prev_fiber = mem::set_current_fiber((*raw).guest_handle);
+        let _active_guard = ActiveGuard { prev_fiber };
 
         let st = fiber.resume(val as u64);
         drop(_active_guard);
@@ -5417,6 +5478,8 @@ impl KernelFiber {
     ) -> Result<KernelFiber, Trap> {
         Err(Trap::FiberFault)
     }
+
+    pub fn set_guest_handle(&mut self, _handle: i64) {}
 
     pub fn take_serve_results(&mut self) -> Vec<i64> {
         Vec::new()
@@ -11061,21 +11124,41 @@ fn emit_check_trap_inner(
     if cold_cont {
         b.set_cold_block(cont);
     }
-    if let (Some(fctx), Some(site)) = (lctx.freeze.as_ref(), site) {
+    let freeze_pair = lctx.freeze.as_ref().zip(site);
+    let cap_fn = lctx.thunks.trap_capture;
+    if freeze_pair.is_some() || cap_fn.is_some() {
         let on_trap = b.create_block();
         b.set_cold_block(on_trap);
         b.ins().brif(code, on_trap, &[], cont, &[]);
         b.switch_to_block(on_trap);
-        let is_freeze = b
-            .ins()
-            .icmp_imm(IntCC::Equal, code, temen_ir::trap_code::FREEZE);
-        let freeze_blk = b.create_block();
-        b.set_cold_block(freeze_blk);
-        b.ins()
-            .brif(is_freeze, freeze_blk, &[], lctx.unwind_blk, &[]);
-        b.switch_to_block(freeze_blk);
-        emit_freeze_stub(b, lctx, fctx, site);
-        b.ins().jump(lctx.unwind_blk, &[]);
+        if let Some((fctx, site)) = freeze_pair {
+            let is_freeze = b
+                .ins()
+                .icmp_imm(IntCC::Equal, code, temen_ir::trap_code::FREEZE);
+            let freeze_blk = b.create_block();
+            b.set_cold_block(freeze_blk);
+            let real_trap_blk = if cap_fn.is_some() {
+                let blk = b.create_block();
+                b.set_cold_block(blk);
+                blk
+            } else {
+                lctx.unwind_blk
+            };
+            b.ins().brif(is_freeze, freeze_blk, &[], real_trap_blk, &[]);
+            b.switch_to_block(freeze_blk);
+            emit_freeze_stub(b, lctx, fctx, site);
+            b.ins().jump(lctx.unwind_blk, &[]);
+            if let Some(cap_fn) = cap_fn {
+                b.switch_to_block(real_trap_blk);
+                let fp = b.ins().get_frame_pointer(I64);
+                b.ins().call(cap_fn, &[fp]);
+                b.ins().jump(lctx.unwind_blk, &[]);
+            }
+        } else if let Some(cap_fn) = cap_fn {
+            let fp = b.ins().get_frame_pointer(I64);
+            b.ins().call(cap_fn, &[fp]);
+            b.ins().jump(lctx.unwind_blk, &[]);
+        }
     } else {
         b.ins().brif(code, lctx.unwind_blk, &[], cont, &[]);
     }
