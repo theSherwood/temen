@@ -16,6 +16,7 @@ mod debug_dap_parity;
 mod delta_checkpoints;
 mod direct_handoff;
 mod durable_offers;
+mod instantiator_freeze_thaw;
 mod libtemen_alloc;
 mod libtemen_gc;
 mod pic_libraries;

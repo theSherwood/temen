@@ -64,8 +64,18 @@ pub(crate) fn world_key(w: &DomainWorld) -> WorldKey {
     (Arc::as_ptr(&w.runtime) as usize, w.domain.id)
 }
 
-/// Deterministic cut-wide index map produced by [`validate_durable_cut_with_internal_powerboxes`]
-/// and consumed by [`capture_domain_artifact`] (`#3373`, `#3375`).
+/// Options governing cut validation (`#3548`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CutValidateOptions {
+    /// When `true`, `SharedRegion`s held outside the snapshot cut (or with `outside_writers()`)
+    /// are recorded in [`CutPlan::revoked_region_ids`] instead of refusing the cut: their handles
+    /// thaw as spent (`-EBADF`) and their mapped VA pages serialize as `PageSnapState::Unmapped`.
+    /// (`self.svc_notify` on an external region still fails closed.)
+    pub revoke_external_regions: bool,
+}
+
+/// Deterministic cut-wide index map produced by [`validate_durable_cut_with_options`]
+/// and consumed by [`capture_domain_artifact`] (`#3373`, `#3375`, `#3548`).
 pub(crate) struct CutPlan {
     /// Deterministic cut-wide domain index map:
     /// - `0..active_count`: root + live detached children + fork twins in DFS pre-order;
@@ -74,6 +84,8 @@ pub(crate) struct CutPlan {
     /// Exclusive cut-internal passive domains `(world, policy)` in deterministic first-encounter
     /// order, matching `RuntimeArtifact::passive_domains`.
     pub passive_domains: Vec<(Arc<DomainWorld>, OfferPolicy)>,
+    /// Cut-external `SharedRegion` ids revoked at the cut boundary (`#3548`).
+    pub revoked_region_ids: HashSet<u64>,
     /// Compacted, topologically sorted budget snapshots (`0..K`, `#2391`).
     pub budget_snaps: Vec<BudgetNodeSnap>,
     /// Mapping from live generational [`BudgetId`]s to dense `0..K` snapshot IDs (`#2391`).
@@ -170,6 +182,85 @@ pub fn snapshot_budget_tree(budgets: &BudgetTree) -> Vec<BudgetNodeSnap> {
         .collect()
 }
 
+/// Re-root a captured child [`RuntimeArtifact`]'s `BudgetTree` so `root_budget` becomes node `0`
+/// (with `parent: None`) and only `root_budget`'s subtree is retained, remapping every
+/// `DurableHandleKind::Budget` and `DetachedChildSnap::budget_id` recursively (`#3548`,
+/// Invariants #3, #12, #13).
+pub(crate) fn reroot_artifact_budgets(art: &mut RuntimeArtifact, root_budget: BudgetId) {
+    let old_root = root_budget.0;
+    let by_id: HashMap<u32, &BudgetNodeSnap> = art.budgets.iter().map(|n| (n.id, n)).collect();
+    if !by_id.contains_key(&old_root) {
+        art.budgets.clear();
+        return;
+    }
+    let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    for n in &art.budgets {
+        if let Some(p) = n.parent {
+            children_of.entry(p).or_default().push(n.id);
+        }
+    }
+    for kids in children_of.values_mut() {
+        kids.sort_unstable();
+    }
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut new_nodes = Vec::new();
+    remap.insert(old_root, 0);
+    queue.push_back(old_root);
+    while let Some(old_id) = queue.pop_front() {
+        let new_id = remap[&old_id];
+        let src = by_id[&old_id];
+        let new_parent = if old_id == old_root {
+            None
+        } else {
+            src.parent.and_then(|p| remap.get(&p).copied())
+        };
+        let mut cloned = src.clone();
+        cloned.id = new_id;
+        cloned.parent = new_parent;
+        new_nodes.push(cloned);
+        if let Some(kids) = children_of.get(&old_id) {
+            for &kid in kids {
+                if let std::collections::hash_map::Entry::Vacant(e) = remap.entry(kid) {
+                    let next_id = new_nodes.len() as u32 + queue.len() as u32;
+                    e.insert(next_id);
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    art.budgets = new_nodes;
+
+    fn remap_art(a: &mut RuntimeArtifact, remap: &HashMap<u32, u32>) {
+        a.handles.retain_mut(|h| match &mut h.kind {
+            DurableHandleKind::Budget { budget_id } => {
+                if let Some(&new_id) = remap.get(budget_id) {
+                    *budget_id = new_id;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => true,
+        });
+        for ch in &mut a.detached_children {
+            if let Some(&new_id) = remap.get(&ch.budget_id) {
+                ch.budget_id = new_id;
+            }
+            if let Some(ref mut sub) = ch.artifact {
+                remap_art(sub, remap);
+            }
+        }
+        for tw in &mut a.twins {
+            remap_art(&mut tw.artifact, remap);
+        }
+        for pd in &mut a.passive_domains {
+            remap_art(&mut pd.artifact, remap);
+        }
+    }
+    remap_art(art, &remap);
+}
+
 pub fn restore_budget_tree(
     snaps: &[BudgetNodeSnap],
     host_limits: Limits,
@@ -217,6 +308,14 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
     world: &DomainWorld,
     extra_pbs: &[&crate::powerbox::Powerbox],
 ) -> Result<CutPlan, RuntimeSnapshotError> {
+    validate_durable_cut_with_options(world, extra_pbs, CutValidateOptions::default())
+}
+
+pub(crate) fn validate_durable_cut_with_options(
+    world: &DomainWorld,
+    extra_pbs: &[&crate::powerbox::Powerbox],
+    opts: CutValidateOptions,
+) -> Result<CutPlan, RuntimeSnapshotError> {
     // Pass 1: enumerate the exact DFS pre-order of live active domains in `Cut` (root = 0),
     // matching `DomainWorld::capture_world_artifact_with_frames` 1-to-1.
     let mut domain_indices: HashMap<WorldKey, u32> = HashMap::new();
@@ -243,6 +342,8 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
     collect_dfs(world, &mut visited, &mut domain_indices, &mut child_worlds);
 
     let mut regions: BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)> = BTreeMap::new();
+    let mut svc_notify_regions: HashSet<u64> = HashSet::new();
+    let mut unowned_backed_regions: HashSet<u64> = HashSet::new();
     let mut pipes: BTreeMap<u64, (Arc<crate::region::PipeState>, usize)> = BTreeMap::new();
     // Passive domains referenced by cut `LiveOffer` handles or `PendingPassiveCall`s:
     // keyed by `WorldKey` -> `(world, policy, cut_world_refs, all_handles_named)`.
@@ -261,6 +362,8 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
     let inspect_world = |w: &DomainWorld,
                          is_passive_inner: bool,
                          regs: &mut BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)>,
+                         svc_regs: &mut HashSet<u64>,
+                         unowned_backed: &mut HashSet<u64>,
                          pipe_map: &mut BTreeMap<u64, (Arc<crate::region::PipeState>, usize)>,
                          pw_map: &mut HashMap<
         WorldKey,
@@ -298,8 +401,10 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
             }
             // `w.svc_notify_post` and `w.serve` share the single `Arc<RegionPostNotifier>`
             // which owns one `Arc<RuntimeSharedRegion>`.
+            let rid = notifier.region.region_id();
+            svc_regs.insert(rid);
             let e = regs
-                .entry(notifier.region.region_id())
+                .entry(rid)
                 .or_insert_with(|| (Arc::clone(&notifier.region), 0));
             e.1 += 1;
         }
@@ -569,7 +674,7 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                     e.1 += 1;
                 }
                 CapKind::SharedRegion { region: r, .. } | CapKind::RegionPost { region: r, .. } => {
-                    if r.outside_writers() {
+                    if r.outside_writers() && !opts.revoke_external_regions {
                         return Err(RuntimeSnapshotError::NonDurable(
                             "SharedRegion has outside writers",
                         ));
@@ -588,6 +693,8 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 let npages = (run.len / page) as usize;
                 if let Some(e) = regs.get_mut(&run.region_id) {
                     e.1 += npages;
+                } else if opts.revoke_external_regions {
+                    unowned_backed.insert(run.region_id);
                 }
             }
         }
@@ -599,6 +706,8 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
         world,
         false,
         &mut regions,
+        &mut svc_notify_regions,
+        &mut unowned_backed_regions,
         &mut pipes,
         &mut passive_worlds,
         &mut passive_order,
@@ -609,6 +718,8 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
             ch,
             false,
             &mut regions,
+            &mut svc_notify_regions,
+            &mut unowned_backed_regions,
             &mut pipes,
             &mut passive_worlds,
             &mut passive_order,
@@ -687,6 +798,8 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 pw_world,
                 true,
                 &mut regions,
+                &mut svc_notify_regions,
+                &mut unowned_backed_regions,
                 &mut pipes,
                 &mut HashMap::new(),
                 &mut Vec::new(),
@@ -720,12 +833,23 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
     }
 
     // Pass 5: verify SharedRegion and Pipe cut-closure.
-    for (reg, cut_refs) in regions.values() {
+    let mut revoked_region_ids: HashSet<u64> = unowned_backed_regions;
+    for (&rid, (reg, cut_refs)) in &regions {
         // `+ 1` accounts for our own temporary `Arc` stored inside `regions`.
-        if Arc::strong_count(reg) > cut_refs + 1 {
-            return Err(RuntimeSnapshotError::NonDurable(
-                "SharedRegion held outside snapshot cut",
-            ));
+        let held_outside = Arc::strong_count(reg) > cut_refs + 1;
+        let ext_writers = reg.outside_writers();
+        if held_outside || ext_writers {
+            if opts.revoke_external_regions && !svc_notify_regions.contains(&rid) {
+                revoked_region_ids.insert(rid);
+            } else if ext_writers {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "SharedRegion has outside writers",
+                ));
+            } else {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "SharedRegion held outside snapshot cut",
+                ));
+            }
         }
     }
     for (pipe, cut_refs) in pipes.values() {
@@ -756,21 +880,26 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
     Ok(CutPlan {
         domain_indices,
         passive_domains,
+        revoked_region_ids,
         budget_snaps,
         budget_remap,
     })
 }
 
 /// Register all cut-internal [`RuntimeSharedRegion`]s referenced by `world` (either from prior
-/// `cut_regions`, live `SharedRegion`/`RegionPost` handles, or armed `svc_notify`) into the
-/// single cut-wide table.
+/// `cut_regions`, live `SharedRegion`/`RegionPost` handles, or armed `svc_notify`/`fiber_notify`)
+/// into the single cut-wide table, skipping any region ids in `revoked`.
 pub(crate) fn collect_world_regions(
     world: &DomainWorld,
     cut_regions: &mut Vec<RegionSnap>,
     region_id_to_idx: &mut BTreeMap<u64, u32>,
+    revoked: &HashSet<u64>,
 ) {
     let (prior_regions, _) = world.snapshot_cut_resources();
     for r in prior_regions {
+        if revoked.contains(&r.id) {
+            continue;
+        }
         region_id_to_idx.entry(r.id).or_insert_with(|| {
             let idx = cut_regions.len() as u32;
             cut_regions.push(r);
@@ -780,21 +909,26 @@ pub(crate) fn collect_world_regions(
     for post_slot in [&world.svc_notify_post, &world.fiber_notify_post] {
         if let Some(ref notifier) = *post_slot.lock().unwrap_or_else(|e| e.into_inner()) {
             let r = &notifier.region;
-            region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
-                let idx = cut_regions.len() as u32;
-                cut_regions.push(RegionSnap {
-                    id: r.region_id(),
-                    bytes: r.snapshot_bytes(),
-                    sealed_write: r.is_write_sealed(),
+            if !revoked.contains(&r.region_id()) {
+                region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
+                    let idx = cut_regions.len() as u32;
+                    cut_regions.push(RegionSnap {
+                        id: r.region_id(),
+                        bytes: r.snapshot_bytes(),
+                        sealed_write: r.is_write_sealed(),
+                    });
+                    idx
                 });
-                idx
-            });
+            }
         }
     }
     let pb = world.powerbox.lock_read();
     for (_, entry) in pb.caps.live() {
         match &entry.kind {
             CapKind::SharedRegion { region: r, .. } | CapKind::RegionPost { region: r, .. } => {
+                if revoked.contains(&r.region_id()) {
+                    continue;
+                }
                 region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
                     let idx = cut_regions.len() as u32;
                     cut_regions.push(RegionSnap {
@@ -826,7 +960,12 @@ pub(crate) fn capture_domain_artifact(
     cut_plan: &CutPlan,
     is_root: bool,
 ) -> RuntimeArtifact {
-    collect_world_regions(world, cut_regions, region_id_to_idx);
+    collect_world_regions(
+        world,
+        cut_regions,
+        region_id_to_idx,
+        &cut_plan.revoked_region_ids,
+    );
     let (_, mut pipes) = world.snapshot_cut_resources();
     let mut pipe_id_to_idx: BTreeMap<u64, u32> = BTreeMap::new();
     for (idx, p) in pipes.iter().enumerate() {
@@ -856,38 +995,47 @@ pub(crate) fn capture_domain_artifact(
                     region: r,
                     writable,
                 } => {
-                    let ridx = *region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
-                        let idx = cut_regions.len() as u32;
-                        cut_regions.push(RegionSnap {
-                            id: r.region_id(),
-                            bytes: r.snapshot_bytes(),
-                            sealed_write: r.is_write_sealed(),
+                    if cut_plan.revoked_region_ids.contains(&r.region_id()) {
+                        DurableHandleKind::Spent
+                    } else {
+                        let ridx = *region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
+                            let idx = cut_regions.len() as u32;
+                            cut_regions.push(RegionSnap {
+                                id: r.region_id(),
+                                bytes: r.snapshot_bytes(),
+                                sealed_write: r.is_write_sealed(),
+                            });
+                            idx
                         });
-                        idx
-                    });
-                    DurableHandleKind::SharedRegion {
-                        region_idx: ridx,
-                        writable: *writable,
+                        DurableHandleKind::SharedRegion {
+                            region_idx: ridx,
+                            writable: *writable,
+                        }
                     }
                 }
                 CapKind::RegionPost {
                     region, off, badge, ..
                 } => {
-                    let ridx = *region_id_to_idx
-                        .entry(region.region_id())
-                        .or_insert_with(|| {
-                            let idx = cut_regions.len() as u32;
-                            cut_regions.push(RegionSnap {
-                                id: region.region_id(),
-                                bytes: region.snapshot_bytes(),
-                                sealed_write: region.is_write_sealed(),
-                            });
-                            idx
-                        });
-                    DurableHandleKind::RegionPost {
-                        region_idx: ridx,
-                        off: *off,
-                        badge: *badge,
+                    if cut_plan.revoked_region_ids.contains(&region.region_id()) {
+                        DurableHandleKind::Spent
+                    } else {
+                        let ridx =
+                            *region_id_to_idx
+                                .entry(region.region_id())
+                                .or_insert_with(|| {
+                                    let idx = cut_regions.len() as u32;
+                                    cut_regions.push(RegionSnap {
+                                        id: region.region_id(),
+                                        bytes: region.snapshot_bytes(),
+                                        sealed_write: region.is_write_sealed(),
+                                    });
+                                    idx
+                                });
+                        DurableHandleKind::RegionPost {
+                            region_idx: ridx,
+                            off: *off,
+                            badge: *badge,
+                        }
                     }
                 }
                 CapKind::FreezeAuthority => DurableHandleKind::FreezeAuthority,
@@ -984,10 +1132,13 @@ pub(crate) fn capture_domain_artifact(
     };
 
     let mut backed = world.backed_mappings_snapshot();
+    let mut revoked_va_pages: Vec<(u64, u64)> = Vec::new();
     if let Some(mem) = world.guest_mem_arc() {
         let snap_page = PAGE as u64;
         for run in mem.backed_runs() {
-            if let Some(&ridx) = region_id_to_idx.get(&run.region_id) {
+            if cut_plan.revoked_region_ids.contains(&run.region_id) {
+                revoked_va_pages.push((run.win_start / snap_page, run.len / snap_page));
+            } else if let Some(&ridx) = region_id_to_idx.get(&run.region_id) {
                 backed.push(BackedMapping {
                     start_page: run.win_start / snap_page,
                     num_pages: run.len / snap_page,
@@ -1001,7 +1152,23 @@ pub(crate) fn capture_domain_artifact(
 
     let (mapped_bytes, pages, reserved_log2, va_reservations) = match world.guest_mem_arc() {
         Some(mem) => {
-            let (m, p) = snapshot_guest_mem(mem.as_ref(), &backed);
+            let (m, mut p) = snapshot_guest_mem(mem.as_ref(), &backed);
+            if !revoked_va_pages.is_empty() {
+                let mut page_map: BTreeMap<u64, PageSnap> =
+                    p.into_iter().map(|ps| (ps.page_idx, ps)).collect();
+                for (start_pg, num_pg) in revoked_va_pages {
+                    for pg in start_pg..start_pg.saturating_add(num_pg) {
+                        page_map.insert(
+                            pg,
+                            PageSnap {
+                                page_idx: pg,
+                                state: temen_snapshot::runtime::PageSnapState::Unmapped,
+                            },
+                        );
+                    }
+                }
+                p = page_map.into_values().collect();
+            }
             let res_log2 = mem.reserved_size().trailing_zeros() as u8;
             let res: Vec<temen_snapshot::runtime::VaReservationSnap> = mem
                 .va_reservations()

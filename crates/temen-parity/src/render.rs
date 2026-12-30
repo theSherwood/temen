@@ -174,6 +174,13 @@ fn op_signature(op: &crate::Op) -> String {
                         (crate::capcall::INSTANTIATOR, 6) => {
                             "(i32, i32, i32, i64, i64) -> i64".to_string()
                         }
+                        (crate::capcall::INSTANTIATOR, 7) => {
+                            "(i32, i32, i64, i64, i32, i64, i64) -> i64".to_string()
+                        }
+                        (crate::capcall::INSTANTIATOR, 8) => {
+                            "(i32, i64, i32, i64, i64) -> i32".to_string()
+                        }
+                        (crate::capcall::INSTANTIATOR, 9) => "(i32, i32, i32) -> i32".to_string(),
                         (t, o) if t == self_ty && o == crate::capcall::SVC_WAIT => {
                             "(i32, i64) -> i64".to_string()
                         }
@@ -318,6 +325,15 @@ fn op_summary(op: &crate::Op) -> &'static str {
                     }
                     (crate::capcall::INSTANTIATOR, 6) => {
                         "§14 dynamically grant capability to child"
+                    }
+                    (crate::capcall::INSTANTIATOR, 7) => {
+                        "§14 freeze or live-checkpoint child domain (FREEZE_AUTHORITY)"
+                    }
+                    (crate::capcall::INSTANTIATOR, 8) => {
+                        "§14 thaw snapshot artifact as isolated child domain (FREEZE_AUTHORITY)"
+                    }
+                    (crate::capcall::INSTANTIATOR, 9) => {
+                        "§14 pause or unpause child domain subtree (FREEZE_AUTHORITY)"
                     }
                     (t, o) if t == self_ty && o == crate::capcall::SVC_WAIT => {
                         "§3.6 wait for / poll incoming offer call (timeout=0 polls)"

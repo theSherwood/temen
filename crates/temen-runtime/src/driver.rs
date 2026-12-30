@@ -5,7 +5,7 @@
 //! identical semantics for threads, futexes, migratable guest fibers (`FIBER_PARKED` = 3),
 //! Carrier-owned fuel metering (Decision 30), and domain-wide termination (Invariant 6).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1155,10 +1155,62 @@ pub struct DomainWorld {
     /// Lock-free per-domain telemetry counters allocated only when `RunConfig::observe_domains` is
     /// enabled (`#3407`).
     pub(crate) observe_stats: Option<Arc<crate::observe::DomainStats>>,
+    /// Parent-initiated `Instantiator` op 7 (`freeze_child`) coordination state (`#3548`).
+    pub(crate) child_freeze: Mutex<ChildFreezeState>,
+    /// Condvar parked on by Parallel / Cranelift child carriers awaiting parent capture completion
+    /// during `Instantiator.freeze_child` (`#3548`).
+    pub(crate) child_freeze_cv: Condvar,
     /// §12a parked `ServeHandler` fibers owned by each serving Carrier (`CarrierId`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) parked_serve_handlers:
         Mutex<HashMap<CarrierId, Vec<crate::cranelift::ParkedServeHandler>>>,
+}
+
+/// Cached previous checkpoint state for incremental `FREEZE_FLAG_DELTA` (`TAG_DELTA_BASE`)
+/// captures via `Instantiator` op 7 (`#3548`).
+pub(crate) struct ChildCheckpointBase {
+    pub(crate) digest: [u8; 32],
+    pub(crate) chain_depth: u32,
+    pub(crate) mapped_bytes: u64,
+    pub(crate) pages: Vec<temen_snapshot::runtime::PageSnap>,
+}
+
+/// Coordination state for a parent-initiated `Instantiator` op 7 (`freeze_child`) on this child
+/// domain (`#3548`).
+pub(crate) struct ChildFreezeState {
+    pub(crate) waitable: WaitableId,
+    pub(crate) freeze_epoch: u64,
+    pub(crate) in_progress: bool,
+    pub(crate) quiesced: bool,
+    pub(crate) live_checkpoint: bool,
+    pub(crate) resume_after_wait: bool,
+    pub(crate) revoke_external_regions: bool,
+    pub(crate) was_paused: bool,
+    pub(crate) held_coop_entries: Vec<CoopEntry>,
+    pub(crate) pending_artifact: Option<Vec<u8>>,
+    pub(crate) pending_checkpoint_base: Option<ChildCheckpointBase>,
+    pub(crate) last_checkpoint: Option<ChildCheckpointBase>,
+    pub(crate) live_resume_root: Option<(temen_snapshot::runtime::ContextFramesSnap, i64)>,
+}
+
+impl ChildFreezeState {
+    pub(crate) fn new(waitable: WaitableId) -> Self {
+        Self {
+            waitable,
+            freeze_epoch: 0,
+            in_progress: false,
+            quiesced: false,
+            live_checkpoint: false,
+            resume_after_wait: false,
+            revoke_external_regions: false,
+            was_paused: false,
+            held_coop_entries: Vec::new(),
+            pending_artifact: None,
+            pending_checkpoint_base: None,
+            last_checkpoint: None,
+            live_resume_root: None,
+        }
+    }
 }
 
 struct OsThreadPoolState {
@@ -2080,6 +2132,7 @@ impl DomainWorld {
         let observe_stats = runtime
             .observer()
             .map(|_| Arc::new(crate::observe::DomainStats::default()));
+        let child_freeze_waitable = runtime.alloc_waitable();
         let budget_ref = BudgetTree::hold(&budgets, domain.budget);
         let world = Arc::new(DomainWorld {
             runtime,
@@ -2162,6 +2215,8 @@ impl DomainWorld {
             foreign_ctx_slots: AtomicU64::new(0),
             parallel_tier_info: Mutex::new(None),
             observe_stats,
+            child_freeze: Mutex::new(ChildFreezeState::new(child_freeze_waitable)),
+            child_freeze_cv: Condvar::new(),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             parked_serve_handlers: Mutex::new(HashMap::new()),
         });
@@ -2222,6 +2277,7 @@ impl DomainWorld {
         let observe_stats = runtime
             .observer()
             .map(|_| Arc::new(crate::observe::DomainStats::default()));
+        let child_freeze_waitable = runtime.alloc_waitable();
         let budget_ref = BudgetTree::hold(&budgets, domain.budget);
         let world = Arc::new(DomainWorld {
             runtime,
@@ -2304,6 +2360,8 @@ impl DomainWorld {
             foreign_ctx_slots: AtomicU64::new(0),
             parallel_tier_info: Mutex::new(None),
             observe_stats,
+            child_freeze: Mutex::new(ChildFreezeState::new(child_freeze_waitable)),
+            child_freeze_cv: Condvar::new(),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             parked_serve_handlers: Mutex::new(HashMap::new()),
         });
@@ -2846,6 +2904,7 @@ impl DomainWorld {
         self.ctl.trigger_freeze();
         self.waits
             .wake_domain(self.domain.id, WakeReason::Freeze, false);
+        self.runtime.notify_pump();
         if first {
             self.propagate_freeze_to_children();
         }
@@ -3496,8 +3555,28 @@ impl DomainWorld {
         extra: &HashMap<temen_kernel::DomainId, ExtraDomainFrames>,
         extra_pbs: &[&crate::powerbox::Powerbox],
     ) -> Result<Vec<u8>, temen_snapshot::runtime::RuntimeSnapshotError> {
-        let cut_plan =
-            crate::durable::validate_durable_cut_with_internal_powerboxes(self, extra_pbs)?;
+        let art = self.quiesce_and_capture_artifact_with_options(
+            root_tls,
+            extra,
+            extra_pbs,
+            crate::durable::CutValidateOptions::default(),
+        )?;
+        Ok(crate::durable::encode_captured(&art))
+    }
+
+    /// Canonical quiesced capture returning the structured [`RuntimeArtifact`] with configurable
+    /// cut-validation options (`#3548`).
+    pub(crate) fn quiesce_and_capture_artifact_with_options(
+        &self,
+        root_tls: i64,
+        extra: &HashMap<temen_kernel::DomainId, ExtraDomainFrames>,
+        extra_pbs: &[&crate::powerbox::Powerbox],
+        opts: crate::durable::CutValidateOptions,
+    ) -> Result<
+        temen_snapshot::runtime::RuntimeArtifact,
+        temen_snapshot::runtime::RuntimeSnapshotError,
+    > {
+        let cut_plan = crate::durable::validate_durable_cut_with_options(self, extra_pbs, opts)?;
         let effective_tls = extra
             .get(&self.domain.id)
             .and_then(|e| e.root_tls)
@@ -3515,9 +3594,10 @@ impl DomainWorld {
                 pw_world,
                 &mut cut_regions,
                 &mut region_id_to_idx,
+                &cut_plan.revoked_region_ids,
             );
         }
-        let art = self.capture_world_artifact_with_frames(
+        let mut art = self.capture_world_artifact_with_frames(
             effective_tls,
             extra,
             &mut cut_regions,
@@ -3525,7 +3605,234 @@ impl DomainWorld {
             &cut_plan,
             true,
         );
-        Ok(crate::durable::encode_captured(&art))
+        let remapped_root = BudgetId(cut_plan.remap_budget(self.domain.budget));
+        if remapped_root != BudgetId::ROOT {
+            crate::durable::reroot_artifact_budgets(&mut art, remapped_root);
+        }
+        Ok(art)
+    }
+
+    /// Pause or unpause this domain and every live descendant child / fork twin (`#3548`).
+    pub(crate) fn set_paused_subtree(&self, paused: bool) {
+        self.ctl.set_paused(paused);
+        for ch in self.ordered_live_cut_children() {
+            if ch.domain.terminal_exit().is_none() {
+                ch.set_paused_subtree(paused);
+            }
+        }
+        self.runtime.notify_pump();
+    }
+
+    /// Clear `frame_freezing`, `PollFlags::FREEZE`, and captured frame buffers across this domain
+    /// and its live descendants after a `FREEZE_LIVE_CHECKPOINT` (`#3548`).
+    pub(crate) fn clear_frame_freeze_subtree(&self) {
+        self.frame_freezing.store(false, Ordering::Release);
+        self.ctl.clear_freeze();
+        self.captured_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self
+            .frozen_root_tls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        for ch in self.ordered_live_cut_children() {
+            if ch.domain.terminal_exit().is_none() {
+                ch.clear_frame_freeze_subtree();
+            }
+        }
+    }
+
+    /// True if a parent-initiated `Instantiator.freeze_child` is currently active on this domain.
+    pub(crate) fn is_parent_child_freeze_in_progress(&self) -> bool {
+        self.child_freeze
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_progress
+    }
+
+    /// Collect the `DomainId`s of `self` and all live descendants in its cut subtree (`#3548`).
+    pub(crate) fn collect_subtree_domain_ids(&self, out: &mut HashSet<temen_kernel::DomainId>) {
+        if out.insert(self.domain.id) {
+            for ch in self.ordered_live_cut_children() {
+                ch.collect_subtree_domain_ids(out);
+            }
+        }
+    }
+
+    /// Called by a Parallel Bytecode or Cranelift child carrier after it has quiesced for a
+    /// parent-initiated `Instantiator.freeze_child`: signals the parent's waitable and parks on
+    /// `child_freeze_cv` until the parent completes capture. Returns `true` if the child should
+    /// resume (`FREEZE_LIVE_CHECKPOINT`), or `false` if this was a terminal `FREEZE_STOP`.
+    pub(crate) fn quiesce_for_parent_freeze_and_wait(&self) -> bool {
+        let (waitable, my_epoch) = {
+            let mut cf = self.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+            if !cf.in_progress {
+                return false;
+            }
+            cf.quiesced = true;
+            (cf.waitable, cf.freeze_epoch)
+        };
+        let _ = self
+            .waits
+            .notify_all(WaitKey::Object(waitable), WakeReason::Ready);
+        let mut cf = self.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+        while cf.in_progress && cf.freeze_epoch == my_epoch && self.domain.terminal_exit().is_none()
+        {
+            cf = self
+                .child_freeze_cv
+                .wait(cf)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if self.domain.terminal_exit().is_some() {
+            return false;
+        }
+        cf.freeze_epoch != my_epoch || cf.resume_after_wait
+    }
+
+    /// Capture canonical `v66` (or incremental `TAG_DELTA_BASE` delta) artifact bytes for a
+    /// quiesced child domain during `Instantiator.freeze_child` (`#3548`).
+    pub(crate) fn capture_parent_child_freeze_bytes(
+        &self,
+        flags: u64,
+        base_digest: Option<[u8; 32]>,
+    ) -> Result<Vec<u8>, i64> {
+        use temen_ir::errno;
+        use temen_ir::instantiator_freeze_flags as ff;
+        use temen_snapshot::runtime::{
+            artifact_digest, diff_page_snaps, encode_runtime_artifact, DeltaBaseSnap,
+            MAX_DELTA_CHAIN_DEPTH,
+        };
+
+        // If a previous retry returned `-ENOSPC`, serve the exact cached artifact bytes.
+        {
+            let cf = self.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cached) = cf.pending_artifact {
+                return Ok(cached.clone());
+            }
+        }
+
+        let revoke_ext = (flags & ff::REVOKE_EXTERNAL_REGIONS) != 0;
+        let opts = crate::durable::CutValidateOptions {
+            revoke_external_regions: revoke_ext,
+        };
+        let art = self
+            .quiesce_and_capture_artifact_with_options(0, &HashMap::new(), &[], opts)
+            .map_err(|e| match e {
+                temen_snapshot::runtime::RuntimeSnapshotError::NonDurable(_) => errno::EACCES,
+                temen_snapshot::runtime::RuntimeSnapshotError::BudgetRefused(_) => errno::ENOMEM,
+                _ => errno::EINVAL,
+            })?;
+
+        let (bytes, new_chain_depth) = if let Some(req_base) = base_digest {
+            let cf = self.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref prev) = cf.last_checkpoint else {
+                return Err(errno::ENOENT);
+            };
+            if prev.digest != req_base {
+                return Err(errno::ENOENT);
+            }
+            let next_depth = prev
+                .chain_depth
+                .checked_add(1)
+                .filter(|&d| d <= MAX_DELTA_CHAIN_DEPTH)
+                .ok_or(errno::EINVAL)?;
+            let delta_pages =
+                diff_page_snaps(prev.mapped_bytes, &prev.pages, art.mapped_bytes, &art.pages);
+            let mut delta_art = art.clone();
+            delta_art.pages = delta_pages;
+            delta_art.delta_base = Some(DeltaBaseSnap {
+                parent_digest: prev.digest,
+                chain_depth: next_depth,
+            });
+            (encode_runtime_artifact(&delta_art), next_depth)
+        } else {
+            (crate::durable::encode_captured(&art), 0)
+        };
+
+        let digest = artifact_digest(&bytes);
+        let mut cf = self.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+        cf.pending_checkpoint_base = Some(ChildCheckpointBase {
+            digest,
+            chain_depth: new_chain_depth,
+            mapped_bytes: art.mapped_bytes,
+            pages: art.pages,
+        });
+        cf.pending_artifact = Some(bytes.clone());
+        Ok(bytes)
+    }
+
+    /// Finalize a parent-initiated `Instantiator.freeze_child` after the artifact bytes have been
+    /// written into the parent's output buffer (or aborted on error / `-ENOSPC`) (`#3548`).
+    pub(crate) fn complete_parent_child_freeze(&self, stop: bool, commit_base: bool) {
+        if stop {
+            let held = {
+                let mut cf = self.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+                cf.in_progress = false;
+                cf.quiesced = false;
+                cf.live_checkpoint = false;
+                cf.resume_after_wait = false;
+                cf.pending_artifact = None;
+                let base = cf.pending_checkpoint_base.take();
+                if commit_base {
+                    if let Some(b) = base {
+                        cf.last_checkpoint = Some(b);
+                    }
+                }
+                cf.live_resume_root = None;
+                std::mem::take(&mut cf.held_coop_entries)
+            };
+            for mut e in held {
+                e.world.refund_fuel(&mut e.fuel);
+            }
+            self.child_freeze_cv.notify_all();
+            self.complete_child_root(ContextExit::Returned(Vec::new()));
+            self.join_all_os_threads();
+            self.clear_fibers();
+        } else {
+            let (held, was_paused) = {
+                let mut cf = self.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+                cf.pending_artifact = None;
+                let base = cf.pending_checkpoint_base.take();
+                if commit_base {
+                    if let Some(b) = base {
+                        cf.last_checkpoint = Some(b);
+                    }
+                }
+                let h = std::mem::take(&mut cf.held_coop_entries);
+                let wp = cf.was_paused;
+                (h, wp)
+            };
+            self.clear_frame_freeze_subtree();
+            if was_paused {
+                self.set_paused_subtree(true);
+            }
+            if !held.is_empty() {
+                let mut inbox = self
+                    .runtime
+                    .coop_inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for entry in held {
+                    let thread_info = entry.task.thread_slot.map(|s| (entry.task.ctx, s));
+                    inbox.push_back(CoopSpawn {
+                        world: entry.world,
+                        exec: entry.task.exec,
+                        tls: entry.task.tls,
+                        entry: None,
+                        is_child_spawn: thread_info.is_none(),
+                        thread_info,
+                    });
+                }
+            }
+            {
+                let mut cf = self.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+                cf.resume_after_wait = true;
+                cf.in_progress = false;
+                cf.quiesced = false;
+            }
+            self.child_freeze_cv.notify_all();
+        }
     }
 
     /// Capture this quiesced durable domain (and any live threads, fibers, `ServeHandler`s,
@@ -3541,7 +3848,12 @@ impl DomainWorld {
         cut_plan: &crate::durable::CutPlan,
         is_root: bool,
     ) -> temen_snapshot::runtime::RuntimeArtifact {
-        crate::durable::collect_world_regions(self, cut_regions, region_id_to_idx);
+        crate::durable::collect_world_regions(
+            self,
+            cut_regions,
+            region_id_to_idx,
+            &cut_plan.revoked_region_ids,
+        );
         let extra_dom = extra.get(&self.domain.id);
         let mut context_frames = self
             .captured_frames
@@ -4223,6 +4535,15 @@ impl DomainWorld {
         }
         self.ctl.end(exit);
         self.budgets.notify_lane_waiters();
+        {
+            let cf = self.child_freeze.lock().unwrap_or_else(|e| e.into_inner());
+            if cf.in_progress {
+                let _ = self
+                    .waits
+                    .notify_all(WaitKey::Object(cf.waitable), WakeReason::Ready);
+            }
+        }
+        self.child_freeze_cv.notify_all();
         if let Some(ref held) = self.held {
             held.notify_all();
         }
@@ -9051,6 +9372,16 @@ fn drive_parallel_task_keep_lane(
     world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     mut task: CarrierTask,
+    lane_guard: Option<LaneGuard>,
+    initial_leaf: Option<PendingLeaf>,
+) -> (ContextExit, i64, Option<LaneGuard>) {
+    drive_parallel_task_keep_lane_ref(world, carrier_id, &mut task, lane_guard, initial_leaf)
+}
+
+fn drive_parallel_task_keep_lane_ref(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    task: &mut CarrierTask,
     mut lane_guard: Option<LaneGuard>,
     initial_leaf: Option<PendingLeaf>,
 ) -> (ContextExit, i64, Option<LaneGuard>) {
@@ -9060,7 +9391,7 @@ fn drive_parallel_task_keep_lane(
         });
         if lane_guard.is_none() {
             if world.is_frame_freezing() {
-                world.record_frozen_carrier_task(&mut task);
+                world.record_frozen_carrier_task(task);
                 let nres = world.active_result_types().len();
                 let exit = ContextExit::Returned(vec![0; nres]);
                 if let Some(slot) = task.thread_slot {
@@ -9094,7 +9425,7 @@ fn drive_parallel_task_keep_lane(
     let exit = drive_parallel_loop(
         world,
         carrier_id,
-        &mut task,
+        task,
         &mut fuel,
         &mut spill,
         initial_leaf,
@@ -10560,8 +10891,13 @@ fn drive_cooperative_ex(
                     }
                     break exit;
                 }
-                entry.world.refund_fuel(&mut entry.fuel);
-                entry.world.record_frozen_carrier_task(&mut entry.task);
+                quiesce_freezing_child_in_coop(
+                    root_world,
+                    entry,
+                    &mut runnable,
+                    &mut parked,
+                    &mut paused,
+                );
             }
             CarrierPause::TierUp { .. }
             | CarrierPause::JitInvoke { .. }
@@ -10589,6 +10925,119 @@ fn drive_cooperative_ex(
         root_world.runtime.shutdown_child_domains(root_id);
     }
     root_exit
+}
+
+/// Find the live domain under `root` currently undergoing a parent-initiated
+/// `Instantiator.freeze_child` whose subtree contains `target_id` (`#3548`).
+fn find_freezing_child_root(
+    cur: &Arc<DomainWorld>,
+    target_id: temen_kernel::DomainId,
+) -> Option<Arc<DomainWorld>> {
+    if cur.is_parent_child_freeze_in_progress() {
+        let mut ids = HashSet::new();
+        cur.collect_subtree_domain_ids(&mut ids);
+        if ids.contains(&target_id) {
+            return Some(Arc::clone(cur));
+        }
+    }
+    for ch in cur.ordered_live_cut_children() {
+        if let Some(found) = find_freezing_child_root(&ch, target_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Quiesce a non-root child subtree undergoing a parent-initiated `Instantiator.freeze_child` in
+/// Cooperative mode (`drive_cooperative_ex` and `CoopPump`, Invariant #15, `#3548`).
+fn quiesce_freezing_child_in_coop(
+    root_world: &Arc<DomainWorld>,
+    mut entry: CoopEntry,
+    runnable: &mut VecDeque<CoopEntry>,
+    parked: &mut Vec<ParkedCoop>,
+    paused: &mut Vec<CoopEntry>,
+) {
+    entry.world.refund_fuel(&mut entry.fuel);
+    let Some(freeze_root) = find_freezing_child_root(root_world, entry.world.domain.id) else {
+        entry.world.record_frozen_carrier_task(&mut entry.task);
+        return;
+    };
+    let mut subtree_ids = HashSet::new();
+    freeze_root.collect_subtree_domain_ids(&mut subtree_ids);
+
+    let revoke_ext = freeze_root
+        .child_freeze
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .revoke_external_regions;
+
+    let mut drained: Vec<CoopEntry> = Vec::new();
+    drained.push(entry);
+
+    let mut i = 0;
+    while i < runnable.len() {
+        if subtree_ids.contains(&runnable[i].world.domain.id) {
+            let mut e = runnable.remove(i).unwrap();
+            e.world.refund_fuel(&mut e.fuel);
+            drained.push(e);
+        } else {
+            i += 1;
+        }
+    }
+    let mut i = 0;
+    while i < paused.len() {
+        if subtree_ids.contains(&paused[i].world.domain.id) {
+            let mut e = paused.remove(i);
+            e.world.refund_fuel(&mut e.fuel);
+            drained.push(e);
+        } else {
+            i += 1;
+        }
+    }
+    let mut i = 0;
+    while i < parked.len() {
+        if subtree_ids.contains(&parked[i].entry.world.domain.id) {
+            let mut p = parked.remove(i);
+            p.entry.world.refund_fuel(&mut p.entry.fuel);
+            match p.kind {
+                ParkKind::Futex => {
+                    if revoke_ext
+                        && matches!(p.key, WaitKey::Futex { space, .. } if space != p.entry.world.mem_space)
+                    {
+                        // Spurious wake on thaw so the child checks region revocation cleanly
+                        // instead of re-executing `memory.wait` on an unmapped page (`#3548`).
+                        p.entry.task.exec.deliver_i32(WAIT_OK);
+                    } else {
+                        p.entry.task.exec.rewind_for_reexec();
+                    }
+                }
+                ParkKind::CapCall | ParkKind::CapFutex { .. } | ParkKind::PageFault { .. } => {
+                    p.entry.task.exec.rewind_for_reexec();
+                }
+                ParkKind::Reexec | ParkKind::ServeWait => {}
+            }
+            drained.push(p.entry);
+        } else {
+            i += 1;
+        }
+    }
+
+    for e in &mut drained {
+        e.world.record_frozen_carrier_task(&mut e.task);
+    }
+
+    let waitable = {
+        let mut cf = freeze_root
+            .child_freeze
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cf.held_coop_entries.extend(drained);
+        cf.quiesced = true;
+        cf.waitable
+    };
+    let _ = freeze_root
+        .waits
+        .notify_all(WaitKey::Object(waitable), WakeReason::Ready);
 }
 
 // ---- Inline function execution (PureOffer, AnimatedOffer, LiveOffer self-call, ServeHandler) ---
@@ -11395,27 +11844,40 @@ pub(crate) fn spawn_child_domain(
                             false,
                             true,
                         );
-                        let task = CarrierTask::new_root(&child, child_exec);
-                        let (exit, _, held_lane) = drive_parallel_task_keep_lane(
-                            &child,
-                            CarrierId(0),
-                            task,
-                            lane_guard,
-                            leaf,
-                        );
-                        if child.is_frame_freezing() {
-                            drop(held_lane);
-                            child.propagate_freeze_to_children();
-                            child
-                                .waits
-                                .wake_domain(child.domain.id, WakeReason::Freeze, false);
-                            child.join_all_os_threads();
+                        let mut task = CarrierTask::new_root(&child, child_exec);
+                        let mut cur_lane = lane_guard;
+                        let mut cur_leaf = leaf;
+                        loop {
+                            let (exit, _, held_lane) = drive_parallel_task_keep_lane_ref(
+                                &child,
+                                CarrierId(0),
+                                &mut task,
+                                cur_lane.take(),
+                                cur_leaf.take(),
+                            );
+                            if child.is_frame_freezing() {
+                                drop(held_lane);
+                                child.propagate_freeze_to_children();
+                                child
+                                    .waits
+                                    .wake_domain(child.domain.id, WakeReason::Freeze, false);
+                                child.join_all_os_threads();
+                                if child.quiesce_for_parent_freeze_and_wait() {
+                                    cur_lane = LaneGuard::acquire_blocking(
+                                        &child.budgets,
+                                        child.domain.budget,
+                                        || child.domain.terminal_exit().is_some(),
+                                    );
+                                    continue;
+                                }
+                                return;
+                            }
+                            child.complete_child_root_with_release(exit, || drop(held_lane));
+                            if child.domain.terminal_exit().is_some() {
+                                child.join_all_os_threads();
+                                child.clear_fibers();
+                            }
                             return;
-                        }
-                        child.complete_child_root_with_release(exit, || drop(held_lane));
-                        if child.domain.terminal_exit().is_some() {
-                            child.join_all_os_threads();
-                            child.clear_fibers();
                         }
                     }) {
                         Ok(jh) => {
@@ -11981,6 +12443,19 @@ struct ThawCutContext {
     attestation: Option<temen_kernel::Attestation>,
     on_domain_created: Option<Arc<dyn Fn(temen_kernel::DomainId, DomainControl) + Send + Sync>>,
     external_region: Option<Arc<temen_mem::Region>>,
+    /// Optional mapping from snapshot-local budget IDs (`0` = thawed root) to live `BudgetId`s
+    /// inside an existing parent runtime (`Instantiator` op 8 `thaw_child`, `#3548`).
+    budget_remap: Option<HashMap<u32, BudgetId>>,
+}
+
+impl ThawCutContext {
+    fn map_budget_id(&self, snap_id: u32) -> Option<BudgetId> {
+        let bid = match self.budget_remap {
+            Some(ref m) => *m.get(&snap_id)?,
+            None => BudgetId(snap_id),
+        };
+        self.budgets.has_node(bid).then_some(bid)
+    }
 }
 
 /// Restored domain cut ready to execute (`run_thawed_entry`), serve persistent calls
@@ -12200,6 +12675,7 @@ pub(crate) fn restore_cut_from_artifact(
         attestation: cfg.attestation,
         on_domain_created: cfg.on_domain_created.clone(),
         external_region: cfg.external_region.clone(),
+        budget_remap: None,
     };
 
     let root_digest = cfg
@@ -12222,12 +12698,406 @@ pub(crate) fn restore_cut_from_artifact(
         Some(root_grants),
     )?;
 
+    finalize_thaw_cut(&mut cut, &engine, root_digest, art)?;
+    Ok(restored)
+}
+
+/// Thaw a canonical `v66` snapshot artifact as a new §14 child domain inside `parent`'s existing
+/// `Runtime` and `BudgetTree` (`Instantiator` op 8 `thaw_child`, `#3548`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_child_from_artifact(
+    parent: &Arc<DomainWorld>,
+    child_engine: Engine,
+    child_digest: [u8; 32],
+    child_budget: BudgetId,
+    child_grants: Vec<(String, crate::powerbox::CapEntry)>,
+    art: &temen_snapshot::runtime::RuntimeArtifact,
+) -> Result<RestoredCut, temen_snapshot::runtime::RuntimeSnapshotError> {
+    use temen_snapshot::runtime::RuntimeSnapshotError;
+
+    if art.delta_base.is_some() {
+        return Err(RuntimeSnapshotError::Malformed(
+            "delta artifact must be materialized before thaw_child",
+        ));
+    }
+
+    let declared_log2 = child_engine.memory_size_log2();
+    let declared_bytes = declared_log2.map_or(0, |l| 1u64 << l);
+    let init_log2 = declared_log2.unwrap_or_else(|| {
+        art.mapped_bytes
+            .max(4096)
+            .next_power_of_two()
+            .trailing_zeros() as u8
+    });
+    let host_res_cap = temen_ir::default_reserved_log2().max(init_log2);
+
+    // Validate cut-wide resources against the child's allocated budget subtree fail-closed.
+    let cut_account = crate::durable::account_snapshot_cut(art, declared_bytes)?;
+    let mut budget_remap: HashMap<u32, BudgetId> = HashMap::new();
+    budget_remap.insert(0, child_budget);
+    // Split any child sub-budget nodes recorded inside the artifact beneath `child_budget`,
+    // clamped to `child_budget`'s ceilings (Invariant #3).
+    if !art.budgets.is_empty() {
+        let mut sorted: Vec<&temen_snapshot::runtime::BudgetNodeSnap> =
+            art.budgets.iter().collect();
+        sorted.sort_by_key(|n| n.id);
+        for node in sorted {
+            if node.id == 0 {
+                continue;
+            }
+            let Some(parent_snap_id) = node.parent else {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "non-root budget node missing parent",
+                ));
+            };
+            let Some(&live_parent) = budget_remap.get(&parent_snap_id) else {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "budget parent node out of order",
+                ));
+            };
+            let req_limits = temen_kernel::Limits {
+                mem: node.mem_cap,
+                fuel: node.fuel_cap,
+                tasks: u64::from(node.spawn_cap),
+                lanes: node.lane_cap,
+            };
+            let sub_id = parent.budgets.split(live_parent, req_limits).ok_or(
+                RuntimeSnapshotError::BudgetRefused("sub-budget split refused"),
+            )?;
+            budget_remap.insert(node.id, sub_id);
+        }
+    }
+    let charge_mem = cut_account.min_root_mem.saturating_add(declared_bytes);
+    let charge_tasks = cut_account.min_root_tasks.max(1);
+    if !parent.budgets.charge_mem(child_budget, charge_mem) {
+        return Err(RuntimeSnapshotError::BudgetRefused(
+            "child thaw exceeds memory budget",
+        ));
+    }
+    if !parent.budgets.charge_tasks(child_budget, charge_tasks) {
+        parent.budgets.refund_mem(child_budget, charge_mem);
+        return Err(RuntimeSnapshotError::BudgetRefused(
+            "child thaw exceeds tasks budget",
+        ));
+    }
+    // Refund the pre-check immediately; `restore_domain_from_artifact` will charge the exact
+    // real window/thread/region allocations as it builds them.
+    parent.budgets.refund_mem(child_budget, charge_mem);
+    parent.budgets.refund_tasks(child_budget, charge_tasks);
+
+    let mut host_jit_grant: Option<JitGrantConfig> = None;
+    let mut host_has_module_loader = false;
+    let mut host_modules: HashMap<[u8; 32], Engine> = HashMap::new();
+    let mut host_pic_libs: HashMap<[u8; 32], crate::pic_link::CompiledLibrary> = HashMap::new();
+    let mut host_pic_progs: HashMap<[u8; 32], Arc<crate::pic_link::LinkedProgram>> = HashMap::new();
+    let mut host_external_grants: HashMap<String, crate::powerbox::CapEntry> = HashMap::new();
+    for (name, entry) in &child_grants {
+        host_external_grants.insert(name.clone(), entry.clone());
+        match &entry.kind {
+            crate::powerbox::CapKind::Jit { config, .. } => {
+                host_jit_grant = Some(*config);
+            }
+            crate::powerbox::CapKind::ModuleLoader => {
+                host_has_module_loader = true;
+            }
+            crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::Module { engine, .. }) => {
+                if let Some(m) = engine.source_module() {
+                    host_modules.insert(crate::durable::module_digest(m), engine.clone());
+                }
+            }
+            crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::CompiledLibrary(lib)) => {
+                host_pic_libs.insert(lib.digest(), lib.clone());
+            }
+            crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::LinkedProgram(prog)) => {
+                host_pic_progs.insert(prog.digest(), Arc::clone(prog));
+            }
+            _ => {}
+        }
+    }
+
+    let mut live_regions = Vec::with_capacity(art.regions.len());
+    for r in &art.regions {
+        let rid = parent.runtime.alloc_region_id();
+        let space = parent.runtime.alloc_shared_mem_space();
+        let created =
+            crate::region::RuntimeSharedRegion::from_bytes(&r.bytes, rid, space, false)
+                .map_err(|_| RuntimeSnapshotError::Malformed("failed to allocate thawed region"))?;
+        if r.sealed_write {
+            created.seal_write_for_restore();
+        }
+        live_regions.push(created);
+    }
+
+    let parent_att = parent.domain.attestation();
+    let parent_freeze = parent.powerbox.lock_read().holds_freeze_authority();
+    let child_att = temen_kernel::Attestation {
+        tier: parent_att.tier,
+        window_exposed: false,
+        freeze_exposed: parent_freeze,
+    };
+
+    let mut cut = ThawCutContext {
+        runtime: Arc::clone(&parent.runtime),
+        budgets: Arc::clone(&parent.budgets),
+        host_res_cap,
+        live_regions,
+        region_snaps: art.regions.clone(),
+        pipes_by_id: HashMap::new(),
+        mode: parent.runtime.mode,
+        fuel_chunk: parent.fuel_chunk,
+        quantum: parent.quantum,
+        hooks: Arc::clone(parent.domain.hooks()),
+        caps: Arc::clone(&parent.caps),
+        host_jit_grant,
+        host_has_module_loader,
+        host_modules,
+        host_pic_libs,
+        host_pic_progs,
+        host_external_grants,
+        domains: Vec::new(),
+        domain_ctxs: Vec::new(),
+        deferred_live_offers: Vec::new(),
+        deferred_pending_svc_reqs: Vec::new(),
+        deferred_serve_handlers: Vec::new(),
+        deferred_pending_calls: Vec::new(),
+        deferred_pending_passive: Vec::new(),
+        deferred_initial_svc_requests: Vec::new(),
+        domains_to_bind: Vec::new(),
+        root_domain_id: None,
+        attestation: Some(child_att),
+        on_domain_created: None,
+        external_region: None,
+        budget_remap: Some(budget_remap),
+    };
+
+    let entry_func = child_engine.child_entry_func();
+    let entry_args = vec![0i64; child_engine.func_num_params(entry_func)];
+    let restored = restore_domain_from_artifact(
+        child_engine.clone(),
+        entry_func,
+        &entry_args,
+        art,
+        child_budget,
+        1,
+        false,
+        &mut cut,
+        None,
+        Some(child_grants),
+    )?;
+    finalize_thaw_cut(&mut cut, &child_engine, child_digest, art)?;
+
+    restored
+        .world
+        .keep_alive_on_root_return
+        .store(true, Ordering::Release);
+    restored
+        .world
+        .set_durable_run(Some(parent.is_durable_run()));
+
+    Ok(restored)
+}
+
+/// Launch all restored root/thread/child/twin tasks of a child thawed via `Instantiator.thaw_child`
+/// into `parent.runtime` (`#3548`).
+pub(crate) fn launch_restored_child_cut(
+    parent: &Arc<DomainWorld>,
+    restored: RestoredCut,
+) -> Result<(), temen_snapshot::runtime::RuntimeSnapshotError> {
+    use temen_snapshot::runtime::RuntimeSnapshotError;
+    let RestoredCut {
+        world,
+        root_task,
+        coop_extra_tasks,
+        pending_bc_threads,
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        pending_clif_threads,
+        pending_live_children,
+        pending_live_twins,
+    } = restored;
+
+    for (w, task) in pending_bc_threads {
+        let os_guard = w
+            .try_begin_os_spawn()
+            .ok_or(RuntimeSnapshotError::Malformed(
+                "os thread pool closed during child thaw",
+            ))?;
+        let carrier_guard = w.enter_spawned_carrier();
+        let cid = CarrierId(w.next_carrier.fetch_add(1, Ordering::Relaxed));
+        let win_id = w.foreign_window_id().map(|id| crate::SpawnWindow {
+            id,
+            hand_off: false,
+        });
+        let w_run = Arc::clone(&w);
+        let jh = w
+            .runtime
+            .spawn_carrier(win_id, move || {
+                let _carrier = carrier_guard;
+                let _ = drive_parallel_task(&w_run, cid, task, None);
+            })
+            .map_err(|()| RuntimeSnapshotError::Malformed("failed to spawn thawed thread"))?;
+        os_guard.commit(jh);
+    }
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    for pt in pending_clif_threads {
+        let os_guard = pt
+            .world
+            .try_begin_os_spawn()
+            .ok_or(RuntimeSnapshotError::Malformed(
+                "os thread pool closed during child thaw",
+            ))?;
+        let w = Arc::clone(&pt.world);
+        let carrier_guard = pt.world.enter_spawned_carrier();
+        let cid = CarrierId(pt.world.next_carrier.fetch_add(1, Ordering::Relaxed));
+        let jh = std::thread::spawn(move || {
+            let _carrier = carrier_guard;
+            crate::cranelift::run_cranelift_resumed_thread(
+                w,
+                cid,
+                pt.tctx,
+                pt.tslot,
+                pt.resumed_exec,
+                pt.tls,
+                None,
+            );
+        });
+        os_guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
+    }
+    for (ch, task) in pending_live_children {
+        launch_restored_single_child(parent, ch, task)?;
+    }
+    for (tw, task) in pending_live_twins {
+        launch_restored_single_child(parent, tw, task)?;
+    }
+
+    // Launch the thawed child's own root task and any cooperative extra tasks.
+    let is_clif = {
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        {
+            matches!(world.image().engine, Engine::Cranelift(_))
+        }
+        #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+        {
+            false
+        }
+    };
+    if let Some(rtask) = root_task {
+        if is_clif || parent.runtime.mode == RunMode::Parallel {
+            launch_restored_single_child(parent, Arc::clone(&world), rtask)?;
+        } else {
+            let mut inbox = parent
+                .runtime
+                .coop_inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inbox.push_back(CoopSpawn {
+                world: Arc::clone(&world),
+                exec: rtask.exec,
+                tls: rtask.tls,
+                entry: None,
+                is_child_spawn: true,
+                thread_info: None,
+            });
+            for (ew, et) in coop_extra_tasks {
+                let thread_info = et.thread_slot.map(|s| (et.ctx, s));
+                inbox.push_back(CoopSpawn {
+                    world: ew,
+                    exec: et.exec,
+                    tls: et.tls,
+                    entry: None,
+                    is_child_spawn: thread_info.is_none(),
+                    thread_info,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn launch_restored_single_child(
+    parent: &Arc<DomainWorld>,
+    ch: Arc<DomainWorld>,
+    mut task: CarrierTask,
+) -> Result<(), temen_snapshot::runtime::RuntimeSnapshotError> {
+    use temen_snapshot::runtime::RuntimeSnapshotError;
+    let child_lane = LaneGuard::acquire(&ch.budgets, ch.domain.budget).ok_or(
+        RuntimeSnapshotError::BudgetRefused("no D66 lane available for thawed child"),
+    )?;
+    let carrier_guard = parent.enter_spawned_carrier();
+    let child_id = ch.domain.id;
+    let win_id = ch
+        .foreign_window_id()
+        .map(|id| crate::SpawnWindow { id, hand_off: true });
+    let ch_run = Arc::clone(&ch);
+    let jh = parent
+        .runtime
+        .spawn_carrier(win_id, move || {
+            let _carrier = carrier_guard;
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            if matches!(ch_run.image().engine, Engine::Cranelift(_)) {
+                let _ = crate::cranelift::run_cranelift_resumed_child_entry(
+                    &ch_run,
+                    task.exec,
+                    task.tls,
+                    Some(child_lane),
+                );
+                return;
+            }
+            let mut cur_lane = Some(child_lane);
+            loop {
+                let (exit, _, held_lane) = drive_parallel_task_keep_lane_ref(
+                    &ch_run,
+                    CarrierId(0),
+                    &mut task,
+                    cur_lane.take(),
+                    None,
+                );
+                if ch_run.is_frame_freezing() {
+                    drop(held_lane);
+                    ch_run.propagate_freeze_to_children();
+                    ch_run
+                        .waits
+                        .wake_domain(ch_run.domain.id, WakeReason::Freeze, false);
+                    ch_run.join_all_os_threads();
+                    if ch_run.quiesce_for_parent_freeze_and_wait() {
+                        cur_lane = LaneGuard::acquire_blocking(
+                            &ch_run.budgets,
+                            ch_run.domain.budget,
+                            || ch_run.domain.terminal_exit().is_some(),
+                        );
+                        continue;
+                    }
+                    return;
+                }
+                ch_run.complete_child_root_with_release(exit, || drop(held_lane));
+                if ch_run.domain.terminal_exit().is_some() {
+                    ch_run.join_all_os_threads();
+                    ch_run.clear_fibers();
+                }
+                return;
+            }
+        })
+        .map_err(|()| RuntimeSnapshotError::Malformed("failed to spawn thawed child carrier"))?;
+    parent.runtime.push_child_domain_thread(child_id, jh);
+    Ok(())
+}
+
+/// Shared Phase 1b + Phase 2 thaw wiring (passive domains, deferred `LiveOffer`s, import binding,
+/// open `ServeQueue` RPCs, and parked `PendingPassiveCall`s), reused by both root
+/// [`restore_cut_from_artifact`] and child [`restore_and_launch_child_from_artifact`] (Invariant 15).
+fn finalize_thaw_cut(
+    cut: &mut ThawCutContext,
+    engine: &Engine,
+    root_digest: [u8; 32],
+    art: &temen_snapshot::runtime::RuntimeArtifact,
+) -> Result<(), temen_snapshot::runtime::RuntimeSnapshotError> {
+    use temen_snapshot::runtime::RuntimeSnapshotError;
     // Phase 1b: Restore cut-internal exclusive passive domains from `TAG_PASSIVE_DOMAINS` right
     // after active domains (`cut.domains[active_domain_count..]`, `#3375`).
+    let passive_budget = cut.map_budget_id(0).unwrap_or(BudgetId::ROOT);
     for pd_snap in &art.passive_domains {
         let policy = crate::durable::offer_policy_from_u8(pd_snap.policy)?;
         let prov_engine = resolve_nested_engine(
-            &engine,
+            engine,
             root_digest,
             pd_snap.artifact.module_digest,
             pd_snap.module_ir.as_deref(),
@@ -12237,10 +13107,10 @@ pub(crate) fn restore_cut_from_artifact(
             0,
             &[],
             &pd_snap.artifact,
-            BudgetId::ROOT,
+            passive_budget,
             1,
             true,
-            &mut cut,
+            cut,
             None,
             None,
         )?;
@@ -12249,7 +13119,7 @@ pub(crate) fn restore_cut_from_artifact(
 
     // Phase 2: Wire all deferred cut-internal `LiveOffer` handles (active and passive) once
     // `cut.domains` is complete, then run `bind_imports_with_rules` on every domain (`#3373`, `#3375`).
-    for def in cut.deferred_live_offers {
+    for def in std::mem::take(&mut cut.deferred_live_offers) {
         let target_world = cut.domains.get(def.target_domain_idx as usize).ok_or(
             RuntimeSnapshotError::Malformed("live offer target_domain_idx OOB"),
         )?;
@@ -12276,7 +13146,7 @@ pub(crate) fn restore_cut_from_artifact(
             pb.self_export_handles.insert(def.export_idx, def.handle);
         }
     }
-    for (w, rules, is_root) in cut.domains_to_bind {
+    for (w, rules, is_root) in std::mem::take(&mut cut.domains_to_bind) {
         let eng = w.engine();
         let mut pb = w.powerbox.lock_mut();
         if is_root {
@@ -12295,7 +13165,7 @@ pub(crate) fn restore_cut_from_artifact(
     // `(server_idx, call_id) -> (reply_waitable, SvcReplySlot)` for caller re-linking in Phase 2b.
     let mut restored_open_rpcs: HashMap<(u32, u64), (WaitableId, Arc<temen_kernel::SvcReplySlot>)> =
         HashMap::new();
-    for (server_idx, req_snap) in cut.deferred_pending_svc_reqs {
+    for (server_idx, req_snap) in std::mem::take(&mut cut.deferred_pending_svc_reqs) {
         let server_world = &cut.domains[server_idx];
         let caller_dom = match req_snap.caller_domain_idx {
             None => None,
@@ -12328,7 +13198,7 @@ pub(crate) fn restore_cut_from_artifact(
             ));
         }
     }
-    for def in cut.deferred_serve_handlers {
+    for def in std::mem::take(&mut cut.deferred_serve_handlers) {
         let server_world = &cut.domains[def.server_idx];
         let caller_dom = match def.snap.caller_domain_idx {
             None => None,
@@ -12409,7 +13279,7 @@ pub(crate) fn restore_cut_from_artifact(
                 park_kind: ParkKind::Reexec,
             });
     }
-    for (w, req) in cut.deferred_initial_svc_requests {
+    for (w, req) in std::mem::take(&mut cut.deferred_initial_svc_requests) {
         let reply_w = w.runtime.alloc_waitable();
         if let Ok((_, slot)) = w
             .serve
@@ -12422,7 +13292,7 @@ pub(crate) fn restore_cut_from_artifact(
     // Phase 2b (`#3374`): Re-link caller-side `PendingLiveCall::AwaitingReply` onto the exact
     // restored server `SvcReplySlot`s (or pre-populated settled replies) and restore parked
     // `PendingAnimatedCall` frames against `cut.live_animated_providers`.
-    for (caller_idx, pc) in cut.deferred_pending_calls {
+    for (caller_idx, pc) in std::mem::take(&mut cut.deferred_pending_calls) {
         let caller_world = &cut.domains[caller_idx];
         let caller_ctx = *cut.domain_ctxs[caller_idx].get(&pc.ctx_kind).ok_or(
             RuntimeSnapshotError::Malformed("pending_call ctx_kind missing restored context"),
@@ -12475,7 +13345,7 @@ pub(crate) fn restore_cut_from_artifact(
             "orphaned open serve request without caller pending_call on thaw",
         ));
     }
-    for (caller_idx, pa) in cut.deferred_pending_passive {
+    for (caller_idx, pa) in std::mem::take(&mut cut.deferred_pending_passive) {
         let caller_world = &cut.domains[caller_idx];
         let caller_ctx = *cut.domain_ctxs[caller_idx].get(&pa.caller_ctx_kind).ok_or(
             RuntimeSnapshotError::Malformed(
@@ -12517,7 +13387,7 @@ pub(crate) fn restore_cut_from_artifact(
             );
     }
 
-    Ok(restored)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12845,7 +13715,7 @@ fn restore_domain_from_artifact(
         }
         for dh in &art.handles {
             if let temen_snapshot::runtime::DurableHandleKind::Budget { budget_id } = dh.kind {
-                if !cut.budgets.has_node(BudgetId(budget_id)) {
+                if cut.map_budget_id(budget_id).is_none() {
                     return Err(RuntimeSnapshotError::Malformed("handle budget_id OOB"));
                 }
             }
@@ -12897,6 +13767,45 @@ fn restore_domain_from_artifact(
     let mut initial_svc_requests = Vec::new();
     let mut import_slot_rules = Vec::new();
     let cfg_digest = root_cfg.as_ref().and_then(|c| c.module_digest);
+    let seed_grants = |pb: &mut Powerbox,
+                       grants: Vec<(String, crate::powerbox::CapEntry)>|
+     -> Result<(), RuntimeSnapshotError> {
+        let grant_names: HashSet<&str> = grants.iter().map(|(n, _)| n.as_str()).collect();
+        let mut handled_offer_names: HashSet<&str> = HashSet::new();
+        let mut reserved_slots: HashSet<usize> = HashSet::new();
+        for dh in &art.handles {
+            let is_offer = matches!(
+                dh.kind,
+                temen_snapshot::runtime::DurableHandleKind::ExternalOffer { .. }
+                    | temen_snapshot::runtime::DurableHandleKind::LiveOffer { .. }
+                    | temen_snapshot::runtime::DurableHandleKind::RevokedOffer { .. }
+            );
+            let is_spent = matches!(dh.kind, temen_snapshot::runtime::DurableHandleKind::Spent);
+            if is_offer {
+                if let Some(ref n) = dh.name {
+                    handled_offer_names.insert(n.as_str());
+                }
+                if dh.handle >= 0 {
+                    reserved_slots.insert(temen_ir::handles::slot_of(dh.handle));
+                }
+            } else if is_spent {
+                if dh.handle >= 0 {
+                    reserved_slots.insert(temen_ir::handles::slot_of(dh.handle));
+                }
+            } else if dh.handle >= 0 && dh.name.as_deref().is_none_or(|n| !grant_names.contains(n))
+            {
+                reserved_slots.insert(temen_ir::handles::slot_of(dh.handle));
+            }
+        }
+        for (name, entry) in grants {
+            if handled_offer_names.contains(name.as_str()) {
+                continue;
+            }
+            pb.insert_avoiding(entry, Some(&name), &reserved_slots)
+                .map_err(|_| RuntimeSnapshotError::Malformed("failed to insert thaw grant"))?;
+        }
+        Ok(())
+    };
     let mut powerbox = if let Some(mut cfg) = root_cfg {
         initial_svc_requests = std::mem::take(&mut cfg.initial_svc_requests);
         import_slot_rules = cfg.import_slot_rules.clone();
@@ -12913,45 +13822,14 @@ fn restore_domain_from_artifact(
                     .map_err(|_| RuntimeSnapshotError::Malformed("failed to pin thaw grant"))?;
             }
         } else {
-            // Names handled directly by durable offer entries in `TAG_HANDLES` (`ExternalOffer`,
-            // `AnimatedOffer`, `LiveOffer`) are pinned at their exact snapshot `(slot, gen)` below
-            // rather than inserted at a fresh slot here; also reserve those slots so unrelated
-            // host `initial_grants` never squat on them (`#3373`).
-            let grant_names: std::collections::HashSet<&str> =
-                grants.iter().map(|(n, _)| n.as_str()).collect();
-            let mut handled_offer_names: std::collections::HashSet<&str> =
-                std::collections::HashSet::new();
-            let mut reserved_slots: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
-            for dh in &art.handles {
-                let is_offer = matches!(
-                    dh.kind,
-                    temen_snapshot::runtime::DurableHandleKind::ExternalOffer { .. }
-                        | temen_snapshot::runtime::DurableHandleKind::LiveOffer { .. }
-                        | temen_snapshot::runtime::DurableHandleKind::RevokedOffer { .. }
-                );
-                if is_offer {
-                    if let Some(ref n) = dh.name {
-                        handled_offer_names.insert(n.as_str());
-                    }
-                    if dh.handle >= 0 {
-                        reserved_slots.insert(temen_ir::handles::slot_of(dh.handle));
-                    }
-                } else if dh.handle >= 0
-                    && dh.name.as_deref().is_none_or(|n| !grant_names.contains(n))
-                {
-                    reserved_slots.insert(temen_ir::handles::slot_of(dh.handle));
-                }
-            }
-            for (name, entry) in grants {
-                if handled_offer_names.contains(name.as_str()) {
-                    continue;
-                }
-                pb.insert_avoiding(entry, Some(&name), &reserved_slots)
-                    .map_err(|_| RuntimeSnapshotError::Malformed("failed to insert thaw grant"))?;
-            }
+            seed_grants(&mut pb, grants)?;
         }
         pb.apply_aliases(&cfg.grant_aliases);
+        pb
+    } else if let Some(grants) = root_grants {
+        let mut pb = Powerbox::new(engine.imports().len());
+        seed_grants(&mut pb, grants)?;
+        pb.apply_aliases(&[("memory".to_string(), "addrspace".to_string())]);
         pb
     } else {
         Powerbox::new(engine.imports().len())
@@ -13012,6 +13890,10 @@ fn restore_domain_from_artifact(
                     })?;
                 continue;
             }
+            temen_snapshot::runtime::DurableHandleKind::Spent => {
+                powerbox.mark_spent(dh.handle);
+                continue;
+            }
             _ => {}
         }
 
@@ -13067,7 +13949,10 @@ fn restore_domain_from_artifact(
                 crate::powerbox::CapKind::FreezeAuthority,
             ),
             temen_snapshot::runtime::DurableHandleKind::Budget { budget_id } => {
-                let bref = BudgetTree::hold(&cut.budgets, BudgetId(*budget_id))
+                let live_bid = cut
+                    .map_budget_id(*budget_id)
+                    .ok_or(RuntimeSnapshotError::Malformed("handle budget_id OOB"))?;
+                let bref = BudgetTree::hold(&cut.budgets, live_bid)
                     .ok_or(RuntimeSnapshotError::Malformed("handle budget_id OOB"))?;
                 (
                     temen_ir::cap_id::BUDGET,
@@ -13204,7 +14089,8 @@ fn restore_domain_from_artifact(
             }
             temen_snapshot::runtime::DurableHandleKind::ExternalOffer { .. }
             | temen_snapshot::runtime::DurableHandleKind::LiveOffer { .. }
-            | temen_snapshot::runtime::DurableHandleKind::RevokedOffer { .. } => unreachable!(),
+            | temen_snapshot::runtime::DurableHandleKind::RevokedOffer { .. }
+            | temen_snapshot::runtime::DurableHandleKind::Spent => unreachable!(),
         };
         if let Some(ref name) = dh.name {
             if let Some(&existing_h) = powerbox.names.get(name) {
@@ -13746,11 +14632,11 @@ fn restore_domain_from_artifact(
         let Some(ref ch_art) = ch.artifact else {
             continue;
         };
-        if !cut.budgets.has_node(BudgetId(ch.budget_id)) {
+        let Some(ch_budget_id) = cut.map_budget_id(ch.budget_id) else {
             return Err(RuntimeSnapshotError::Malformed(
                 "detached child budget_id OOB",
             ));
-        }
+        };
         let child_engine = resolve_nested_engine(
             &engine,
             parent_digest,
@@ -13763,7 +14649,7 @@ fn restore_domain_from_artifact(
             ch.entry_func,
             &ch_entry_args,
             ch_art,
-            BudgetId(ch.budget_id),
+            ch_budget_id,
             depth + 1,
             false,
             cut,
@@ -16999,8 +17885,13 @@ impl CoopPump {
                         let exit = self.quiesce_for_frame_freeze(Some(entry));
                         return self.finish(exit);
                     }
-                    entry.world.refund_fuel(&mut entry.fuel);
-                    entry.world.record_frozen_carrier_task(&mut entry.task);
+                    quiesce_freezing_child_in_coop(
+                        &self.root_world,
+                        entry,
+                        &mut self.runnable,
+                        &mut self.parked,
+                        &mut self.paused,
+                    );
                 }
                 CarrierPause::ExecCommitted {
                     entry_func,
