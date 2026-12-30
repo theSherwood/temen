@@ -5346,6 +5346,7 @@ fn run_cranelift_resumed_exec(
             temen_bytecode::tierup::ProgramEmit {
                 eligible: eligible.into(),
                 page_checked: false,
+                parks: false,
                 hot: temen_bytecode::tierup::Hotness {
                     per_call: 0,
                     window: 0,

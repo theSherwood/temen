@@ -51,6 +51,7 @@ block 0 (v0: i64) {
         root: ProgramEmit {
             eligible: Arc::from([false, true]),
             page_checked: false,
+            parks: false,
             hot: Hotness::default(),
         },
         leaf: None,
@@ -143,6 +144,7 @@ block 3 (vret: i64) {
         root: ProgramEmit {
             eligible: Arc::from([false, true]),
             page_checked: false,
+            parks: false,
             hot: Hotness {
                 per_call: 10,
                 window: 2,
@@ -209,6 +211,7 @@ block 0 () {
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: false,
+                parks: false,
                 hot: Hotness::default(),
             },
             leaf: None,
@@ -246,6 +249,7 @@ block 0 () {
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: true,
+                parks: false,
                 hot: Hotness::default(),
             },
             leaf: None,
@@ -636,6 +640,7 @@ block 0 () {
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: false,
+                parks: false,
                 hot: Hotness::default(),
             },
             leaf: None,
@@ -683,6 +688,7 @@ block 0 (x: i64) {
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: false,
+                parks: false,
                 hot: Hotness::default(),
             },
             leaf: None,
@@ -1286,6 +1292,7 @@ block 0 (vx: i64) {
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: false,
+                parks: false,
                 hot: Hotness {
                     per_call: 0,
                     window: 0,
@@ -1369,6 +1376,7 @@ block 0 (vx: i64) {
             root: ProgramEmit {
                 eligible: Arc::from([false, true, false]),
                 page_checked: false,
+                parks: false,
                 hot: Hotness {
                     per_call: 0,
                     window: 0,
@@ -1472,6 +1480,7 @@ block 0 () {
             root: ProgramEmit {
                 eligible: Arc::from([false, false, true, false]),
                 page_checked: false,
+                parks: false,
                 hot: Hotness {
                     per_call: 0,
                     window: 0,
@@ -1555,6 +1564,7 @@ block 0 () {
             root: ProgramEmit {
                 eligible: Arc::from([false, true, false]),
                 page_checked: true,
+                parks: false,
                 hot: Hotness {
                     per_call: 0,
                     window: 0,
@@ -1706,6 +1716,7 @@ block 0 () {
                 Some(ProgramEmit {
                     eligible: Arc::from([false, true]),
                     page_checked: false,
+                    parks: false,
                     hot: Hotness {
                         per_call: 0,
                         window: 0,
@@ -1794,6 +1805,7 @@ block 0 (a: i64, b: i64, c: i64) {
         root: ProgramEmit {
             eligible: Arc::from([false, true, false, false]),
             page_checked: false,
+            parks: false,
             hot: Hotness::default(),
         },
         leaf: None,
@@ -1844,6 +1856,7 @@ block 0 (a: i64, b: i64, c: i64) {
             root: ProgramEmit {
                 eligible: Arc::from([false, true, false, false]),
                 page_checked: false,
+                parks: false,
                 hot: Hotness::default(),
             },
             root_fallback: None,
@@ -2058,6 +2071,7 @@ block 0 () {
                 Some(ProgramEmit {
                     eligible: Arc::from([false, true, true]),
                     page_checked: false,
+                    parks: false,
                     hot: Hotness {
                         per_call: 0,
                         window: 0,
@@ -2168,6 +2182,7 @@ block 0 () {
                 Some(ProgramEmit {
                     eligible: Arc::from([false, true, true]),
                     page_checked: false,
+                    parks: false,
                     hot: Hotness {
                         per_call: 0,
                         window: 0,
@@ -2626,6 +2641,7 @@ block 2 (vinst2: i32, vrec2: i64) {
                 Some(ProgramEmit {
                     eligible: Arc::from([true, false, false, false]),
                     page_checked: false,
+                    parks: false,
                     hot: Hotness {
                         per_call: 0,
                         window: 0,
@@ -2691,6 +2707,7 @@ block 2 (vinst2: i32, vrec2: i64) {
                     Some(ProgramEmit {
                         eligible: Arc::from([true, false, false, false]),
                         page_checked: false,
+                        parks: false,
                         hot: Hotness {
                             per_call: 0,
                             window: 0,
@@ -2765,6 +2782,7 @@ block 1 (i: i64) {
         root: ProgramEmit {
             eligible: Arc::from([true, true]),
             page_checked: false,
+            parks: false,
             hot: Hotness {
                 per_call: 0,
                 window: 0,

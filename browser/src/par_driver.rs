@@ -1948,7 +1948,7 @@ pub extern "C" fn temen_x2_open(
                 // A leaf's thread holds its emitted frames while a call in them waits, so it may
                 // take one that parks (#1414 5c).
                 leaf: leaves.map(|p| leaf_emitter(p, true, true)),
-                modules: programs.map(|p| module_emitter(p, true, true)),
+                modules: programs.map(|p| module_emitter(p, ModuleEmitPolicy::parallel())),
                 linked: None,
             },
             // Region emits currently keep `spill = false`; reserve 0 spill words.

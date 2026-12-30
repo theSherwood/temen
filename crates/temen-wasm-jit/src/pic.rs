@@ -125,10 +125,15 @@ impl<'a> PicEmitCtx<'a> {
 /// without re-decoding any library IR.
 #[derive(Clone, Debug)]
 pub struct PicLibSummary {
-    /// True if function `i` directly contains a non-bounceable seed (`suspend`, `setjmp`,
-    /// `clone_caller`/`exec_module`, `svc_wait`, non-builtin interface `CapCall`, threads, futex,
-    /// `Instantiator`, `cont.resume`, or a `non_bounceable_imports` call).
+    /// True if function `i` directly contains a non-bounceable seed that cannot run even under a
+    /// parking JSPI bounce (`suspend`, `setjmp`, `clone_caller`/`exec_module`, `thread.spawn`, or
+    /// a `non_bounceable_imports` call).
     pub local_bad: Vec<bool>,
+    /// True if function `i` directly contains an op that may park its task (`svc_wait`, non-builtin
+    /// interface `CapCall`, blocking `STREAM`/`CHANNEL`/`TIMER`/`INSTANTIATOR` `CapCall`,
+    /// `CallImportDyn`, futex `memory.atomic.wait`, or blocking `cont.resume`). Bounceable when
+    /// `compute_linked_pic_eligibility` is called with `parks = true`; excluded when `parks = false`.
+    pub may_park: Vec<bool>,
     /// True if function `i` executes `cont.resume` (becomes bad if any function in the linked
     /// program is bad, matching `bounce_serviceable`'s `a_fiber_may_stop` rule).
     pub resumes_fiber: Vec<bool>,
@@ -230,18 +235,26 @@ pub fn compile_library_wasm(
     let pic_ctx = PicEmitCtx::new(&layout);
     let n = m.funcs.len();
 
-    // Compute local serviceability and direct callees BEFORE emitting wasm so functions that can
-    // never be eligible in any domain (`local_bad` or direct intra-library callers of `local_bad`)
-    // are excluded from `emit_module_inner` (saving wasm bytes, peak heap, and V8 compile time).
+    // Compute always-bad serviceability and direct callees BEFORE emitting wasm so functions that
+    // can never be eligible in any domain (`local_bad` or direct intra-library callers of
+    // `local_bad`) are excluded from `emit_module_inner`. Functions that merely `may_park` are
+    // kept as bounceable leaves so their callers emit once and work under both `parks = false`
+    // (filtered at link time) and `parks = true` (JSPI parking bounces).
     let mut local_bad: Vec<bool> = m
         .funcs
         .iter()
         .map(|f| {
             f.uses_suspend()
-                || serves_or_calls_a_server(f, true)
-                || pic_cap_or_dyn_import_may_park(f)
                 || rewrites_stack_or_image(m, f, non_bounceable_imports)
                 || f.uses_threads()
+        })
+        .collect();
+    let may_park: Vec<bool> = m
+        .funcs
+        .iter()
+        .map(|f| {
+            serves_or_calls_a_server(f, true)
+                || pic_cap_or_dyn_import_may_park(f)
                 || f.uses_futex()
                 || starts_or_joins(f)
                 || resumes_blocking(f)
@@ -389,12 +402,13 @@ pub fn compile_library_wasm(
         };
         let scalar_ok = is_scalar_sig(&sig);
         func_sigs.push(sig);
-        bounceable_leaf.push(!emit[i] && scalar_ok);
+        bounceable_leaf.push(!emit[i] && !local_bad[i] && scalar_ok);
         tierup_sig_ok.push(scalar_ok);
     }
 
     let summary = PicLibSummary {
         local_bad,
+        may_park,
         resumes_fiber,
         indirect_sigs,
         direct_callees,
@@ -424,11 +438,15 @@ pub fn compile_library_wasm(
 /// - `holds_jit` is `true` when the domain holds a `GrantKind::Jit` capability (dynamic `Jit.install`
 ///   slots `>= total_funcs` are not mirrored into the static PIC table, so functions using
 ///   `CallIndirect` stay on the interpreter to preserve oracle parity, `INVARIANTS.md` #9).
+/// - `parks` is `true` when the host driver runs emitted frames under JSPI suspending bounces
+///   (`WebAssembly.Suspending` / `WebAssembly.promising`), allowing `may_park` leaves to bounce
+///   and park cleanly.
 pub fn compute_linked_pic_eligibility(
     libs: &[(&PicWasmLib, u32, &[PicGotCallTarget])],
     import_sigs: &HashMap<u32, FuncType>,
     table_size: u32,
     holds_jit: bool,
+    parks: bool,
 ) -> LinkedPicEligibility {
     let total_funcs: usize = libs.iter().map(|(l, _, _)| l.emitted.len()).sum();
     let mut emitted = vec![false; total_funcs];
@@ -464,7 +482,9 @@ pub fn compute_linked_pic_eligibility(
             resumes_fiber[g] = s.resumes_fiber[fi];
             indirect_sigs[g] = &s.indirect_sigs[fi];
 
-            let mut is_bad = s.local_bad[fi] || (!lib.emitted[fi] && !s.bounceable_leaf[fi]);
+            let mut is_bad = s.local_bad[fi]
+                || (!parks && s.may_park[fi])
+                || (!lib.emitted[fi] && !s.bounceable_leaf[fi]);
             if holds_jit && !s.indirect_sigs[fi].is_empty() {
                 is_bad = true;
             }
@@ -602,7 +622,7 @@ pub(crate) fn call_sym_sig(m: &Module, import: u32) -> Option<&FuncType> {
 fn pic_cap_or_dyn_import_may_park(f: &temen_ir::Func) -> bool {
     use temen_ir::cap_id;
     f.iter_insts().any(|i| match i {
-        Inst::CallImportDyn { .. } | Inst::CallImport { .. } => true,
+        Inst::CallImportDyn { .. } => true,
         Inst::CapCall { idx, .. } => {
             let c = f.cap_call(*idx);
             match c.type_id {
@@ -946,8 +966,13 @@ block 0 (vx: i32) {
         //   f1 is bad (call.dyn (i64)->(i64) could hit f2)
         //   f0 stays ELIGIBLE (call.dyn (i32)->(i32) cannot hit f2!)
         //   f3 stays ELIGIBLE (bounceable sync import 1 gets synthetic table slot >= 4)
-        let elig =
-            compute_linked_pic_eligibility(&[(&lib, 0, &call_targets)], &import_sigs, 4, false);
+        let elig = compute_linked_pic_eligibility(
+            &[(&lib, 0, &call_targets)],
+            &import_sigs,
+            4,
+            false,
+            false,
+        );
         assert_eq!(elig.eligible, vec![true, false, false, true]);
         assert_eq!(elig.import_slot_map.get(&1), Some(&4));
         assert_eq!(elig.import_bounce_slots.len(), 1);
@@ -956,8 +981,13 @@ block 0 (vx: i32) {
 
         // With `holds_jit = true`: f0 (which has `call.dyn`) also becomes ineligible, while f3
         // (direct `call.sym` to sync host import, no `call.dyn`) stays eligible!
-        let elig_jit =
-            compute_linked_pic_eligibility(&[(&lib, 0, &call_targets)], &import_sigs, 4, true);
+        let elig_jit = compute_linked_pic_eligibility(
+            &[(&lib, 0, &call_targets)],
+            &import_sigs,
+            4,
+            true,
+            false,
+        );
         assert_eq!(elig_jit.eligible, vec![false, false, false, true]);
 
         // Verify batched bounce-shim bundle for the synthetic import slot validates cleanly.
@@ -975,5 +1005,67 @@ block 0 (vx: i32) {
         wasmparser::Validator::new()
             .validate_all(&shims)
             .expect("shim bundle validates");
+    }
+
+    #[test]
+    fn pic_parks_flag_admits_may_park_callers_and_sync_call_import_does_not_poison() {
+        // f0: calls f1 (a may_park non-builtin interface CapCall leaf) and f2 (a sync CallImport leaf).
+        // f1: executes CapCall to non-builtin iface 0x1000_0000 (may_park = true, local_bad = false).
+        // f2: executes CallImport 0 (not in non_bounceable_imports -> bounceable leaf, !may_park).
+        // f3: calls f2 only (eligible even when parks = false!).
+        let src = r#"
+memory 18
+type 0 func (i32) -> (i32)
+import 0 func "sync_host" 0
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  va = call 1 (vx)
+  vb = call 2 (va)
+  return vb
+}
+}
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  vh = i32.const 1
+  vr = call.cap 268435456 0 (i32) -> (i32) vh (vx)
+  return vr
+}
+}
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  vr = call.import 0 (vx)
+  return vr
+}
+}
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  vr = call 2 (vx)
+  return vr
+}
+}
+"#;
+        let lib =
+            compile_library_wasm(&parse_and_verify(src), false, 12, &["posix_fork"]).expect("pic");
+        wasmparser::Validator::new()
+            .validate_all(&lib.wasm)
+            .expect("pic wasm validates");
+        // f0 and f3 emit; f1 (CapCall) and f2 (CallImport) are bounceable leaves.
+        assert_eq!(lib.emitted, vec![true, false, false, true]);
+        assert_eq!(lib.summary.local_bad, vec![false, false, false, false]);
+        assert_eq!(lib.summary.may_park, vec![false, true, false, false]);
+        assert_eq!(lib.summary.bounceable_leaf, vec![false, true, true, false]);
+
+        let import_sigs = HashMap::new();
+        // parks = false: f1 is bad (may_park) -> f0 is ineligible; f3 (calls sync f2 only) stays eligible!
+        let elig_no_park =
+            compute_linked_pic_eligibility(&[(&lib, 0, &[])], &import_sigs, 4, false, false);
+        assert_eq!(elig_no_park.eligible, vec![false, false, false, true]);
+        assert_eq!(elig_no_park.func_bounce_slots, vec![2]);
+
+        // parks = true: f1 is bounceable under JSPI -> both f0 and f3 are eligible, and both f1 & f2 get bounce shims!
+        let elig_park =
+            compute_linked_pic_eligibility(&[(&lib, 0, &[])], &import_sigs, 4, false, true);
+        assert_eq!(elig_park.eligible, vec![true, false, false, true]);
+        assert_eq!(elig_park.func_bounce_slots, vec![1, 2]);
     }
 }

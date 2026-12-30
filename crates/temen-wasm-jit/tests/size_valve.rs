@@ -12,7 +12,7 @@
 fn module_with_padded_callee(n: usize) -> temen_ir::Module {
     let mut loads = String::new();
     for i in 0..n {
-        loads.push_str(&format!("  vp{i} = i64.load v0\n"));
+        loads.push_str(&format!("  vp{i} = v128.load v0\n"));
     }
     let src = format!(
         r#"memory 17
@@ -39,7 +39,7 @@ block 0 (v0: i64) {{
 /// module compiles — the SQLite-dispatcher shape. An under-cap twin emits both functions.
 #[test]
 fn oversized_function_stays_interpreter_resident_and_the_module_still_emits() {
-    // ~55k loads ⇒ estimate ≈ 55k × 128 B ≈ 7 MB, over the 6.5 MB cap.
+    // ~55k v128 loads ⇒ estimate ≈ 55k × 128 B ≈ 7 MB, over the 6.5 MB cap.
     let big = module_with_padded_callee(55_000);
     let (wasm, emitted) = temen_wasm_jit::compile_module_reactor(&big, 0, false).expect(
         "module compiles — the over-cap callee falls to a cross-tier leaf, not a hard fail",
