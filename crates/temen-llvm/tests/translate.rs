@@ -17096,3 +17096,394 @@ define i64 @run() {
     let got = run_ll_i64("vec_i128_slp_pack_trunc_and_extract_3541", ll);
     assert_eq!(got, expected);
 }
+
+#[test]
+fn wide_mul_signed_and_unsigned_no_cross_terms_3542() {
+    // Signed and unsigned 64->128 widening multiplies must lower to a single `Inst::WideMul`
+    // with zero scalar cross-product multiplies (#3542), and match exact 128-bit arithmetic
+    // across boundary values (including `i64::MIN * -1`, `u64::MAX * u64::MAX`, mixed sext*zext).
+    let ll = r#"
+define i64 @smul_hi(i64 %a, i64 %b) {
+  %sa = sext i64 %a to i128
+  %sb = sext i64 %b to i128
+  %p = mul i128 %sa, %sb
+  %hi = lshr i128 %p, 64
+  %r = trunc i128 %hi to i64
+  ret i64 %r
+}
+
+define i64 @umul_hi(i64 %a, i64 %b) {
+  %za = zext i64 %a to i128
+  %zb = zext i64 %b to i128
+  %p = mul i128 %za, %zb
+  %hi = lshr i128 %p, 64
+  %r = trunc i128 %hi to i64
+  ret i64 %r
+}
+
+define i64 @smul_neg_const_hi(i64 %a) {
+  %sa = sext i64 %a to i128
+  %p = mul i128 %sa, -19
+  %hi = lshr i128 %p, 64
+  %r = trunc i128 %hi to i64
+  ret i64 %r
+}
+
+define i64 @mixed_sext_zext_hi(i64 %a, i64 %b) {
+  %sa = sext i64 %a to i128
+  %zb = zext i64 %b to i128
+  %p = mul i128 %sa, %zb
+  %hi = lshr i128 %p, 64
+  %r = trunc i128 %hi to i64
+  ret i64 %r
+}
+"#;
+    let t = temen_llvm::translate_ll_str(ll).expect("translate wide_mul");
+    temen_verify::verify_module(&t.module).expect("verify wide_mul");
+
+    let count_insts = |name: &str, pred: &dyn Fn(&temen_ir::Inst) -> bool| -> usize {
+        let fi = t.exports.iter().find(|(n, _)| n == name).unwrap().1 as usize;
+        t.module.funcs[fi].insts.iter().filter(|i| pred(i)).count()
+    };
+    assert_eq!(
+        count_insts("smul_hi", &|i| matches!(
+            i,
+            temen_ir::Inst::WideMul { signed: true, .. }
+        )),
+        1,
+        "smul_hi must emit signed WideMul"
+    );
+    assert_eq!(
+        count_insts("smul_hi", &|i| matches!(
+            i,
+            temen_ir::Inst::IntBin {
+                op: temen_ir::BinOp::Mul,
+                ..
+            }
+        )),
+        0,
+        "smul_hi must emit zero scalar Mul cross-products"
+    );
+    assert_eq!(
+        count_insts("umul_hi", &|i| matches!(
+            i,
+            temen_ir::Inst::WideMul { signed: false, .. }
+        )),
+        1,
+        "umul_hi must emit unsigned WideMul"
+    );
+    assert_eq!(
+        count_insts("umul_hi", &|i| matches!(
+            i,
+            temen_ir::Inst::IntBin {
+                op: temen_ir::BinOp::Mul,
+                ..
+            }
+        )),
+        0,
+        "umul_hi must emit zero scalar Mul cross-products"
+    );
+    assert_eq!(
+        count_insts("smul_neg_const_hi", &|i| matches!(
+            i,
+            temen_ir::Inst::WideMul { signed: true, .. }
+        )),
+        1,
+        "smul_neg_const_hi must emit signed WideMul for negative i64 constant"
+    );
+    assert_eq!(
+        count_insts("mixed_sext_zext_hi", &|i| matches!(
+            i,
+            temen_ir::Inst::IntBin {
+                op: temen_ir::BinOp::Mul,
+                ..
+            }
+        )),
+        1,
+        "mixed sext*zext must drop the zero cross-product and keep only 1 scalar Mul"
+    );
+
+    let eval = |name: &str, args: &[i64]| -> i64 {
+        let entry = t.exports.iter().find(|(n, _)| n == name).unwrap().1;
+        let mut full = vec![Value::I64(t.entry_sp as i64)];
+        for &a in args {
+            full.push(Value::I64(a));
+        }
+        let mut fuel = 1_000_000u64;
+        let interp = temen_interp::run(&t.module, entry, &full, &mut fuel).expect("interp");
+        let Value::I64(got) = interp[0] else {
+            panic!("expected i64");
+        };
+        let slots: Vec<i64> = full.iter().map(to_slot).collect();
+        match temen_jit::compile_and_run(&t.module, entry, &slots).expect("jit") {
+            JitOutcome::Returned(v) => assert_eq!(v[0], got, "{name}({args:?}) JIT mismatch"),
+            other => panic!("unexpected JIT outcome: {other:?}"),
+        }
+        got
+    };
+
+    let pairs = [
+        (0i64, 0i64),
+        (i64::MIN, -1),
+        (i64::MIN, i64::MIN),
+        (i64::MAX, i64::MAX),
+        (-1, -1),
+        (-7, 1_000_000_000_000_000_003),
+        (0x1234_5678_9abc_def0, -0x0fed_cba9_8765_4321),
+    ];
+    for (a, b) in pairs {
+        let want_s = ((i128::from(a) * i128::from(b)) >> 64) as i64;
+        assert_eq!(eval("smul_hi", &[a, b]), want_s, "smul_hi({a}, {b})");
+        let want_u = ((u128::from(a as u64) * u128::from(b as u64)) >> 64) as i64;
+        assert_eq!(eval("umul_hi", &[a, b]), want_u, "umul_hi({a}, {b})");
+        let want_c = ((i128::from(a) * -19i128) >> 64) as i64;
+        assert_eq!(
+            eval("smul_neg_const_hi", &[a]),
+            want_c,
+            "smul_neg_const_hi({a})"
+        );
+        let want_m = (i128::from(a).wrapping_mul(b as u64 as i128) >> 64) as i64;
+        assert_eq!(
+            eval("mixed_sext_zext_hi", &[a, b]),
+            want_m,
+            "mixed_sext_zext_hi({a}, {b})"
+        );
+    }
+}
+
+#[test]
+fn overflow_mul_uses_wide_mul_no_div_3542() {
+    // `llvm.{u,s}mul.with.overflow.i64` must lower via `Inst::WideMul` (and i32 via i64 widening)
+    // with zero `DivU`/`DivS` instructions — faster and never traps on `MIN * -1` (#3542).
+    let ll = r#"
+declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
+declare { i32, i1 } @llvm.umul.with.overflow.i32(i32, i32)
+declare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)
+
+define i64 @umul64_ov(i64 %a, i64 %b) {
+  %p = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %a, i64 %b)
+  %lo = extractvalue { i64, i1 } %p, 0
+  %ov = extractvalue { i64, i1 } %p, 1
+  %ov64 = zext i1 %ov to i64
+  %s = shl i64 %ov64, 63
+  %r = xor i64 %lo, %s
+  ret i64 %r
+}
+
+define i64 @smul64_ov(i64 %a, i64 %b) {
+  %p = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %a, i64 %b)
+  %lo = extractvalue { i64, i1 } %p, 0
+  %ov = extractvalue { i64, i1 } %p, 1
+  %ov64 = zext i1 %ov to i64
+  %s = shl i64 %ov64, 63
+  %r = xor i64 %lo, %s
+  ret i64 %r
+}
+
+define i64 @smul32_ov(i32 %a, i32 %b) {
+  %p = call { i32, i1 } @llvm.smul.with.overflow.i32(i32 %a, i32 %b)
+  %lo = extractvalue { i32, i1 } %p, 0
+  %ov = extractvalue { i32, i1 } %p, 1
+  %lo64 = zext i32 %lo to i64
+  %ov64 = zext i1 %ov to i64
+  %s = shl i64 %ov64, 32
+  %r = or i64 %lo64, %s
+  ret i64 %r
+}
+
+define i64 @umul32_ov(i32 %a, i32 %b) {
+  %p = call { i32, i1 } @llvm.umul.with.overflow.i32(i32 %a, i32 %b)
+  %lo = extractvalue { i32, i1 } %p, 0
+  %ov = extractvalue { i32, i1 } %p, 1
+  %lo64 = zext i32 %lo to i64
+  %ov64 = zext i1 %ov to i64
+  %s = shl i64 %ov64, 32
+  %r = or i64 %lo64, %s
+  ret i64 %r
+}
+"#;
+    let t = temen_llvm::translate_ll_str(ll).expect("translate overflow mul");
+    temen_verify::verify_module(&t.module).expect("verify overflow mul");
+
+    for f in &t.module.funcs {
+        assert!(
+            !f.insts.iter().any(|i| matches!(
+                i,
+                temen_ir::Inst::IntBin {
+                    op: temen_ir::BinOp::DivU | temen_ir::BinOp::DivS,
+                    ..
+                }
+            )),
+            "mul.with.overflow must not emit DivU/DivS"
+        );
+    }
+    let has_wide = |name: &str, signed: bool| -> bool {
+        let fi = t.exports.iter().find(|(n, _)| n == name).unwrap().1 as usize;
+        t.module.funcs[fi]
+            .insts
+            .iter()
+            .any(|i| matches!(i, temen_ir::Inst::WideMul { signed: s, .. } if *s == signed))
+    };
+    assert!(has_wide("umul64_ov", false));
+    assert!(has_wide("smul64_ov", true));
+
+    let eval64 = |name: &str, a: i64, b: i64| -> i64 {
+        let entry = t.exports.iter().find(|(n, _)| n == name).unwrap().1;
+        let args = [Value::I64(t.entry_sp as i64), Value::I64(a), Value::I64(b)];
+        let mut fuel = 1_000_000u64;
+        let Value::I64(got) =
+            temen_interp::run(&t.module, entry, &args, &mut fuel).expect("interp")[0]
+        else {
+            panic!("expected i64");
+        };
+        let slots: Vec<i64> = args.iter().map(to_slot).collect();
+        match temen_jit::compile_and_run(&t.module, entry, &slots).expect("jit") {
+            JitOutcome::Returned(v) => assert_eq!(v[0], got),
+            other => panic!("unexpected JIT outcome: {other:?}"),
+        }
+        got
+    };
+    for (a, b) in [
+        (0i64, i64::MIN),
+        (i64::MIN, -1),
+        (i64::MIN, 1),
+        (i64::MAX, 1),
+        (i64::MAX, 2),
+        (-1, -1),
+        (1 << 32, 1 << 32),
+        (1 << 31, 1 << 32),
+    ] {
+        let (ulo, uov) = (a as u64).overflowing_mul(b as u64);
+        assert_eq!(
+            eval64("umul64_ov", a, b),
+            (ulo ^ ((uov as u64) << 63)) as i64,
+            "umul64_ov({a}, {b})"
+        );
+        let (slo, sov) = a.overflowing_mul(b);
+        assert_eq!(
+            eval64("smul64_ov", a, b),
+            ((slo as u64) ^ ((sov as u64) << 63)) as i64,
+            "smul64_ov({a}, {b})"
+        );
+    }
+
+    let eval32 = |name: &str, a: i32, b: i32| -> i64 {
+        let entry = t.exports.iter().find(|(n, _)| n == name).unwrap().1;
+        let args = [Value::I64(t.entry_sp as i64), Value::I32(a), Value::I32(b)];
+        let mut fuel = 1_000_000u64;
+        let Value::I64(got) =
+            temen_interp::run(&t.module, entry, &args, &mut fuel).expect("interp")[0]
+        else {
+            panic!("expected i64");
+        };
+        let slots: Vec<i64> = args.iter().map(to_slot).collect();
+        match temen_jit::compile_and_run(&t.module, entry, &slots).expect("jit") {
+            JitOutcome::Returned(v) => assert_eq!(v[0], got),
+            other => panic!("unexpected JIT outcome: {other:?}"),
+        }
+        got
+    };
+    for (a, b) in [
+        (i32::MIN, -1),
+        (i32::MIN, 1),
+        (i32::MAX, 2),
+        (0, i32::MIN),
+        (-1, -1),
+        (65536, 65536),
+    ] {
+        let (slo, sov) = a.overflowing_mul(b);
+        assert_eq!(
+            eval32("smul32_ov", a, b),
+            (u64::from(slo as u32) | ((sov as u64) << 32)) as i64
+        );
+        let (ulo, uov) = (a as u32).overflowing_mul(b as u32);
+        assert_eq!(
+            eval32("umul32_ov", a, b),
+            (u64::from(ulo) | ((uov as u64) << 32)) as i64
+        );
+    }
+}
+
+#[test]
+fn overflow_uadd_usub_carry_chain_lowers_to_wide_add_sub_3542() {
+    // `llvm.{uadd,usub}.with.overflow.i64` carry/borrow feeding a high-word add/sub fuses into
+    // `Inst::WideAddSub` (#3542) and matches exact 128-bit add/sub across all carry boundaries.
+    let ll = r#"
+declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)
+
+define i64 @add128_hi(i64 %al, i64 %ah, i64 %bl, i64 %bh) {
+  %p = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %al, i64 %bl)
+  %c = extractvalue { i64, i1 } %p, 1
+  %c64 = zext i1 %c to i64
+  %s = add i64 %ah, %bh
+  %hi = add i64 %s, %c64
+  ret i64 %hi
+}
+
+define i64 @sub128_hi(i64 %al, i64 %ah, i64 %bl, i64 %bh) {
+  %p = call { i64, i1 } @llvm.usub.with.overflow.i64(i64 %al, i64 %bl)
+  %b = extractvalue { i64, i1 } %p, 1
+  %b64 = zext i1 %b to i64
+  %d = sub i64 %ah, %bh
+  %hi = sub i64 %d, %b64
+  ret i64 %hi
+}
+"#;
+    let t = temen_llvm::translate_ll_str(ll).expect("translate carry chain");
+    temen_verify::verify_module(&t.module).expect("verify carry chain");
+
+    let has_wide_addsub = |name: &str, sub: bool| -> bool {
+        let fi = t.exports.iter().find(|(n, _)| n == name).unwrap().1 as usize;
+        t.module.funcs[fi]
+            .insts
+            .iter()
+            .any(|i| matches!(i, temen_ir::Inst::WideAddSub { sub: s, .. } if *s == sub))
+    };
+    assert!(has_wide_addsub("add128_hi", false));
+    assert!(has_wide_addsub("sub128_hi", true));
+
+    let eval = |name: &str, al: u64, ah: u64, bl: u64, bh: u64| -> u64 {
+        let entry = t.exports.iter().find(|(n, _)| n == name).unwrap().1;
+        let args = [
+            Value::I64(t.entry_sp as i64),
+            Value::I64(al as i64),
+            Value::I64(ah as i64),
+            Value::I64(bl as i64),
+            Value::I64(bh as i64),
+        ];
+        let mut fuel = 1_000_000u64;
+        let Value::I64(got) =
+            temen_interp::run(&t.module, entry, &args, &mut fuel).expect("interp")[0]
+        else {
+            panic!("expected i64");
+        };
+        let slots: Vec<i64> = args.iter().map(to_slot).collect();
+        match temen_jit::compile_and_run(&t.module, entry, &slots).expect("jit") {
+            JitOutcome::Returned(v) => assert_eq!(v[0], got),
+            other => panic!("unexpected JIT outcome: {other:?}"),
+        }
+        got as u64
+    };
+
+    for &(al, ah, bl, bh) in &[
+        (0u64, 0u64, 0u64, 0u64),
+        (u64::MAX, 0, 1, 0),
+        (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+        (0, 10, 1, 3),
+        (5, 0, 5, 0),
+        (0x8000_0000_0000_0000, 42, 0x8000_0000_0000_0000, 7),
+    ] {
+        let a = (u128::from(ah) << 64) | u128::from(al);
+        let b = (u128::from(bh) << 64) | u128::from(bl);
+        assert_eq!(
+            eval("add128_hi", al, ah, bl, bh),
+            (a.wrapping_add(b) >> 64) as u64
+        );
+        assert_eq!(
+            eval("sub128_hi", al, ah, bl, bh),
+            (a.wrapping_sub(b) >> 64) as u64
+        );
+    }
+}
