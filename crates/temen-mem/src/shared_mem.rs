@@ -266,6 +266,56 @@ unsafe fn ptr_write_from(ptr: *mut u8, len: usize, off: u64, src: &[u8]) {
     }
 }
 
+/// Fast single-word relaxed atomic read on `[0, len)` (`#2969`), falling back to byte atomics for
+/// unaligned or tail-straddling reads so concurrent guest data races remain UB-free.
+///
+/// # Safety
+/// `ptr` must point to a valid mapping of `[0, len)` bytes for the duration of the call.
+#[cfg(all(any(unix, windows), not(miri)))]
+#[inline]
+unsafe fn ptr_read_word(ptr: *mut u8, len: usize, off: u64, width: u32) -> u64 {
+    use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+    let (start, w) = (off as usize, width as usize);
+    if start.is_multiple_of(w) && start.checked_add(w).is_some_and(|e| e <= len) {
+        let p = unsafe { ptr.add(start) };
+        return match w {
+            1 => u64::from(unsafe { AtomicU8::from_ptr(p).load(Relaxed) }),
+            2 => u64::from(unsafe { AtomicU16::from_ptr(p.cast::<u16>()).load(Relaxed) }),
+            4 => u64::from(unsafe { AtomicU32::from_ptr(p.cast::<u32>()).load(Relaxed) }),
+            8 => unsafe { AtomicU64::from_ptr(p.cast::<u64>()).load(Relaxed) },
+            _ => 0,
+        };
+    }
+    let mut buf = [0u8; 8];
+    unsafe { ptr_read_into(ptr, len, off, &mut buf[..w.min(8)]) };
+    u64::from_le_bytes(buf)
+}
+
+/// Fast single-word relaxed atomic write on `[0, len)` (`#2969`), falling back to byte atomics for
+/// unaligned or tail-straddling writes so concurrent guest data races remain UB-free.
+///
+/// # Safety
+/// `ptr` must point to a valid writable mapping of `[0, len)` bytes for the duration of the call.
+#[cfg(all(any(unix, windows), not(miri)))]
+#[inline]
+unsafe fn ptr_write_word(ptr: *mut u8, len: usize, off: u64, width: u32, val: u64) {
+    use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+    let (start, w) = (off as usize, width as usize);
+    if start.is_multiple_of(w) && start.checked_add(w).is_some_and(|e| e <= len) {
+        let p = unsafe { ptr.add(start) };
+        match w {
+            1 => unsafe { AtomicU8::from_ptr(p).store(val as u8, Relaxed) },
+            2 => unsafe { AtomicU16::from_ptr(p.cast::<u16>()).store(val as u16, Relaxed) },
+            4 => unsafe { AtomicU32::from_ptr(p.cast::<u32>()).store(val as u32, Relaxed) },
+            8 => unsafe { AtomicU64::from_ptr(p.cast::<u64>()).store(val, Relaxed) },
+            _ => {}
+        }
+        return;
+    }
+    let bytes = val.to_le_bytes();
+    unsafe { ptr_write_from(ptr, len, off, &bytes[..w.min(8)]) };
+}
+
 // ================================ Platform SharedMem ================================
 
 #[cfg(all(unix, not(miri)))]
@@ -562,6 +612,31 @@ mod imp {
         }
 
         #[inline]
+        pub fn try_read_word(&self, off: u64, width: u32) -> Option<u64> {
+            if self.file_backed {
+                let mut buf = [0u8; 8];
+                let w = (width as usize).min(8);
+                if !self.try_read_into(off, &mut buf[..w]) {
+                    return None;
+                }
+                return Some(u64::from_le_bytes(buf));
+            }
+            // SAFETY: `self.ptr` maps `[0, self.len)` RW.
+            Some(unsafe { ptr_read_word(self.ptr, self.len, off, width) })
+        }
+
+        #[inline]
+        pub fn try_write_word(&self, off: u64, width: u32, val: u64) -> bool {
+            if self.file_backed {
+                let bytes = val.to_le_bytes();
+                return self.try_write_from(off, &bytes[..(width as usize).min(8)]);
+            }
+            // SAFETY: `self.ptr` maps `[0, self.len)` RW.
+            unsafe { ptr_write_word(self.ptr, self.len, off, width, val) };
+            true
+        }
+
+        #[inline]
         pub fn atomic_load(&self, off: u64, width: u32) -> u64 {
             self.try_atomic_load(off, width).unwrap_or(0)
         }
@@ -755,6 +830,19 @@ mod imp {
         }
 
         #[inline]
+        pub fn try_read_word(&self, off: u64, width: u32) -> Option<u64> {
+            // SAFETY: `self.ptr` maps `[0, cap)` with `self.len <= cap`.
+            Some(unsafe { ptr_read_word(self.ptr, self.len, off, width) })
+        }
+
+        #[inline]
+        pub fn try_write_word(&self, off: u64, width: u32, val: u64) -> bool {
+            // SAFETY: `self.ptr` maps `[0, cap)` RW with `self.len <= cap`.
+            unsafe { ptr_write_word(self.ptr, self.len, off, width, val) };
+            true
+        }
+
+        #[inline]
         pub fn try_atomic_load(&self, off: u64, width: u32) -> Option<u64> {
             Some(self.atomic_load(off, width))
         }
@@ -897,6 +985,17 @@ mod imp {
         #[inline]
         pub fn try_write_from(&self, off: u64, src: &[u8]) -> bool {
             self.write_from(off, src);
+            true
+        }
+
+        #[inline]
+        pub fn try_read_word(&self, off: u64, width: u32) -> Option<u64> {
+            Some(self.region.read_word(off, width))
+        }
+
+        #[inline]
+        pub fn try_write_word(&self, off: u64, width: u32, val: u64) -> bool {
+            self.region.write_word(off, width, val);
             true
         }
 

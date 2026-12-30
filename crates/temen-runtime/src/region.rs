@@ -339,6 +339,22 @@ impl SharedBacking for RuntimeSharedRegion {
     }
 
     #[inline]
+    fn try_read_word(&self, off: u64, width: u32) -> Option<u64> {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_read_word(off, width),
+            RegionStorage::External(b) => b.try_read_word(off, width),
+        }
+    }
+
+    #[inline]
+    fn try_write_word(&self, off: u64, width: u32, val: u64) -> bool {
+        match &self.mem {
+            RegionStorage::Owned(m) => m.try_write_word(off, width, val),
+            RegionStorage::External(b) => b.try_write_word(off, width, val),
+        }
+    }
+
+    #[inline]
     fn try_atomic_load(&self, off: u64, width: u32) -> Option<u64> {
         match &self.mem {
             RegionStorage::Owned(m) => m.try_atomic_load(off, width),

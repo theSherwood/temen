@@ -611,6 +611,24 @@ pub trait SharedBacking: Send + Sync {
         true
     }
 
+    /// Fault-safe single-word little-endian read of `width` (`1|2|4|8`) bytes (`#2969`).
+    #[inline]
+    fn try_read_word(&self, off: u64, width: u32) -> Option<u64> {
+        let mut buf = [0u8; 8];
+        let w = (width as usize).min(8);
+        if !self.try_read_into(off, &mut buf[..w]) {
+            return None;
+        }
+        Some(u64::from_le_bytes(buf))
+    }
+
+    /// Fault-safe single-word little-endian write of `width` (`1|2|4|8`) bytes (`#2969`).
+    #[inline]
+    fn try_write_word(&self, off: u64, width: u32, val: u64) -> bool {
+        let bytes = val.to_le_bytes();
+        self.try_write_from(off, &bytes[..(width as usize).min(8)])
+    }
+
     /// Fault-safe SeqCst atomic load returning `None` when an externally truncated host file
     /// cannot satisfy `[off, off + width)` (`#3005`).
     fn try_atomic_load(&self, off: u64, width: u32) -> Option<u64> {

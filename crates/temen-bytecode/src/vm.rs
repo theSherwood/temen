@@ -97,8 +97,13 @@ pub struct MemView<'a> {
     /// Virtual-memory page size (power of two, matches `GuestMem::page_size()`).
     pub page_size: u64,
     /// Optional map from page index (`eff / page_size`) to a §13 `SharedRegion` alias (`None` on
-    /// the common unaliased fast path).
+    /// the common unaliased or flat-backed fast path).
     pub backed_pages: Option<&'a BTreeMap<u64, BackedPage>>,
+    /// Base page index covered by [`Self::backed_flat`] (`0` when `backed_flat` is empty).
+    pub backed_base_page: u64,
+    /// Flat page-indexed slice of §13 `SharedRegion` aliases covering
+    /// `[backed_base_page .. backed_base_page + backed_flat.len())` (`#2969`).
+    pub backed_flat: &'a [Option<BackedPage>],
     /// §2.2 demand-paged declared window byte limit (`0` when not demand-paged). Unmapped pages
     /// (`PageProt::None`) in `[null_guard, demand_limit)` surface as [`Step::PageFault`] instead
     /// of trapping `MemoryFault`.
@@ -120,6 +125,8 @@ impl<'a> MemView<'a> {
         null_guard: 0,
         page_size: 4096,
         backed_pages: None,
+        backed_base_page: 0,
+        backed_flat: &[],
         demand_limit: 0,
     };
 
@@ -275,23 +282,33 @@ impl<'a> MemView<'a> {
     }
 
     #[inline]
+    fn lookup_backed(&self, pg: u64) -> Option<(&dyn SharedBacking, u64)> {
+        if !self.backed_flat.is_empty() {
+            let rel = pg.checked_sub(self.backed_base_page)? as usize;
+            let bp = self.backed_flat.get(rel)?.as_ref()?;
+            return Some((bp.backing.as_ref(), bp.region_off));
+        }
+        let bp = self.backed_pages?.get(&pg)?;
+        Some((bp.backing.as_ref(), bp.region_off))
+    }
+
+    #[inline]
     fn read_bytes_raw(&self, region: &Region, eff: u64, out: &mut [u8]) -> Result<(), MemErr> {
-        let Some(backed) = self.backed_pages else {
+        if self.backed_pages.is_none() && self.backed_flat.is_empty() {
             region.read_into(eff, out);
             return Ok(());
-        };
+        }
         let page = self.page();
+        let shift = page.trailing_zeros();
+        let mask = page - 1;
         let mut cur = eff;
         let mut done = 0usize;
         while done < out.len() {
-            let pg = cur / page;
-            let pg_off = cur % page;
+            let pg = cur >> shift;
+            let pg_off = cur & mask;
             let chunk = ((page - pg_off) as usize).min(out.len() - done);
-            if let Some(bp) = backed.get(&pg) {
-                if !bp
-                    .backing
-                    .try_read_into(bp.region_off + pg_off, &mut out[done..done + chunk])
-                {
+            if let Some((backing, region_off)) = self.lookup_backed(pg) {
+                if !backing.try_read_into(region_off + pg_off, &mut out[done..done + chunk]) {
                     return Err(MemErr::Trap(Trap::MemoryFault));
                 }
             } else {
@@ -305,22 +322,21 @@ impl<'a> MemView<'a> {
 
     #[inline]
     fn write_bytes_raw(&self, region: &Region, eff: u64, src: &[u8]) -> Result<(), MemErr> {
-        let Some(backed) = self.backed_pages else {
+        if self.backed_pages.is_none() && self.backed_flat.is_empty() {
             region.write_from(eff, src);
             return Ok(());
-        };
+        }
         let page = self.page();
+        let shift = page.trailing_zeros();
+        let mask = page - 1;
         let mut cur = eff;
         let mut done = 0usize;
         while done < src.len() {
-            let pg = cur / page;
-            let pg_off = cur % page;
+            let pg = cur >> shift;
+            let pg_off = cur & mask;
             let chunk = ((page - pg_off) as usize).min(src.len() - done);
-            if let Some(bp) = backed.get(&pg) {
-                if !bp
-                    .backing
-                    .try_write_from(bp.region_off + pg_off, &src[done..done + chunk])
-                {
+            if let Some((backing, region_off)) = self.lookup_backed(pg) {
+                if !backing.try_write_from(region_off + pg_off, &src[done..done + chunk]) {
                     return Err(MemErr::Trap(Trap::MemoryFault));
                 }
             } else {
@@ -334,7 +350,18 @@ impl<'a> MemView<'a> {
 
     #[inline]
     fn read_word_raw(&self, region: &Region, eff: u64, width: u32) -> Result<u64, MemErr> {
-        if self.backed_pages.is_none() {
+        if self.backed_pages.is_none() && self.backed_flat.is_empty() {
+            return Ok(region.read_word(eff, width));
+        }
+        let page = self.page();
+        let pg_off = eff & (page - 1);
+        if pg_off + u64::from(width) <= page {
+            let pg = eff >> page.trailing_zeros();
+            if let Some((backing, region_off)) = self.lookup_backed(pg) {
+                return backing
+                    .try_read_word(region_off + pg_off, width)
+                    .ok_or(MemErr::Trap(Trap::MemoryFault));
+            }
             return Ok(region.read_word(eff, width));
         }
         let mut buf = [0u8; 8];
@@ -350,7 +377,20 @@ impl<'a> MemView<'a> {
         width: u32,
         val: u64,
     ) -> Result<(), MemErr> {
-        if self.backed_pages.is_none() {
+        if self.backed_pages.is_none() && self.backed_flat.is_empty() {
+            region.write_word(eff, width, val);
+            return Ok(());
+        }
+        let page = self.page();
+        let pg_off = eff & (page - 1);
+        if pg_off + u64::from(width) <= page {
+            let pg = eff >> page.trailing_zeros();
+            if let Some((backing, region_off)) = self.lookup_backed(pg) {
+                if !backing.try_write_word(region_off + pg_off, width, val) {
+                    return Err(MemErr::Trap(Trap::MemoryFault));
+                }
+                return Ok(());
+            }
             region.write_word(eff, width, val);
             return Ok(());
         }
@@ -360,7 +400,7 @@ impl<'a> MemView<'a> {
 
     #[inline]
     fn copy_within_raw(&self, region: &Region, d: u64, s: u64, n: u64) -> Result<(), MemErr> {
-        if self.backed_pages.is_none() {
+        if self.backed_pages.is_none() && self.backed_flat.is_empty() {
             region.copy_within(d, s, n);
             return Ok(());
         }
@@ -373,24 +413,26 @@ impl<'a> MemView<'a> {
 
     #[inline]
     fn fill_raw(&self, region: &Region, d: u64, n: u64, b: u8) -> Result<(), MemErr> {
-        if self.backed_pages.is_none() {
+        if self.backed_pages.is_none() && self.backed_flat.is_empty() {
             region.fill(d, n, b);
             return Ok(());
         }
         let page = self.page();
+        let shift = page.trailing_zeros();
+        let mask = page - 1;
         let buf = [b; 4096];
         let mut cur = d;
         let mut rem = n;
         while rem > 0 {
-            let pg = cur / page;
-            let pg_off = cur % page;
+            let pg = cur >> shift;
+            let pg_off = cur & mask;
             let chunk = (page - pg_off).min(rem);
-            if let Some(bp) = self.backed_pages.and_then(|m| m.get(&pg)) {
+            if let Some((backing, region_off)) = self.lookup_backed(pg) {
                 let mut left = chunk;
-                let mut roff = bp.region_off + pg_off;
+                let mut roff = region_off + pg_off;
                 while left > 0 {
                     let k = (left as usize).min(buf.len());
-                    if !bp.backing.try_write_from(roff, &buf[..k]) {
+                    if !backing.try_write_from(roff, &buf[..k]) {
                         return Err(MemErr::Trap(Trap::MemoryFault));
                     }
                     roff += k as u64;
@@ -407,10 +449,10 @@ impl<'a> MemView<'a> {
 
     #[inline]
     fn atomic_load_raw(&self, region: &Region, eff: u64, width: u32) -> Result<u64, MemErr> {
-        if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
-            return bp
-                .backing
-                .try_atomic_load(bp.region_off + eff % self.page(), width)
+        let page = self.page();
+        if let Some((backing, region_off)) = self.lookup_backed(eff >> page.trailing_zeros()) {
+            return backing
+                .try_atomic_load(region_off + (eff & (page - 1)), width)
                 .ok_or(MemErr::Trap(Trap::MemoryFault));
         }
         Ok(region.atomic_load(eff, width))
@@ -424,11 +466,9 @@ impl<'a> MemView<'a> {
         width: u32,
         val: u64,
     ) -> Result<(), MemErr> {
-        if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
-            if !bp
-                .backing
-                .try_atomic_store(bp.region_off + eff % self.page(), width, val)
-            {
+        let page = self.page();
+        if let Some((backing, region_off)) = self.lookup_backed(eff >> page.trailing_zeros()) {
+            if !backing.try_atomic_store(region_off + (eff & (page - 1)), width, val) {
                 return Err(MemErr::Trap(Trap::MemoryFault));
             }
             return Ok(());
@@ -446,7 +486,8 @@ impl<'a> MemView<'a> {
         op: temen_ir::AtomicRmwOp,
         val: u64,
     ) -> Result<u64, MemErr> {
-        if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
+        let page = self.page();
+        if let Some((backing, region_off)) = self.lookup_backed(eff >> page.trailing_zeros()) {
             let code = match op {
                 temen_ir::AtomicRmwOp::Add => 0,
                 temen_ir::AtomicRmwOp::Sub => 1,
@@ -455,9 +496,8 @@ impl<'a> MemView<'a> {
                 temen_ir::AtomicRmwOp::Xor => 4,
                 temen_ir::AtomicRmwOp::Xchg => 5,
             };
-            return bp
-                .backing
-                .try_atomic_rmw(bp.region_off + eff % self.page(), width, code, val)
+            return backing
+                .try_atomic_rmw(region_off + (eff & (page - 1)), width, code, val)
                 .ok_or(MemErr::Trap(Trap::MemoryFault));
         }
         Ok(region.atomic_rmw(eff, width, rmw_op(op), val))
@@ -472,11 +512,11 @@ impl<'a> MemView<'a> {
         expected: u64,
         replacement: u64,
     ) -> Result<u64, MemErr> {
-        if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
-            return bp
-                .backing
+        let page = self.page();
+        if let Some((backing, region_off)) = self.lookup_backed(eff >> page.trailing_zeros()) {
+            return backing
                 .try_atomic_cmpxchg(
-                    bp.region_off + eff % self.page(),
+                    region_off + (eff & (page - 1)),
                     width,
                     expected,
                     replacement,
@@ -2749,6 +2789,94 @@ struct FastMem<'a> {
     write_fast: bool,
 }
 
+#[derive(Clone, Copy)]
+struct BackedFast<'a> {
+    backed_flat: &'a [Option<BackedPage>],
+    backed_base_page: u64,
+    backed_lo_byte: u64,
+    backed_hi_byte: u64,
+    page_shift: u32,
+    page_mask: u64,
+}
+
+impl<'a> BackedFast<'a> {
+    #[inline(always)]
+    fn read_word(
+        &self,
+        region: &Region,
+        mem: &MemView<'_>,
+        eff: u64,
+        width: u32,
+    ) -> Result<u64, MemErr> {
+        if eff >= self.backed_hi_byte || eff + u64::from(width) <= self.backed_lo_byte {
+            return Ok(region.read_word(eff, width));
+        }
+        self.read_word_aliased(region, mem, eff, width)
+    }
+
+    #[inline]
+    fn read_word_aliased(
+        &self,
+        region: &Region,
+        mem: &MemView<'_>,
+        eff: u64,
+        width: u32,
+    ) -> Result<u64, MemErr> {
+        let poff = eff & self.page_mask;
+        if poff + u64::from(width) <= self.page_mask + 1 {
+            let pg = eff >> self.page_shift;
+            if let Some(Some(bp)) = self.backed_flat.get((pg - self.backed_base_page) as usize) {
+                return bp
+                    .backing
+                    .try_read_word(bp.region_off + poff, width)
+                    .ok_or(MemErr::Trap(Trap::MemoryFault));
+            }
+            return Ok(region.read_word(eff, width));
+        }
+        mem.read_word_raw(region, eff, width)
+    }
+
+    #[inline(always)]
+    fn write_word(
+        &self,
+        region: &Region,
+        mem: &MemView<'_>,
+        eff: u64,
+        width: u32,
+        val: u64,
+    ) -> Result<(), MemErr> {
+        if eff >= self.backed_hi_byte || eff + u64::from(width) <= self.backed_lo_byte {
+            region.write_word(eff, width, val);
+            return Ok(());
+        }
+        self.write_word_aliased(region, mem, eff, width, val)
+    }
+
+    #[inline]
+    fn write_word_aliased(
+        &self,
+        region: &Region,
+        mem: &MemView<'_>,
+        eff: u64,
+        width: u32,
+        val: u64,
+    ) -> Result<(), MemErr> {
+        let poff = eff & self.page_mask;
+        if poff + u64::from(width) <= self.page_mask + 1 {
+            let pg = eff >> self.page_shift;
+            if let Some(Some(bp)) = self.backed_flat.get((pg - self.backed_base_page) as usize) {
+                if !bp.writable || !bp.backing.try_write_word(bp.region_off + poff, width, val) {
+                    return Err(MemErr::Trap(Trap::MemoryFault));
+                }
+                return Ok(());
+            }
+            region.write_word(eff, width, val);
+            return Ok(());
+        }
+        mem.write_word_raw(region, eff, width, val)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn slow_load32(mem: &MemView<'_>, addr: u64, offset: u64) -> Result<Reg, MemErr> {
@@ -2801,6 +2929,49 @@ fn slow_store_any(
     store_val(mem, region, eff, op, val)
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_hot_dispatch<const SINGLE_STEP: bool>(
+    code: &Code,
+    cur_unit_id: u32,
+    fn_table: Option<&BytecodeFnTable>,
+    state: &mut ExecStateInner,
+    mem: &MemView<'_>,
+    fuel: &mut FuelCell,
+    poll_word: &AtomicU64,
+    carrier_tls: &mut i64,
+    quantum: &mut u32,
+    max_call_depth: usize,
+) -> HotExit {
+    if SINGLE_STEP || !mem.backed_flat.is_empty() {
+        run_hot::<SINGLE_STEP, true>(
+            code,
+            cur_unit_id,
+            fn_table,
+            state,
+            mem,
+            fuel,
+            poll_word,
+            carrier_tls,
+            quantum,
+            max_call_depth,
+        )
+    } else {
+        run_hot::<SINGLE_STEP, false>(
+            code,
+            cur_unit_id,
+            fn_table,
+            state,
+            mem,
+            fuel,
+            poll_word,
+            carrier_tls,
+            quantum,
+            max_call_depth,
+        )
+    }
+}
+
 /// Zero-`Drop` register-cached hot dispatch loop (`#3247`).
 ///
 /// Keeps `(pc, base, f, ops, budget, fast_mem)` in locals across instructions and never
@@ -2809,7 +2980,7 @@ fn slow_store_any(
 /// single-step boundary is reached.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_hot<const SINGLE_STEP: bool>(
+fn run_hot<const SINGLE_STEP: bool, const HAS_BACKED: bool>(
     code: &Code,
     cur_unit_id: u32,
     fn_table: Option<&BytecodeFnTable>,
@@ -2840,20 +3011,38 @@ fn run_hot<const SINGLE_STEP: bool>(
     };
     let mut budget = initial_budget;
 
-    let fast_mem =
-        if mem.demand_limit == 0 && mem.page_prots.is_none() && mem.backed_pages.is_none() {
-            match (mem.region, mem.window) {
-                (Some(region), Some(window)) => Some(FastMem {
-                    region,
-                    window,
-                    null_guard: mem.null_guard,
-                    write_fast: mem.readonly_ranges.is_empty(),
-                }),
-                _ => None,
-            }
-        } else {
-            None
-        };
+    let fast_mem = if mem.demand_limit == 0
+        && mem.page_prots.is_none()
+        && (mem.backed_pages.is_none() || (HAS_BACKED && !mem.backed_flat.is_empty()))
+    {
+        match (mem.region, mem.window) {
+            (Some(region), Some(window)) => Some(FastMem {
+                region,
+                window,
+                null_guard: mem.null_guard,
+                write_fast: mem.readonly_ranges.is_empty(),
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let backed_fast = if HAS_BACKED && !mem.backed_flat.is_empty() {
+        let page = mem.page();
+        Some(BackedFast {
+            backed_flat: mem.backed_flat,
+            backed_base_page: mem.backed_base_page,
+            backed_lo_byte: mem.backed_base_page.saturating_mul(page),
+            backed_hi_byte: mem
+                .backed_base_page
+                .saturating_add(mem.backed_flat.len() as u64)
+                .saturating_mul(page),
+            page_shift: page.trailing_zeros(),
+            page_mask: page - 1,
+        })
+    } else {
+        None
+    };
 
     let has_tierup = state.tierup.is_some();
     let has_setjmps = !state.setjmps.is_empty();
@@ -3065,7 +3254,17 @@ fn run_hot<const SINGLE_STEP: bool>(
                             return HotExit::Trap(Trap::MemoryFault);
                         }
                     };
-                    Reg::from_i32(fm.region.read_word(eff, 4) as u32 as i32)
+                    if HAS_BACKED {
+                        if let Some(bm) = backed_fast {
+                            Reg::from_i32(
+                                hot_mem_try!(bm.read_word(fm.region, mem, eff, 4)) as u32 as i32
+                            )
+                        } else {
+                            Reg::from_i32(fm.region.read_word(eff, 4) as u32 as i32)
+                        }
+                    } else {
+                        Reg::from_i32(fm.region.read_word(eff, 4) as u32 as i32)
+                    }
                 } else {
                     hot_mem_try!(slow_load32(mem, a, offset))
                 };
@@ -3082,7 +3281,15 @@ fn run_hot<const SINGLE_STEP: bool>(
                             return HotExit::Trap(Trap::MemoryFault);
                         }
                     };
-                    Reg::from_i64(fm.region.read_word(eff, 8) as i64)
+                    if HAS_BACKED {
+                        if let Some(bm) = backed_fast {
+                            Reg::from_i64(hot_mem_try!(bm.read_word(fm.region, mem, eff, 8)) as i64)
+                        } else {
+                            Reg::from_i64(fm.region.read_word(eff, 8) as i64)
+                        }
+                    } else {
+                        Reg::from_i64(fm.region.read_word(eff, 8) as i64)
+                    }
                 } else {
                     hot_mem_try!(slow_load64(mem, a, offset))
                 };
@@ -3101,7 +3308,15 @@ fn run_hot<const SINGLE_STEP: bool>(
                                 return HotExit::Trap(Trap::MemoryFault);
                             }
                         };
-                        fm.region.write_word(eff, 4, v);
+                        if HAS_BACKED {
+                            if let Some(bm) = backed_fast {
+                                hot_mem_try!(bm.write_word(fm.region, mem, eff, 4, v));
+                            } else {
+                                fm.region.write_word(eff, 4, v);
+                            }
+                        } else {
+                            fm.region.write_word(eff, 4, v);
+                        }
                     } else {
                         hot_mem_try!(slow_store32(mem, a, offset, v));
                     }
@@ -3122,7 +3337,15 @@ fn run_hot<const SINGLE_STEP: bool>(
                                 return HotExit::Trap(Trap::MemoryFault);
                             }
                         };
-                        fm.region.write_word(eff, 8, v);
+                        if HAS_BACKED {
+                            if let Some(bm) = backed_fast {
+                                hot_mem_try!(bm.write_word(fm.region, mem, eff, 8, v));
+                            } else {
+                                fm.region.write_word(eff, 8, v);
+                            }
+                        } else {
+                            fm.region.write_word(eff, 8, v);
+                        }
                     } else {
                         hot_mem_try!(slow_store64(mem, a, offset, v));
                     }
@@ -3484,7 +3707,7 @@ fn step_inner<const SINGLE_STEP: bool>(
             continue;
         }
 
-        match run_hot::<SINGLE_STEP>(
+        match run_hot_dispatch::<SINGLE_STEP>(
             code,
             0,
             fn_table,
@@ -3669,7 +3892,7 @@ fn step_non_base<const SINGLE_STEP: bool>(
     let cur_unit_id = state.frames[top_idx].unit_id;
     let cur_code: &Code = cur_unit_code.as_deref().unwrap_or(code);
 
-    match run_hot::<SINGLE_STEP>(
+    match run_hot_dispatch::<SINGLE_STEP>(
         cur_code,
         cur_unit_id,
         fn_table,
@@ -4913,6 +5136,8 @@ mod tests {
             null_guard: 0,
             page_size: 4096,
             backed_pages: None,
+            backed_base_page: 0,
+            backed_flat: &[],
             demand_limit: 0,
         };
         let mut state = ExecState::new_entry(&code, 0, args).expect("entry");
@@ -5273,6 +5498,8 @@ mod tests {
             null_guard: 0,
             page_size: 4096,
             backed_pages: None,
+            backed_base_page: 0,
+            backed_flat: &[],
             demand_limit: 0,
         };
         let poll = AtomicU64::new(0);

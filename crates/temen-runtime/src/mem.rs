@@ -26,9 +26,266 @@ pub const SOFTMMU_PTE_READ: u32 = 1;
 /// SoftMMU `u32` PTE permission bits for read+write access (`PROT_RW` = `phys_base | 3`).
 pub const SOFTMMU_PTE_RW: u32 = 3;
 
+/// Maximum span (in pages) stored in flat page-indexed form (`#2969`, 65,536 pages = 256 MiB at
+/// 4 KiB pages). Spans wider than this automatically spill to `BTreeMap`.
+const MAX_BACKED_FLAT_SPAN: u64 = 65_536;
+
+/// Single-source-of-truth storage for §13 `SharedRegion` page aliases (`#2969`, Invariant 13).
+///
+/// Stores **exactly one** [`BackedPage`] (and thus one `Arc<dyn SharedBacking>` and one write-lease)
+/// per mapped page so R4 snapshot closure `Arc::strong_count` accounting stays exact, while keeping
+/// common-case aliased windows in a contiguous `&[Option<BackedPage>]` slice for O(1) dispatch.
+type BackedViewParts<'a> = (
+    Option<&'a BTreeMap<u64, BackedPage>>,
+    u64,
+    &'a [Option<BackedPage>],
+);
+
+#[derive(Clone)]
+enum BackedPageTable {
+    Flat {
+        base: u64,
+        pages: Vec<Option<BackedPage>>,
+        count: usize,
+    },
+    Sparse(BTreeMap<u64, BackedPage>),
+}
+
+impl BackedPageTable {
+    fn new() -> Self {
+        Self::Flat {
+            base: 0,
+            pages: Vec::new(),
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Flat { count, .. } => *count == 0,
+            Self::Sparse(m) => m.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, pg: &u64) -> Option<&BackedPage> {
+        match self {
+            Self::Flat { base, pages, .. } => {
+                let rel = pg.checked_sub(*base)? as usize;
+                pages.get(rel)?.as_ref()
+            }
+            Self::Sparse(m) => m.get(pg),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, pg: &u64) -> Option<&mut BackedPage> {
+        match self {
+            Self::Flat { base, pages, .. } => {
+                let rel = pg.checked_sub(*base)? as usize;
+                pages.get_mut(rel)?.as_mut()
+            }
+            Self::Sparse(m) => m.get_mut(pg),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, pg: &u64) -> bool {
+        self.get(pg).is_some()
+    }
+
+    fn insert(&mut self, pg: u64, bp: BackedPage) -> Option<BackedPage> {
+        match self {
+            Self::Flat { base, pages, count } => {
+                if *count == 0 {
+                    *base = pg;
+                    pages.clear();
+                    pages.push(Some(bp));
+                    *count = 1;
+                    return None;
+                }
+                let end = *base + pages.len() as u64;
+                if pg >= *base && pg < end {
+                    let slot = &mut pages[(pg - *base) as usize];
+                    let prev = slot.replace(bp);
+                    if prev.is_none() {
+                        *count += 1;
+                    }
+                    return prev;
+                }
+                let new_base = (*base).min(pg);
+                let new_end = end.max(pg + 1);
+                let new_span = new_end.saturating_sub(new_base);
+                if new_span <= MAX_BACKED_FLAT_SPAN {
+                    if pg < *base {
+                        let prepend = (*base - pg) as usize;
+                        let mut grown = Vec::with_capacity(prepend + pages.len());
+                        grown.resize_with(prepend, || None);
+                        grown.append(pages);
+                        *pages = grown;
+                        *base = pg;
+                    } else {
+                        pages.resize_with(new_span as usize, || None);
+                    }
+                    pages[(pg - *base) as usize] = Some(bp);
+                    *count += 1;
+                    return None;
+                }
+                // Spill to Sparse without cloning Arcs.
+                let old_base = *base;
+                let mut map = BTreeMap::new();
+                for (i, slot) in pages.drain(..).enumerate() {
+                    if let Some(p) = slot {
+                        map.insert(old_base + i as u64, p);
+                    }
+                }
+                let prev = map.insert(pg, bp);
+                *self = Self::Sparse(map);
+                prev
+            }
+            Self::Sparse(m) => m.insert(pg, bp),
+        }
+    }
+
+    fn remove(&mut self, pg: &u64) -> Option<BackedPage> {
+        match self {
+            Self::Flat { base, pages, count } => {
+                let rel = pg.checked_sub(*base)? as usize;
+                let prev = pages.get_mut(rel)?.take();
+                if prev.is_some() {
+                    *count -= 1;
+                    if *count == 0 {
+                        pages.clear();
+                        *base = 0;
+                    }
+                }
+                prev
+            }
+            Self::Sparse(m) => {
+                let prev = m.remove(pg);
+                if m.is_empty() {
+                    *self = Self::new();
+                }
+                prev
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    fn first_in_range(&self, pg_lo: u64, pg_hi: u64) -> Option<u64> {
+        if pg_lo >= pg_hi || self.is_empty() {
+            return None;
+        }
+        match self {
+            Self::Flat { base, pages, .. } => {
+                let start = pg_lo.max(*base);
+                let end = pg_hi.min(*base + pages.len() as u64);
+                if start >= end {
+                    return None;
+                }
+                let rel_start = (start - *base) as usize;
+                let rel_end = (end - *base) as usize;
+                for (i, slot) in pages[rel_start..rel_end].iter().enumerate() {
+                    if slot.is_some() {
+                        return Some(start + i as u64);
+                    }
+                }
+                None
+            }
+            Self::Sparse(m) => m.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
+        }
+    }
+
+    fn last_key(&self) -> Option<u64> {
+        match self {
+            Self::Flat { base, pages, count } => {
+                if *count == 0 {
+                    return None;
+                }
+                pages
+                    .iter()
+                    .rposition(Option::is_some)
+                    .map(|i| *base + i as u64)
+            }
+            Self::Sparse(m) => m.keys().next_back().copied(),
+        }
+    }
+
+    fn any_value(&self, mut f: impl FnMut(&BackedPage) -> bool) -> bool {
+        match self {
+            Self::Flat { pages, .. } => pages.iter().flatten().any(&mut f),
+            Self::Sparse(m) => m.values().any(f),
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(u64, &BackedPage)) {
+        match self {
+            Self::Flat { base, pages, .. } => {
+                for (i, slot) in pages.iter().enumerate() {
+                    if let Some(bp) = slot {
+                        f(*base + i as u64, bp);
+                    }
+                }
+            }
+            Self::Sparse(m) => {
+                for (&pg, bp) in m {
+                    f(pg, bp);
+                }
+            }
+        }
+    }
+
+    fn to_btree_map(&self) -> BTreeMap<u64, BackedPage> {
+        let mut out = BTreeMap::new();
+        self.for_each(|pg, bp| {
+            out.insert(pg, bp.clone());
+        });
+        out
+    }
+
+    fn from_btree_map(map: BTreeMap<u64, BackedPage>) -> Self {
+        let Some((&min_pg, _)) = map.first_key_value() else {
+            return Self::new();
+        };
+        let (&max_pg, _) = map.last_key_value().expect("non-empty map");
+        let span = max_pg.saturating_sub(min_pg).saturating_add(1);
+        if span > MAX_BACKED_FLAT_SPAN {
+            return Self::Sparse(map);
+        }
+        let count = map.len();
+        let mut pages = vec![None; span as usize];
+        for (pg, bp) in map {
+            pages[(pg - min_pg) as usize] = Some(bp);
+        }
+        Self::Flat {
+            base: min_pg,
+            pages,
+            count,
+        }
+    }
+
+    #[inline]
+    fn as_mem_view_parts(&self) -> BackedViewParts<'_> {
+        match self {
+            Self::Flat { base, pages, count } => {
+                if *count == 0 {
+                    (None, 0, &[])
+                } else {
+                    (None, *base, pages.as_slice())
+                }
+            }
+            Self::Sparse(m) => ((!m.is_empty()).then_some(m), 0, &[]),
+        }
+    }
+}
+
 struct MemState {
     prots: ProtTable,
-    backed: BTreeMap<u64, BackedPage>,
+    backed: BackedPageTable,
     /// Sorted, disjoint uncommitted `PROT_NONE` VA reservations (`#3443`).
     reservations: Vec<VaReservation>,
     /// True when every page in `[null_guard, mapped)` is `PageProt::Rw` (so `MemView` can omit
@@ -247,7 +504,7 @@ impl BytecodeMem {
             dirty_epoch: AtomicU64::new(0),
             state: RwLock::new(MemState {
                 prots,
-                backed: BTreeMap::new(),
+                backed: BackedPageTable::new(),
                 reservations: Vec::new(),
                 all_rw_above_guard,
             }),
@@ -410,7 +667,7 @@ impl BytecodeMem {
             return true;
         }
         let mask = (self.page_size as u32).saturating_sub(1);
-        st.backed.values().any(|bp| {
+        st.backed.any_value(|bp| {
             bp.backing
                 .ensure_page_phys_u32(bp.region_off)
                 .is_none_or(|p| (p & mask) != 0)
@@ -731,7 +988,7 @@ impl BytecodeMem {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mapped = self.mapped();
         let ver = self.map_version();
-        (mapped, ver, st.prots.to_vec(), st.backed.clone())
+        (mapped, ver, st.prots.to_vec(), st.backed.to_btree_map())
     }
 
     /// Ensure the backing `Region` covers `mapped_bytes` (growing a growable region if needed).
@@ -758,7 +1015,7 @@ impl BytecodeMem {
     ) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.prots = ProtTable::from_vec(prots);
-        st.backed = backed;
+        st.backed = BackedPageTable::from_btree_map(backed);
         st.recompute_all_rw(self.null_guard, mapped, self.page_size);
         self.mapped.store(mapped, Ordering::Release);
         self.sync_live_pagestate_all(&st);
@@ -837,6 +1094,7 @@ impl BytecodeMem {
         } else {
             Some(st.prots.as_slice())
         };
+        let (backed_pages, backed_base_page, backed_flat) = st.backed.as_mem_view_parts();
         let view = MemView {
             region: Some(self.region.as_ref()),
             window: Some(Window::with_mapped(self.reserved_log2, mapped)),
@@ -844,7 +1102,9 @@ impl BytecodeMem {
             page_prots,
             null_guard: self.null_guard,
             page_size: self.page_size,
-            backed_pages: (!st.backed.is_empty()).then_some(&st.backed),
+            backed_pages,
+            backed_base_page,
+            backed_flat,
             demand_limit,
         };
         f(&view)
@@ -1019,8 +1279,7 @@ impl BytecodeMem {
         let cur_mapped = self.mapped().min(self.region.len());
         let mut non_backed_pages = Vec::new();
         for pg in first..=last {
-            let was_backed = st.backed.remove(&pg).is_some();
-            if !was_backed {
+            if st.backed.remove(&pg).is_none() {
                 non_backed_pages.push(pg);
             }
         }
@@ -1274,8 +1533,8 @@ impl GuestMem for BytecodeMem {
         let hi = search_hi.min(self.reserved);
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         st.prots.find_free_va_range(
-            |pg_lo, pg_hi| st.backed.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
-            st.backed.keys().next_back().copied(),
+            |pg_lo, pg_hi| st.backed.first_in_range(pg_lo, pg_hi),
+            st.backed.last_key(),
             &st.reservations,
             lo,
             hi,
@@ -1312,8 +1571,8 @@ impl GuestMem for BytecodeMem {
         let addr = st
             .prots
             .find_free_va_range(
-                |pg_lo, pg_hi| st.backed.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
-                st.backed.keys().next_back().copied(),
+                |pg_lo, pg_hi| st.backed.first_in_range(pg_lo, pg_hi),
+                st.backed.last_key(),
                 &st.reservations,
                 lo,
                 hi,
@@ -1377,11 +1636,12 @@ impl GuestMem for BytecodeMem {
         if non_none == 0 {
             return 0;
         }
-        let backed_non_none = st
-            .backed
-            .range(first_tail..)
-            .filter(|(&pg, _)| st.prots.prot_or_none(pg) != PageProt::None)
-            .count() as u64;
+        let mut backed_non_none = 0u64;
+        st.backed.for_each(|pg, _| {
+            if pg >= first_tail && st.prots.prot_or_none(pg) != PageProt::None {
+                backed_non_none += 1;
+            }
+        });
         non_none.saturating_sub(backed_non_none) * page
     }
 
@@ -1572,8 +1832,8 @@ impl GuestMem for BytecodeMem {
         let addr = st
             .prots
             .find_free_va_range(
-                |pg_lo, pg_hi| st.backed.range(pg_lo..pg_hi).next().map(|(&pg, _)| pg),
-                st.backed.keys().next_back().copied(),
+                |pg_lo, pg_hi| st.backed.first_in_range(pg_lo, pg_hi),
+                st.backed.last_key(),
                 &st.reservations,
                 lo,
                 hi,
@@ -1663,15 +1923,14 @@ impl GuestMem for BytecodeMem {
     fn maps_region(&self, region_id: u64) -> bool {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         st.backed
-            .values()
-            .any(|bp| bp.backing.region_id() == region_id)
+            .any_value(|bp| bp.backing.region_id() == region_id)
     }
 
     fn backed_runs(&self) -> Vec<BackedRun> {
         let page = self.page_size;
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut runs: Vec<BackedRun> = Vec::new();
-        for (&pg, bp) in &st.backed {
+        st.backed.for_each(|pg, bp| {
             let win_start = pg * page;
             let rid = bp.backing.region_id();
             if let Some(last) = runs.last_mut() {
@@ -1681,7 +1940,7 @@ impl GuestMem for BytecodeMem {
                     && last.writable == bp.writable
                 {
                     last.len += page;
-                    continue;
+                    return;
                 }
             }
             runs.push(BackedRun {
@@ -1691,7 +1950,7 @@ impl GuestMem for BytecodeMem {
                 region_off: bp.region_off,
                 writable: bp.writable,
             });
-        }
+        });
         runs
     }
 
