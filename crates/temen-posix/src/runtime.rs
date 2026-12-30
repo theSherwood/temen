@@ -118,24 +118,17 @@ impl LifecycleHooks for PosixHooks {
     fn take_upcall(&self, _domain: DomainId) -> Option<(u32, i64, u64)> {
         let mut st = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped_sig.is_some() || st.sig_stack_base == 0 {
-            if let Some(ref ctl) = st.rt_ctl {
-                ctl.disarm_upcall();
-            }
+            st.arm_signals();
             return None;
         }
         let sp = st.sig_stack_base;
-        loop {
-            let deliverable = st.sig_pending & !st.sig_mask;
-            if deliverable == 0 {
-                if let Some(ref ctl) = st.rt_ctl {
-                    ctl.disarm_upcall();
-                }
-                return None;
-            }
-            let s = deliverable.trailing_zeros() as i32;
-            st.sig_pending &= !(1u64 << s);
+        let mut cand = st.sig_pending & !st.sig_mask;
+        while cand != 0 {
+            let s = cand.trailing_zeros() as i32;
+            cand &= !(1u64 << s);
             let handler = st.sig_handler.get(&s).copied().unwrap_or(SIG_DFL);
             if handler > SIG_IGN {
+                st.sig_pending &= !(1u64 << s);
                 st.note_delivery_flags(s);
                 if !st.restart_ok {
                     st.rt_term_read_authorized = false;
@@ -147,7 +140,19 @@ impl LifecycleHooks for PosixHooks {
                 st.arm_signals();
                 return Some((handler as u32, i64::from(s), sp));
             }
+            // Discard ignored / continue-default pending bits, but never drop a pending
+            // `SIG_DFL` Terminate/Stop signal before `dispatch_default_actions()` handles it.
+            if handler == SIG_IGN
+                || matches!(
+                    crate::default_action(s),
+                    crate::DefaultAction::Ignore | crate::DefaultAction::Continue
+                )
+            {
+                st.sig_pending &= !(1u64 << s);
+            }
         }
+        st.arm_signals();
+        None
     }
 
     fn upcall_finished(&self, _domain: DomainId) {
@@ -203,45 +208,88 @@ impl LifecycleHooks for PosixHooks {
                 ContextExit::Trapped(_) => (128 & 0xff) << 8,
             },
         };
-        let (parent_sig_wake, parent_chld_wake) = {
+        let mut chld_wakes: Vec<(DomainControl, WaitableId)> = Vec::new();
+        let mut fn_wakes: Vec<Arc<dyn Fn() + Send + Sync>> = Vec::new();
+        {
             let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+            // `#2891`: only transition `Live -> Zombie` when `w.procs[&self.pid]` still holds
+            // *this* process, so a stale/colliding exit hook can never overwrite another entry.
             if self.pid != 1 {
-                w.procs.insert(
-                    self.pid,
-                    ProcEntry::Zombie {
-                        status: encoded,
-                        pgid,
-                        ppid,
-                    },
+                let owns_slot = matches!(
+                    w.procs.get(&self.pid),
+                    Some(ProcEntry::Live(cur)) if Arc::ptr_eq(cur, &self.proc_)
                 );
-            }
-            // POSIX: reparent orphaned live children to pid 1 (init).
-            let self_pid = self.pid;
-            for (&other_pid, entry) in w.procs.iter() {
-                if other_pid == self_pid {
-                    continue;
+                debug_assert!(
+                    owns_slot,
+                    "exit hook pid {} does not match live ProcEntry",
+                    self.pid
+                );
+                if owns_slot {
+                    w.procs.insert(
+                        self.pid,
+                        ProcEntry::Zombie {
+                            status: encoded,
+                            pgid,
+                            ppid,
+                        },
+                    );
                 }
-                if let ProcEntry::Live(child) = entry {
-                    let mut cp = child.lock().unwrap_or_else(|e| e.into_inner());
-                    if cp.ppid == self_pid {
-                        cp.ppid = 1;
+            }
+            // `#2887`: POSIX orphan reparenting — reparent both live children AND unreaped
+            // zombie children to PID 1 (init), and notify PID 1 if any reparented child is
+            // already waitable (zombie or fresh stop/continue).
+            let self_pid = self.pid;
+            let mut notify_init = false;
+            if self_pid != 1 {
+                for (&other_pid, entry) in w.procs.iter_mut() {
+                    if other_pid == self_pid {
+                        continue;
+                    }
+                    match entry {
+                        ProcEntry::Live(child) => {
+                            let mut cp = child.lock().unwrap_or_else(|e| e.into_inner());
+                            if cp.ppid == self_pid {
+                                cp.ppid = 1;
+                                if cp.stop_fresh || cp.cont_fresh {
+                                    notify_init = true;
+                                }
+                            }
+                        }
+                        ProcEntry::Zombie { ppid: z_ppid, .. } => {
+                            if *z_ppid == self_pid {
+                                *z_ppid = 1;
+                                notify_init = true;
+                            }
+                        }
                     }
                 }
             }
-            match w.procs.get(&ppid) {
-                Some(ProcEntry::Live(parent)) => {
+            let mut notify_target = |target_pid: i32| {
+                if let Some(ProcEntry::Live(parent)) = w.procs.get(&target_pid) {
                     let mut pp = parent.lock().unwrap_or_else(|e| e.into_inner());
-                    let sig_wake = pp.deliver_signal(SIGCHLD);
-                    let chld_wake = pp.rt_ctl.clone().map(|c| (c, pp.chld_waitable));
-                    (sig_wake, chld_wake)
+                    pp.reap_wake = true;
+                    if let Some(f) = pp.deliver_signal(SIGCHLD) {
+                        fn_wakes.push(f);
+                    }
+                    if let Some(cw) = pp.chld_wake.clone() {
+                        fn_wakes.push(cw);
+                    }
+                    if let Some(ctl) = pp.rt_ctl.clone() {
+                        chld_wakes.push((ctl, pp.chld_waitable));
+                    }
                 }
-                _ => (None, None),
+            };
+            if ppid != self_pid {
+                notify_target(ppid);
             }
-        };
-        if let Some((ctl, waitable)) = parent_chld_wake {
+            if notify_init && ppid != 1 && self_pid != 1 {
+                notify_target(1);
+            }
+        }
+        for (ctl, waitable) in chld_wakes {
             ctl.notify_object_all(waitable, WakeReason::Ready);
         }
-        if let Some(f) = parent_sig_wake {
+        for f in fn_wakes {
             f();
         }
     }
@@ -346,7 +394,7 @@ fn make_rt_fork_factory(
     Box::new(
         move |pid: i32, dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
             let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
-            if w.procs.len() >= PID_MAX {
+            if w.procs.len() >= PID_MAX || w.procs.contains_key(&pid) {
                 return None;
             }
             let mut child = parent.lock().unwrap_or_else(|e| e.into_inner()).fork()?;
@@ -354,21 +402,26 @@ fn make_rt_fork_factory(
             child.core_task = true;
             child.rt_ctl = Some(ctl);
             let child_arc = Arc::new(Mutex::new(child));
-            w.procs.insert(pid, ProcEntry::Live(Arc::clone(&child_arc)));
+            w.register_proc(pid, ProcEntry::Live(Arc::clone(&child_arc)))
+                .ok()?;
             drop(w);
 
             let hooks =
                 PosixHooks::for_domain(Arc::clone(&world), Arc::clone(&child_arc), pid, dom);
-            let posix_caps =
-                PosixCapHandler::with_fallback(Arc::clone(&world), child_arc, fallback.clone());
+            let posix_caps = PosixCapHandler::with_fallback(
+                Arc::clone(&world),
+                Arc::clone(&child_arc),
+                fallback.clone(),
+            );
             let caps = wrap_with_fallback(posix_caps, fallback.clone());
             let abandon_world = Arc::clone(&world);
+            let abandon_proc = Arc::clone(&child_arc);
             let abandon: Box<dyn FnOnce() + Send> = Box::new(move || {
-                abandon_world
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .procs
-                    .remove(&pid);
+                let mut w = abandon_world.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(w.procs.get(&pid), Some(ProcEntry::Live(cur)) if Arc::ptr_eq(cur, &abandon_proc))
+                {
+                    w.procs.remove(&pid);
+                }
             });
             Some(ForkedTwin {
                 hooks,
@@ -537,9 +590,8 @@ impl CapHandler for PosixCapHandler {
                     Some(m) => self.handle_rt_pspawn(&mut st, args, m),
                 },
                 OP_READ
-                    if *args.first().unwrap_or(&-1) == 0
-                        && st.w.terminal.as_ref().is_some_and(|t| t.rt_mode)
-                        && matches!(st.fd(0), Some(FdEntry::Stdin)) =>
+                    if st.w.terminal.as_ref().is_some_and(|t| t.rt_mode)
+                        && matches!(st.fd(*args.first().unwrap_or(&-1)), Some(FdEntry::Stdin)) =>
                 {
                     self.handle_rt_terminal_read(&mut st, args, mem_dyn)
                 }
@@ -806,14 +858,20 @@ impl PosixCapHandler {
             let status = run(&argv, &mut ProcessFiles(&mut cx));
             let pgid = child.pgid;
             let pid = st.w.mint_pid();
-            st.w.procs.insert(
-                pid,
-                ProcEntry::Zombie {
-                    status: (status & 0xff) << 8,
-                    pgid,
-                    ppid: st.p.pid,
-                },
-            );
+            if st
+                .w
+                .register_proc(
+                    pid,
+                    ProcEntry::Zombie {
+                        status: (status & 0xff) << 8,
+                        pgid,
+                        ppid: st.p.pid,
+                    },
+                )
+                .is_err()
+            {
+                return CapResult::Kernel(CapOutcome::Ready(vec![EAGAIN]));
+            }
             if let Some(f) = st.p.deliver_signal(SIGCHLD) {
                 st.wake_after.push(f);
             }
@@ -848,10 +906,8 @@ impl PosixCapHandler {
                 let child_arc = Arc::new(Mutex::new(child));
                 {
                     let mut w = world_for_factory.lock().unwrap_or_else(|e| e.into_inner());
-                    if w.procs.len() >= PID_MAX {
-                        return None;
-                    }
-                    w.procs.insert(pid, ProcEntry::Live(Arc::clone(&child_arc)));
+                    w.register_proc(pid, ProcEntry::Live(Arc::clone(&child_arc)))
+                        .ok()?;
                 }
                 *minted_for_factory.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Arc::clone(&child_arc));
@@ -863,17 +919,18 @@ impl PosixCapHandler {
                 );
                 let posix_caps = PosixCapHandler::with_fallback(
                     Arc::clone(&world_for_factory),
-                    child_arc,
+                    Arc::clone(&child_arc),
                     fallback_for_factory.clone(),
                 );
                 let caps = wrap_with_fallback(posix_caps, fallback_for_factory.clone());
                 let abandon_world = Arc::clone(&world_for_factory);
+                let abandon_proc = Arc::clone(&child_arc);
                 let abandon: Box<dyn FnOnce() + Send> = Box::new(move || {
-                    abandon_world
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .procs
-                        .remove(&pid);
+                    let mut w = abandon_world.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(w.procs.get(&pid), Some(ProcEntry::Live(cur)) if Arc::ptr_eq(cur, &abandon_proc))
+                    {
+                        w.procs.remove(&pid);
+                    }
                 });
                 Some(ForkedTwin {
                     hooks,
