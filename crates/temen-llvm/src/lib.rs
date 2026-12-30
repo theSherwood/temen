@@ -885,15 +885,37 @@ fn translate_impl(
     let need_eh_unwind = need_eh;
     // i128 `udiv`/`sdiv`/`urem`/`srem` lower to the synthesized 128÷128 long-division helper.
     let need_idiv128 = uses_i128_divrem(m);
-    // Helper indices are assigned in a fixed order after the defined functions (and `_start`):
-    // memcpy, sbrk, utoa, strlen, … — each present only if needed. The append order below must match.
-    let mut next_helper = base + defined.len() as u32;
-    let mut take = |needed: bool| {
-        needed.then(|| {
-            let i = next_helper;
-            next_helper += 1;
-            i
-        })
+    // #922: the module type section, accumulated across the whole translation. Every call site
+    // (`call.dyn`/`call.cap`/`call.import`) interns its `FuncType` here and stores the returned
+    // index; the import shapes intern into the same table at finalize (below), so a `call.import`'s
+    // sig dedups to its import's declared entry. Threaded like `taken` into each function's lowering.
+    // Built before `HelperBuilder` so `eh_destroy` can intern its destructor signature in-place.
+    let sig_types: RefCell<Vec<temen_ir::TypeEntry>> = RefCell::new(Vec::new());
+    // Single source of truth for synthesized helper indices and bodies (#2882): every `add` assigns
+    // the next function index and records its body in the exact same call, so the two orders can
+    // never drift apart (previously `errno_stub` and `localeconv` were swapped between passes).
+    struct HelperBuilder {
+        next_idx: u32,
+        bodies: Vec<temen_ir::Func>,
+    }
+    impl HelperBuilder {
+        fn add(&mut self, needed: bool, build: impl FnOnce() -> temen_ir::Func) -> Option<u32> {
+            needed.then(|| {
+                let idx = self.next_idx;
+                self.next_idx += 1;
+                self.bodies.push(build());
+                idx
+            })
+        }
+        fn take_slot(&mut self) -> u32 {
+            let idx = self.next_idx;
+            self.next_idx += 1;
+            idx
+        }
+    }
+    let mut hb = HelperBuilder {
+        next_idx: base + defined.len() as u32,
+        bodies: Vec::new(),
     };
     // The fixed low-window **reserves** stack up above the data stack in order — float scratch, then
     // the C++ EH region — each present only if needed. One cursor places both, so adding a reserve
@@ -917,52 +939,132 @@ fn translate_impl(
         reserve_top = b + serve::SERVE_STACK_SIZE;
         b
     });
+    let memcpy = hb.add(need_memcpy, synth_memcpy);
+    let utoa = hb.add(need_printf || need_snprintf, synth_utoa);
+    // `%s` needs a runtime strlen (synthesized alongside `utoa` for any `printf`); a direct
+    // `strlen` call also routes here — `need_strlen` covers both (see above).
+    let strlen = hb.add(need_strlen, synth_strlen);
+    let getenv = hb.add(need_getenv, || synth_getenv(scratch));
+    // The bignum float family: the formatters depend on the primitives' / `dtoa_digits`'s indices.
+    let big_zero = hb.add(need_dtoa, synth_big_zero);
+    let big_copy = hb.add(need_dtoa, synth_big_copy);
+    let big_cmp = hb.add(need_dtoa, synth_big_cmp);
+    let big_sub = hb.add(need_dtoa, synth_big_sub);
+    let big_mul = hb.add(need_dtoa, synth_big_mul_small);
+    let big_shl = hb.add(need_dtoa, synth_big_shl_bits);
+    let big_shr1 = hb.add(need_dtoa, synth_big_shr1);
+    let big_inc = hb.add(need_dtoa, synth_big_inc);
+    let big_divmod = hb.add(need_dtoa, synth_big_divmod10);
+    let big_iszero = hb.add(need_dtoa, synth_big_is_zero);
+    let dtoa_digits = hb.add(need_dtoa, || {
+        synth_dtoa_digits(
+            big_zero.unwrap(),
+            big_copy.unwrap(),
+            big_cmp.unwrap(),
+            big_sub.unwrap(),
+            big_mul.unwrap(),
+            big_shl.unwrap(),
+        )
+    });
+    let dtoa_sci = hb.add(need_dtoa, || synth_dtoa_sci(dtoa_digits.unwrap()));
+    let dtoa_gen = hb.add(need_dtoa, || synth_dtoa_gen(dtoa_digits.unwrap()));
+    let dtoa_fix = hb.add(need_dtoa, || {
+        synth_dtoa_fix_big(
+            big_zero.unwrap(),
+            big_mul.unwrap(),
+            big_shl.unwrap(),
+            big_shr1.unwrap(),
+            big_inc.unwrap(),
+            big_divmod.unwrap(),
+            big_iszero.unwrap(),
+        )
+    });
+    // Narrow-atomic CAS-loop helpers.
+    let atomic_rmw_narrow = hb.add(need_narrow_atomic, synth_atomic_rmw_narrow);
+    let atomic_cas_narrow = hb.add(need_narrow_atomic, synth_atomic_cas_narrow);
+    let memcmp = hb.add(need_memcmp, synth_memcmp);
+    let memchr = hb.add(need_memchr, synth_memchr);
+    let eh_destroy = hb.add(need_eh_destroy, || {
+        // #922: the destructor funcref's `(i64 dtor_sp, i64 this) -> ()` shape.
+        let dtor_sig = intern_sig(
+            &sig_types,
+            temen_ir::FuncType {
+                params: vec![ValType::I64, ValType::I64],
+                results: vec![],
+            },
+        );
+        synth_eh_destroy(dtor_sig)
+    });
+    let eh_unwind = hb.add(need_eh_unwind, synth_eh_unwind);
+    let udivmod128 = hb.add(need_idiv128, synth_udivmod128);
+    // The libc string / math / stub batch.
+    let strcmp = hb.add(need_strcmp, synth_strcmp);
+    let strncmp = hb.add(need_strncmp, synth_strncmp);
+    let strchr = hb.add(need_strchr, synth_strchr);
+    let strcpy = hb.add(need_strcpy, synth_strcpy);
+    let strspn = hb.add(need_strspn, synth_strspn);
+    let strcspn = hb.add(need_strcspn, synth_strcspn);
+    let strrchr = hb.add(need_strrchr, synth_strrchr);
+    let strpbrk = hb.add(need_strpbrk, synth_strpbrk);
+    let ldexp = hb.add(need_ldexp, synth_ldexp);
+    let pow_stub = hb.add(need_pow, || {
+        synth_trap_stub(vec![ValType::F64, ValType::F64], vec![ValType::F64])
+    });
+    let fmod = hb.add(need_fmod, synth_fmod);
+    let frexp = hb.add(need_frexp, synth_frexp);
+    let strtod_stub = hb.add(need_strtod, || {
+        // strtod(const char*, char**) -> double.
+        synth_trap_stub(vec![ValType::I64, ValType::I64], vec![ValType::F64])
+    });
+    let errno_stub = hb.add(need_errno, || {
+        // __errno_location(void) -> int*.
+        synth_trap_stub(vec![], vec![ValType::I64])
+    });
+    let localeconv = hb.add(need_localeconv, || {
+        // localeconv(void) -> struct lconv* — return the address of the synthesized C-locale struct.
+        let addr = locale_addr.expect("locale data built when need_localeconv");
+        synth_const_i64(vec![], addr as i64)
+    });
+    let time_zero = hb.add(need_time, || {
+        // time(time_t*) -> time_t — returns 0 (seed value is result-irrelevant; see synth_const_i64).
+        synth_const_i64(vec![ValType::I64], 0)
+    });
+    let snprintf_rt = hb.add(need_snprintf, || {
+        // Fail-closed trap for a non-constant-format snprintf (string.format) — takes no args → i32.
+        synth_trap_stub(vec![], vec![ValType::I32])
+    });
     let helpers = Helpers {
-        memcpy: take(need_memcpy),
-        utoa: take(need_printf || need_snprintf),
-        // `%s` needs a runtime strlen (synthesized alongside `utoa` for any `printf`); a direct
-        // `strlen` call also routes here — `need_strlen` covers both (see above).
-        strlen: take(need_strlen),
-        getenv: take(need_getenv),
-        big_zero: take(need_dtoa),
-        big_copy: take(need_dtoa),
-        big_cmp: take(need_dtoa),
-        big_sub: take(need_dtoa),
-        big_mul: take(need_dtoa),
-        big_shl: take(need_dtoa),
-        big_shr1: take(need_dtoa),
-        big_inc: take(need_dtoa),
-        big_divmod: take(need_dtoa),
-        big_iszero: take(need_dtoa),
-        dtoa_digits: take(need_dtoa),
-        dtoa_sci: take(need_dtoa),
-        dtoa_gen: take(need_dtoa),
-        dtoa_fix: take(need_dtoa),
-        atomic_rmw_narrow: take(need_narrow_atomic),
-        atomic_cas_narrow: take(need_narrow_atomic),
-        memcmp: take(need_memcmp),
-        memchr: take(need_memchr),
-        eh_destroy: take(need_eh_destroy),
-        eh_unwind: take(need_eh_unwind),
-        udivmod128: take(need_idiv128),
-        // The libc string batch — appended last; the matching `funcs.push` order below mirrors this.
-        strcmp: take(need_strcmp),
-        strncmp: take(need_strncmp),
-        strchr: take(need_strchr),
-        strcpy: take(need_strcpy),
-        strspn: take(need_strspn),
-        strcspn: take(need_strcspn),
-        strrchr: take(need_strrchr),
-        strpbrk: take(need_strpbrk),
-        ldexp: take(need_ldexp),
-        pow_stub: take(need_pow),
-        fmod: take(need_fmod),
-        frexp: take(need_frexp),
-        strtod_stub: take(need_strtod),
-        errno_stub: take(need_errno),
-        localeconv: take(need_localeconv),
-        time_zero: take(need_time),
-        snprintf_rt: take(need_snprintf),
+        memcpy,
+        utoa,
+        strlen,
+        getenv,
+        dtoa_sci,
+        dtoa_gen,
+        dtoa_fix,
+        atomic_rmw_narrow,
+        atomic_cas_narrow,
+        memcmp,
+        memchr,
+        eh_destroy,
+        eh_unwind,
+        udivmod128,
+        strcmp,
+        strncmp,
+        strchr,
+        strcpy,
+        strspn,
+        strcspn,
+        strrchr,
+        strpbrk,
+        ldexp,
+        pow_stub,
+        fmod,
+        frexp,
+        strtod_stub,
+        errno_stub,
+        localeconv,
+        time_zero,
+        snprintf_rt,
         float_scratch: float_scratch_base,
         ctype_b_loc: ctype.b_loc,
         ctype_tolower_loc: ctype.tolower_loc,
@@ -984,19 +1086,16 @@ fn translate_impl(
     let mut dispatch_map: HashMap<DispatchKey, u32> = HashMap::new();
     let mut dispatch_plans: Vec<(DispatchKey, u32)> = Vec::new();
     for key in dispatch_shapes {
-        let idx = take(true).expect("dispatcher index");
+        let idx = hb.take_slot();
         dispatch_map.insert(key.clone(), idx);
         dispatch_plans.push((key, idx));
     }
+    let next_helper = hb.next_idx;
+    let helper_bodies = hb.bodies;
     // The address-taken set the dispatcher arms draw from: funcrefs baked into global initializers
     // (function-pointer tables in data) now, plus every `RefFunc` the per-function translation
     // emits (recorded at the lowering itself).
     let taken: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
-    // #922: the module type section, accumulated across the whole translation. Every call site
-    // (`call.dyn`/`call.cap`/`call.import`) interns its `FuncType` here and stores the returned
-    // index; the import shapes intern into the same table at finalize (below), so a `call.import`'s
-    // sig dedups to its import's declared entry. Threaded like `taken` into each function's lowering.
-    let sig_types: RefCell<Vec<temen_ir::TypeEntry>> = RefCell::new(Vec::new());
     if !dispatch_plans.is_empty() {
         let mut t = taken.borrow_mut();
         for g in &m.global_vars {
@@ -1198,154 +1297,14 @@ fn translate_impl(
         );
         funcs.insert(0, start);
     }
-    // Append the synthesized helpers in index order (memcpy, utoa, …) — matching the
-    // indices assigned above.
-    if need_memcpy {
-        funcs.push(synth_memcpy());
-    }
-    if need_printf || need_snprintf {
-        funcs.push(synth_utoa());
-    }
-    if need_strlen {
-        funcs.push(synth_strlen());
-    }
-    if need_getenv {
-        funcs.push(synth_getenv(scratch));
-    }
-    if need_dtoa {
-        // The bignum float family, appended in `Helpers` order; the formatters are built against the
-        // primitives' / `dtoa_digits`'s indices (all interdependent).
-        funcs.push(synth_big_zero());
-        funcs.push(synth_big_copy());
-        funcs.push(synth_big_cmp());
-        funcs.push(synth_big_sub());
-        funcs.push(synth_big_mul_small());
-        funcs.push(synth_big_shl_bits());
-        funcs.push(synth_big_shr1());
-        funcs.push(synth_big_inc());
-        funcs.push(synth_big_divmod10());
-        funcs.push(synth_big_is_zero());
-        funcs.push(synth_dtoa_digits(
-            helpers.big_zero.unwrap(),
-            helpers.big_copy.unwrap(),
-            helpers.big_cmp.unwrap(),
-            helpers.big_sub.unwrap(),
-            helpers.big_mul.unwrap(),
-            helpers.big_shl.unwrap(),
-        ));
-        funcs.push(synth_dtoa_sci(helpers.dtoa_digits.unwrap()));
-        funcs.push(synth_dtoa_gen(helpers.dtoa_digits.unwrap()));
-        funcs.push(synth_dtoa_fix_big(
-            helpers.big_zero.unwrap(),
-            helpers.big_mul.unwrap(),
-            helpers.big_shl.unwrap(),
-            helpers.big_shr1.unwrap(),
-            helpers.big_inc.unwrap(),
-            helpers.big_divmod.unwrap(),
-            helpers.big_iszero.unwrap(),
-        ));
-    }
-    // Narrow-atomic CAS-loop helpers (appended after the bignum family — matches the `take` order so
-    // the recorded indices line up). Self-contained: they touch only the passed window addresses.
-    if need_narrow_atomic {
-        funcs.push(synth_atomic_rmw_narrow());
-        funcs.push(synth_atomic_cas_narrow());
-    }
-    // `__temen_memcmp` (after the atomics — matches the `take` order). Self-contained: it touches only
-    // the two passed window addresses.
-    if need_memcmp {
-        funcs.push(synth_memcmp());
-    }
-    if need_memchr {
-        funcs.push(synth_memchr());
-    }
-    // `__temen_eh_destroy` (after `__temen_memchr` — matches the `take` order). Self-contained: it reads
-    // only its arguments and indirect-calls the passed destructor funcref.
-    if need_eh_destroy {
-        // #922: the destructor funcref's `(i64 dtor_sp, i64 this) -> ()` shape.
-        let dtor_sig = intern_sig(
-            &sig_types,
-            temen_ir::FuncType {
-                params: vec![ValType::I64, ValType::I64],
-                results: vec![],
-            },
-        );
-        funcs.push(synth_eh_destroy(dtor_sig));
-    }
-    // `__temen_eh_unwind` (after `__temen_eh_destroy` — matches the `take` order). Self-contained: it
-    // touches only the EH region addressed off the passed `base` and the handler checkpoints.
-    if need_eh_unwind {
-        funcs.push(synth_eh_unwind());
-    }
-    // `__temen_udivmod128` (after `__temen_eh_unwind` — matches the `take` order). Self-contained: it
-    // touches no memory, only its four i64 operands.
-    if need_idiv128 {
-        funcs.push(synth_udivmod128());
-    }
-    // The libc string batch — appended last, mirroring the `take()` order in `Helpers` above.
-    if need_strcmp {
-        funcs.push(synth_strcmp());
-    }
-    if need_strncmp {
-        funcs.push(synth_strncmp());
-    }
-    if need_strchr {
-        funcs.push(synth_strchr());
-    }
-    if need_strcpy {
-        funcs.push(synth_strcpy());
-    }
-    if need_strspn {
-        funcs.push(synth_strspn());
-    }
-    if need_strcspn {
-        funcs.push(synth_strcspn());
-    }
-    if need_strrchr {
-        funcs.push(synth_strrchr());
-    }
-    if need_strpbrk {
-        funcs.push(synth_strpbrk());
-    }
-    if need_ldexp {
-        funcs.push(synth_ldexp());
-    }
-    if need_pow {
-        funcs.push(synth_trap_stub(
-            vec![ValType::F64, ValType::F64],
-            vec![ValType::F64],
-        ));
-    }
-    if need_fmod {
-        funcs.push(synth_fmod());
-    }
-    if need_frexp {
-        funcs.push(synth_frexp());
-    }
-    if need_strtod {
-        // strtod(const char*, char**) -> double.
-        funcs.push(synth_trap_stub(
-            vec![ValType::I64, ValType::I64],
-            vec![ValType::F64],
-        ));
-    }
-    if need_localeconv {
-        // localeconv(void) -> struct lconv* — return the address of the synthesized C-locale struct.
-        let addr = locale_addr.expect("locale data built when need_localeconv");
-        funcs.push(synth_const_i64(vec![], addr as i64));
-    }
-    if need_errno {
-        // __errno_location(void) -> int*.
-        funcs.push(synth_trap_stub(vec![], vec![ValType::I64]));
-    }
-    if need_time {
-        // time(time_t*) -> time_t — returns 0 (seed value is result-irrelevant; see synth_const_i64).
-        funcs.push(synth_const_i64(vec![ValType::I64], 0));
-    }
-    if need_snprintf {
-        // Fail-closed trap for a non-constant-format snprintf (string.format) — takes no args → i32.
-        funcs.push(synth_trap_stub(vec![], vec![ValType::I32]));
-    }
+    // Append the synthesized helpers built by `HelperBuilder` above — index and body order are
+    // coupled by construction (#2882).
+    debug_assert_eq!(
+        funcs.len() as u32 + helper_bodies.len() as u32 + dispatch_plans.len() as u32,
+        next_helper,
+        "helper body count drift"
+    );
+    funcs.extend(helper_bodies);
     // §varargs / old-C indirect drift (#802): the static dispatchers, appended after the helpers at
     // their pre-minted indices. Bodies are built HERE — after every function is translated — because
     // only now is the address-taken set complete (initializer funcrefs + every emitted `RefFunc`).
@@ -5549,21 +5508,8 @@ struct Helpers {
     /// remainder (I14). Present only when the module has an i128 `udiv`/`sdiv`/`urem`/`srem`; signed
     /// div/rem reuse it (the lowering abs-es the operands and re-signs the result).
     udivmod128: Option<u32>,
-    /// The bignum float-formatter helper family (all of `%f`/`%e`/`%g`): the ten big-integer
-    /// primitives, the `dtoa_digits` engine, and the three formatters (`dtoa_sci`/`dtoa_gen`/
-    /// `dtoa_fix`). Indices are interdependent (`dtoa_digits` calls the primitives; the formatters
-    /// call `dtoa_digits` / the primitives), so they are appended as one block in this order.
-    big_zero: Option<u32>,
-    big_copy: Option<u32>,
-    big_cmp: Option<u32>,
-    big_sub: Option<u32>,
-    big_mul: Option<u32>,
-    big_shl: Option<u32>,
-    big_shr1: Option<u32>,
-    big_inc: Option<u32>,
-    big_divmod: Option<u32>,
-    big_iszero: Option<u32>,
-    dtoa_digits: Option<u32>,
+    /// The three bignum float formatters (`%e`/`%g`/`%f`), whose helper primitives and
+    /// `dtoa_digits` engine are wired up inline inside `HelperBuilder`.
     dtoa_sci: Option<u32>,
     /// `__temen_dtoa_gen(bits, prec, width, flags, scratch) -> i64` — the `%g`/`%G` formatter.
     dtoa_gen: Option<u32>,
@@ -17944,6 +17890,16 @@ impl<'a> BlockCtx<'a> {
 
     /// Fold a constant expression operand ([`const_reloc`]), as a relocation in a link unit.
     fn const_reloc(&self, c: &Constant) -> Result<CVal, Error> {
+        // #2308: keep a bare function pointer (through ptrtoint/inttoptr/bitcast) symbolic even
+        // in whole-module mode so `const_at` emits `Inst::RefFunc` instead of a hardcoded
+        // `i64.const` index — then `synth_manifest_start` / `synth_manifest_child_start` shift it
+        // cleanly when inserting `_start` at index 0.
+        if let Some(name) = func_leaf(c, self.name2idx) {
+            return Ok(CVal {
+                base: Some(CBase::Func(name)),
+                off: 0,
+            });
+        }
         let link = self.link.map(|l| &l.extern_data);
         const_reloc(c, self.globals, self.name2idx, self.types, link)
     }

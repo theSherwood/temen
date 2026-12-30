@@ -480,3 +480,161 @@ entry:
         "unexpected error: {err:?}"
     );
 }
+
+/// `#2882`: when a module calls both `localeconv()` and `__errno_location()`, the synthesized
+/// helper indices and bodies must agree (previously the two were pushed in opposite order, so
+/// `localeconv()` trapped and `__errno_location()` returned the locale struct pointer).
+#[test]
+fn errno_and_localeconv_helpers_do_not_swap_2882() {
+    let ll = r#"
+declare ptr @localeconv()
+declare ptr @__errno_location()
+
+define i64 @lc_decimal_point() {
+entry:
+  %p = call ptr @localeconv()
+  %dp = load ptr, ptr %p
+  %ch = load i8, ptr %dp
+  %r = zext i8 %ch to i64
+  ret i64 %r
+}
+
+define i64 @call_errno() {
+entry:
+  %p = call ptr @__errno_location()
+  %i = ptrtoint ptr %p to i64
+  ret i64 %i
+}
+"#;
+    let t = temen_llvm::translate_ll_str(ll).expect("translate #2882 repro");
+    temen_verify::verify_module(&t.module).expect("verify #2882 repro");
+
+    let lc_idx = t
+        .module
+        .resolve_export("lc_decimal_point")
+        .expect("lc_decimal_point export");
+    let errno_idx = t
+        .module
+        .resolve_export("call_errno")
+        .expect("call_errno export");
+
+    let mut fuel = 100_000;
+    let lc_out = temen_interp::run(
+        &t.module,
+        lc_idx,
+        &[temen_ir::Value::I64(t.entry_sp as i64)],
+        &mut fuel,
+    )
+    .expect("localeconv() must succeed, not call errno trap stub");
+    assert_eq!(
+        lc_out,
+        vec![temen_ir::Value::I64(b'.' as i64)],
+        "localeconv()->decimal_point[0] must be '.'"
+    );
+
+    let mut fuel2 = 100_000;
+    let err_out = temen_interp::run(
+        &t.module,
+        errno_idx,
+        &[temen_ir::Value::I64(t.entry_sp as i64)],
+        &mut fuel2,
+    );
+    assert_eq!(
+        err_out,
+        Err(temen_interp::Trap::Unreachable),
+        "__errno_location() must hit its trap stub, not localeconv"
+    );
+}
+
+/// `#2308`: a whole-module library (no `main`) given its entry by `synth_manifest_start` or
+/// `synth_manifest_child_start` shifts every function index up by 1 when inserting `_start` at 0.
+/// Both static function pointers in constant data (Rust `dyn Trait` vtables / C fn-ptr tables) and
+/// `ptrtoint (ptr @f to i64)` constant expressions in code must shift alongside `call`/`ref.func`.
+#[test]
+fn whole_module_static_funcref_and_ptrtoint_shift_under_synth_manifest_start_2308() {
+    let ll = r#"
+%vtable_ty = type { ptr, ptr }
+@VTABLE = constant %vtable_ty { ptr @other_sig, ptr @target_fn }
+
+define i32 @other_sig(i32 %a, i32 %b, i32 %c) {
+entry:
+  %s = add i32 %a, %b
+  %r = add i32 %s, %c
+  ret i32 %r
+}
+
+define i64 @target_fn(i64 %x) {
+entry:
+  %r = add i64 %x, 100
+  ret i64 %r
+}
+
+define i64 @entry_lib() {
+entry:
+  ; 1. Indirect call through static constant vtable (Rust dyn fmt::Write shape).
+  %slot1 = getelementptr %vtable_ty, ptr @VTABLE, i64 0, i32 1
+  %fp_data = load ptr, ptr %slot1
+  %a = call i64 %fp_data(i64 20)
+
+  ; 2. Function address materialized via constant-expression ptrtoint -> inttoptr -> indirect call.
+  %fn_int = add i64 ptrtoint (ptr @target_fn to i64), 0
+  %fp_code = inttoptr i64 %fn_int to ptr
+  %b = call i64 %fp_code(i64 5)
+
+  %sum = add i64 %a, %b
+  ret i64 %sum
+}
+"#;
+    let t = temen_llvm::translate_ll_str(ll).expect("translate #2308 library");
+    temen_verify::verify_module(&t.module).expect("verify translated library");
+    assert_eq!(
+        t.module.data_funcref_slots.len(),
+        2,
+        "whole-module library must record both static funcref slots"
+    );
+    let entry_idx = t
+        .module
+        .resolve_export("entry_lib")
+        .expect("entry_lib export");
+
+    // 1. synth_manifest_start inserts `_start` at index 0, shifting every func index by +1.
+    let m_root = temen_ir::synth_manifest_start(t.module.clone(), entry_idx, false)
+        .expect("synth_manifest_start");
+    temen_verify::verify_module(&m_root).expect("verify synth_manifest_start output");
+    for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let out = temen_run::instantiate(m_root.clone())
+            .and_then(|i| i.run(engine, &temen_run::RunConfig::default()))
+            .unwrap_or_else(|e| panic!("{engine:?} synth_manifest_start: {e}"));
+        assert_eq!(
+            out.outcome,
+            temen_run::Outcome::Returned(vec![Value::I64(225)]),
+            "{engine:?}: vtable call (120) + ptrtoint call (105) must equal 225"
+        );
+    }
+
+    // 2. synth_manifest_child_start shifts the same way for §14 child images (entry takes 1 i64 starter).
+    let m_child = temen_ir::synth_manifest_child_start(t.module, entry_idx, false)
+        .expect("synth_manifest_child_start");
+    temen_verify::verify_module(&m_child).expect("verify synth_manifest_child_start output");
+    let mut child_fuel = 100_000;
+    assert_eq!(
+        temen_interp::run(&m_child, 0, &[Value::I64(0)], &mut child_fuel),
+        Ok(vec![Value::I64(225)]),
+        "OpOracle: child-start vtable + ptrtoint calls must equal 225"
+    );
+    let bc_child = temen_runtime::compile_bytecode(&m_child).expect("compile child bytecode");
+    let out_bc = temen_runtime::run(bc_child, 0, &[0], temen_runtime::RunConfig::default());
+    assert_eq!(
+        out_bc.exit,
+        temen_kernel::ContextExit::Returned(vec![225]),
+        "Bytecode: child-start vtable + ptrtoint calls must equal 225"
+    );
+    let out_clif =
+        temen_runtime::run_cranelift(&m_child, 0, &[0], temen_runtime::RunConfig::default())
+            .expect("run child cranelift");
+    assert_eq!(
+        out_clif.exit,
+        temen_kernel::ContextExit::Returned(vec![225]),
+        "Cranelift: child-start vtable + ptrtoint calls must equal 225"
+    );
+}

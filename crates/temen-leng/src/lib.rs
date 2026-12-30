@@ -679,6 +679,42 @@ fn lower_selected(
         pooled_consts.extend(translate::Translator::export_consts(root, stem)?);
         pooled_c_global_defs.extend(translate::Translator::export_c_global_names(root));
     }
+    // Seed `pooled_proc_params` with linked C library exports (`libs`, #2768): `export_proc_params`
+    // skips `importc` declarations (so libc/compute-shim leaves keep call-site typing), which meant
+    // a Nim proc returning a C library function's `int32` result left `call_import` declaring the
+    // import as `i64` (failing verification with `TypeMismatch` against the `i32`-returning C body).
+    // Every `libs` export takes a leading `$sp: I64` (seeded into `pooled_frame_procs` below); strip
+    // that leading `$sp` so `ext_proc_params` holds the source-level params and `ext_proc_rets` holds
+    // the C function's real return type.
+    if !libs.is_empty() {
+        let mut seen_lib_sigs: crate::dethash::HashSet<String> = pooled_proc_params
+            .iter()
+            .map(|(n, _, _)| n.clone())
+            .collect();
+        for Parsed { stem, root, .. } in units {
+            for (sym, c) in translate::Translator::importc_procs(root)? {
+                let Some(func) = libs.iter().find_map(|l| {
+                    l.exports
+                        .iter()
+                        .find(|e| e.name == c)
+                        .and_then(|e| l.funcs.get(e.func as usize))
+                }) else {
+                    continue;
+                };
+                let params = func
+                    .params
+                    .strip_prefix(&[temen_ir::ValType::I64])
+                    .unwrap_or(&func.params)
+                    .to_vec();
+                let ret = func.results.first().copied();
+                for key in [format!("{sym}{stem}"), sym] {
+                    if seen_lib_sigs.insert(key.clone()) {
+                        pooled_proc_params.push((key, params.clone(), ret));
+                    }
+                }
+            }
+        }
+    }
     // The C-name alias pool, built **after** `pooled_c_global_defs` is complete: a unit that diverts
     // an `importc` declaration to its C name stops exporting that declaration's nim name, so every
     // other unit needs the same redirection for its own references. Second pass for the same reason
