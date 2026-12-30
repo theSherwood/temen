@@ -23,7 +23,7 @@ pub fn unsupported_err() -> std_io::Error {
 }
 
 pub fn abort_internal() -> ! {
-    core::intrinsics::abort();
+    core::intrinsics::abort_immediate();
 }
 
 /// The bridge to the **POSIX personality** capability the embedder grants by name (`run_with_caps`
