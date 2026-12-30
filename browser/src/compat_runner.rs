@@ -410,6 +410,7 @@ fn arm_tierup(m: &Module) -> TierUpConfig {
             ProgramEmit {
                 eligible: eligible.into_boxed_slice().into(),
                 page_checked: true,
+                parks: false,
                 hot: Hotness {
                     per_call: 0,
                     window: 0,

@@ -7031,6 +7031,7 @@ fn step_carrier_once_inner<O: StepObserver>(
                                     parks: false,
                                     is_leaf: false,
                                     resume: false,
+                                    resume_frame: None,
                                 });
                             }
                             child_exec.set_tierup(module, emit);
@@ -8405,6 +8406,7 @@ fn attach_parallel_tierup(
                         parks: leaf.parks,
                         is_leaf: true,
                         resume: false,
+                        resume_frame: None,
                     });
                 }
             }
@@ -8446,6 +8448,7 @@ fn attach_parallel_tierup(
                         parks: false,
                         is_leaf: false,
                         resume: false,
+                        resume_frame: None,
                     });
                     world.set_parallel_tier_info(mod_id, emit.clone());
                     exec.set_tierup(mod_id, emit);
@@ -9493,10 +9496,13 @@ struct PendingLeaf {
     /// `#2280`: `true` when this leaf was preempted at a JSPI fuel checkpoint and should re-enter
     /// via `PumpStep::Resume` rather than a fresh `PumpStep::TierUp`.
     resume: bool,
+    /// `#3534`: when `resume` is `true` for a frame-level tier-up (`TierUpDst::Frame`), the
+    /// function index to resume into (`None` for `TierUpDst::Entry`).
+    resume_frame: Option<u32>,
 }
 
 enum TierUpDst {
-    Frame { module: u32, func: u32 },
+    Frame { module: u32, func: u32, parks: bool },
     Entry { module: u32, parks: bool },
 }
 
@@ -15209,6 +15215,24 @@ impl CoopPump {
                 })
                 .clone();
             if let Some(emit) = emit.filter(|e| !e.is_empty()) {
+                if is_child_spawn
+                    && emit
+                        .eligible
+                        .get(entry_func as usize)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    entry.pending_leaf = Some(PendingLeaf {
+                        module: mod_id,
+                        entry_func,
+                        entry_args,
+                        paged: emit.page_checked,
+                        parks: emit.parks,
+                        is_leaf: emit.parks,
+                        resume: false,
+                        resume_frame: None,
+                    });
+                }
                 entry.task.exec.set_tierup(mod_id, emit);
             }
             return;
@@ -15257,6 +15281,7 @@ impl CoopPump {
                             parks: leaf.parks,
                             is_leaf: true,
                             resume: false,
+                            resume_frame: None,
                         });
                         return;
                     }
@@ -15337,9 +15362,10 @@ impl CoopPump {
                                 entry_func,
                                 entry_args,
                                 paged: emit.page_checked,
-                                parks: false,
-                                is_leaf: false,
+                                parks: emit.parks,
+                                is_leaf: emit.parks,
                                 resume: false,
+                                resume_frame: None,
                             });
                         }
                         entry.task.exec.set_tierup(mod_id, emit);
@@ -15376,9 +15402,10 @@ impl CoopPump {
                         entry_func,
                         entry_args,
                         paged: emit.page_checked,
-                        parks: false,
-                        is_leaf: false,
+                        parks: emit.parks,
+                        is_leaf: emit.parks,
                         resume: false,
+                        resume_frame: None,
                     });
                 }
             }
@@ -15726,12 +15753,17 @@ impl CoopPump {
         let Some(ref pt) = self.pending_tierup else {
             return Ok(false);
         };
-        let TierUpDst::Entry {
-            module,
-            parks: true,
-        } = pt.dst
-        else {
-            return Ok(false);
+        let (module, resume_frame) = match pt.dst {
+            TierUpDst::Entry {
+                module,
+                parks: true,
+            } => (module, None),
+            TierUpDst::Frame {
+                module,
+                func,
+                parks: true,
+            } => (module, Some(func)),
+            _ => return Ok(false),
         };
         let flags = pt.entry.world.domain.poll_flags();
         if flags.contains(PollFlags::ENDED) {
@@ -15758,6 +15790,7 @@ impl CoopPump {
             parks: true,
             is_leaf: true,
             resume: true,
+            resume_frame,
         });
         if is_paused {
             self.paused.push(entry);
@@ -15774,7 +15807,7 @@ impl CoopPump {
         };
         let work = std::mem::take(&mut self.last_emitted_work);
         match dst {
-            TierUpDst::Frame { module, func } => {
+            TierUpDst::Frame { module, func, .. } => {
                 entry.task.exec.deliver_results(vals);
                 entry.task.exec.emitted_returned(module, func, work);
                 self.runnable.push_front(entry);
@@ -15873,30 +15906,48 @@ impl CoopPump {
         let parks = !in_invoke
             && matches!(
                 self.pending_tierup.as_ref().map(|p| &p.dst),
-                Some(TierUpDst::Entry { parks: true, .. })
+                Some(TierUpDst::Entry { parks: true, .. } | TierUpDst::Frame { parks: true, .. })
             );
-        let (world, ctx, kind, tls, thread_slot, mut fuel) =
-            if let Some(ref mut pj) = self.pending_jit {
-                (
-                    Arc::clone(&pj.entry.world),
-                    pj.entry.task.ctx,
-                    pj.entry.task.kind,
-                    pj.entry.task.tls,
-                    pj.entry.task.thread_slot,
-                    std::mem::replace(&mut pj.entry.fuel, FuelCell::unlimited()),
-                )
-            } else if let Some(ref mut pt) = self.pending_tierup {
-                (
-                    Arc::clone(&pt.entry.world),
-                    pt.entry.task.ctx,
-                    pt.entry.task.kind,
-                    pt.entry.task.tls,
-                    pt.entry.task.thread_slot,
-                    std::mem::replace(&mut pt.entry.fuel, FuelCell::unlimited()),
-                )
-            } else {
-                return Err(Trap::CapFault);
-            };
+        let (
+            world,
+            ctx,
+            kind,
+            tls,
+            thread_slot,
+            mut fuel,
+            serve_stack,
+            parked_serves,
+            serve_wait_deadline,
+            handoff_wait,
+        ) = if let Some(ref mut pj) = self.pending_jit {
+            (
+                Arc::clone(&pj.entry.world),
+                pj.entry.task.ctx,
+                pj.entry.task.kind,
+                pj.entry.task.tls,
+                pj.entry.task.thread_slot,
+                std::mem::replace(&mut pj.entry.fuel, FuelCell::unlimited()),
+                std::mem::take(&mut pj.entry.task.serve_stack),
+                std::mem::take(&mut pj.entry.task.parked_serves),
+                pj.entry.task.serve_wait_deadline.take(),
+                pj.entry.task.handoff_wait.take(),
+            )
+        } else if let Some(ref mut pt) = self.pending_tierup {
+            (
+                Arc::clone(&pt.entry.world),
+                pt.entry.task.ctx,
+                pt.entry.task.kind,
+                pt.entry.task.tls,
+                pt.entry.task.thread_slot,
+                std::mem::replace(&mut pt.entry.fuel, FuelCell::unlimited()),
+                std::mem::take(&mut pt.entry.task.serve_stack),
+                std::mem::take(&mut pt.entry.task.parked_serves),
+                pt.entry.task.serve_wait_deadline.take(),
+                pt.entry.task.handoff_wait.take(),
+            )
+        } else {
+            return Err(Trap::CapFault);
+        };
 
         if let Some(ref stats) = world.observe_stats {
             stats.add_bounce();
@@ -15976,23 +16027,49 @@ impl CoopPump {
             if let Some(ref mut pj) = self.pending_jit {
                 pj.entry.fuel = fuel;
                 pj.entry.task.tls = tls_mut;
+                pj.entry.task.serve_stack = serve_stack;
+                pj.entry.task.parked_serves = parked_serves;
+                pj.entry.task.serve_wait_deadline = serve_wait_deadline;
+                pj.entry.task.handoff_wait = handoff_wait;
             } else if let Some(ref mut pt) = self.pending_tierup {
                 pt.entry.fuel = fuel;
                 pt.entry.task.tls = tls_mut;
+                pt.entry.task.serve_stack = serve_stack;
+                pt.entry.task.parked_serves = parked_serves;
+                pt.entry.task.serve_wait_deadline = serve_wait_deadline;
+                pt.entry.task.handoff_wait = handoff_wait;
             }
             return outcome;
         }
-        let bounce_exec = resolve_bounce_exec(&world, target, io)?;
+        let bounce_exec = match resolve_bounce_exec(&world, target, io) {
+            Ok(exec) => exec,
+            Err(t) => {
+                if let Some(ref mut pj) = self.pending_jit {
+                    pj.entry.fuel = fuel;
+                    pj.entry.task.serve_stack = serve_stack;
+                    pj.entry.task.parked_serves = parked_serves;
+                    pj.entry.task.serve_wait_deadline = serve_wait_deadline;
+                    pj.entry.task.handoff_wait = handoff_wait;
+                } else if let Some(ref mut pt) = self.pending_tierup {
+                    pt.entry.fuel = fuel;
+                    pt.entry.task.serve_stack = serve_stack;
+                    pt.entry.task.parked_serves = parked_serves;
+                    pt.entry.task.serve_wait_deadline = serve_wait_deadline;
+                    pt.entry.task.handoff_wait = handoff_wait;
+                }
+                return Err(t);
+            }
+        };
 
         let mut bounce_task = CarrierTask {
             ctx,
             kind,
             exec: bounce_exec,
             fiber_stack: Vec::new(),
-            serve_stack: Vec::new(),
-            parked_serves: Vec::new(),
-            serve_wait_deadline: None,
-            handoff_wait: None,
+            serve_stack,
+            parked_serves,
+            serve_wait_deadline,
+            handoff_wait,
             tls,
             thread_slot,
             foreign_ctx_slot: 0,
@@ -16104,13 +16181,21 @@ impl CoopPump {
             }
         };
 
-        // Restore updated fuel & tls to the paused caller entry.
+        // Restore updated fuel, tls & serve state to the paused caller entry.
         if let Some(ref mut pj) = self.pending_jit {
             pj.entry.fuel = fuel;
             pj.entry.task.tls = bounce_task.tls;
+            pj.entry.task.serve_stack = bounce_task.serve_stack;
+            pj.entry.task.parked_serves = bounce_task.parked_serves;
+            pj.entry.task.serve_wait_deadline = bounce_task.serve_wait_deadline;
+            pj.entry.task.handoff_wait = bounce_task.handoff_wait;
         } else if let Some(ref mut pt) = self.pending_tierup {
             pt.entry.fuel = fuel;
             pt.entry.task.tls = bounce_task.tls;
+            pt.entry.task.serve_stack = bounce_task.serve_stack;
+            pt.entry.task.parked_serves = bounce_task.parked_serves;
+            pt.entry.task.serve_wait_deadline = bounce_task.serve_wait_deadline;
+            pt.entry.task.handoff_wait = bounce_task.handoff_wait;
         }
         outcome
     }
@@ -16183,6 +16268,10 @@ impl CoopPump {
             } = *suspended;
             leaf_entry.fuel = entry.fuel;
             leaf_entry.task.tls = entry.task.tls;
+            leaf_entry.task.serve_stack = entry.task.serve_stack;
+            leaf_entry.task.parked_serves = entry.task.parked_serves;
+            leaf_entry.task.serve_wait_deadline = entry.task.serve_wait_deadline;
+            leaf_entry.task.handoff_wait = entry.task.handoff_wait;
             return match exit {
                 ContextExit::Returned(vals) => {
                     self.pending_tierup = Some(PendingTierUp {
@@ -16195,7 +16284,12 @@ impl CoopPump {
                 }
                 other => {
                     leaf_entry.world.refund_fuel(&mut leaf_entry.fuel);
-                    if leaf_entry.world.domain.id == root_id {
+                    if let Some(slot) = leaf_entry.task.thread_slot {
+                        leaf_entry
+                            .world
+                            .finish_thread(leaf_entry.task.ctx, slot, other);
+                        None
+                    } else if leaf_entry.world.domain.id == root_id {
                         Some(self.finish(other))
                     } else {
                         leaf_entry.world.complete_child_root(other);
@@ -16355,13 +16449,18 @@ impl CoopPump {
                         self.paused.push(entry);
                         continue;
                     }
-                    self.pending_tierup = Some(PendingTierUp {
-                        entry,
-                        dst: TierUpDst::Entry {
+                    let dst = match leaf.resume_frame {
+                        Some(func) => TierUpDst::Frame {
+                            module: leaf.module,
+                            func,
+                            parks: leaf.parks,
+                        },
+                        None => TierUpDst::Entry {
                             module: leaf.module,
                             parks: leaf.parks,
                         },
-                    });
+                    };
+                    self.pending_tierup = Some(PendingTierUp { entry, dst });
                     return PumpStep::Resume {
                         results: Box::new([]),
                     };
@@ -16475,9 +16574,14 @@ impl CoopPump {
                     if let Some(ref stats) = entry.world.observe_stats {
                         stats.add_tierup();
                     }
+                    let parks = entry.task.exec.tierup_info().is_some_and(|(_, e)| e.parks);
                     self.pending_tierup = Some(PendingTierUp {
                         entry,
-                        dst: TierUpDst::Frame { module, func },
+                        dst: TierUpDst::Frame {
+                            module,
+                            func,
+                            parks,
+                        },
                     });
                     return PumpStep::TierUp {
                         module,

@@ -28,14 +28,14 @@ fn wide_module(n_callees: usize, loads_each: usize) -> Module {
     for _ in 0..n_callees {
         let insts = vec![
             Inst::Load {
-                op: LoadOp::I64,
+                op: LoadOp::V128,
                 addr: 0,
                 offset: 0,
             };
             loads_each
         ];
         let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
-        let ret = f.ret(&[loads_each as u32]);
+        let ret = f.ret(&[0]);
         f.push_block(0, &[ValType::I64], &insts, ret);
         funcs.push(f);
     }

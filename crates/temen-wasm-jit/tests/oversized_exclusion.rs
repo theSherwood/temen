@@ -215,9 +215,10 @@ fn run(m: &temen_ir::Module, wasm: &[u8], arg: i64) -> i64 {
     }
 }
 
-/// A small cap under which `f1`'s body lands: 3000 dummy stores (~81 KB body) over a 40 KB cap.
+/// A small cap under which `f1`'s body lands: 15000 dummy stores (~120 KB body under compact
+/// SoftMMU helpers) over a 40 KB cap.
 const SMALL_CAP: usize = 40_000;
-const N_DUMMY: usize = 3000;
+const N_DUMMY: usize = 15_000;
 
 #[test]
 fn oversized_marshallable_func_is_excluded_and_still_runs() {

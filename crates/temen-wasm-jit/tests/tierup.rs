@@ -893,8 +893,8 @@ fn the_live_emit_widens_but_keeps_its_own_dispatch() {
     );
     assert_eq!(
         live,
-        vec![false, true, false, false],
-        "live: f1 emits, the indirect caller stays interpreted"
+        vec![false, true, false, true],
+        "live: f1 and f3 emit (f2 is a bounceable leaf so the local table routes call.dyn via its trampoline)"
     );
     assert_eq!(paged, live, "paged, the same set");
     // The #1370 gate holds too: a callee a bounce cannot complete is no cross-tier leaf.

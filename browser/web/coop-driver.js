@@ -128,6 +128,20 @@ export function jsCapServicer(ex, memory, onCap) {
 export const suspendsLeaves = typeof WebAssembly.Suspending === 'function'
   && typeof WebAssembly.promising === 'function';
 
+/// `temen_coop_open` mode flags (`browser/src/lib.rs`).
+export const COOP_LEAF_ROOT = 1;
+export const COOP_LEAF_SUSPENDS = 2;
+export const COOP_NO_REGIONS = 4;
+export const COOP_CHILD_TIERUP = 8;
+
+/// #3534 — recommended `temen_coop_open` mode for multi-vat browser hosts: sparse virtual root
+/// window (`COOP_NO_REGIONS`), wasm-JIT tier-up for both monolithic and Stage 4 PIC children
+/// (`COOP_CHILD_TIERUP`), and JSPI parking bounces (`COOP_LEAF_SUSPENDS`) whenever the host
+/// supports JSPI so child vats stay on wasm across blocking cap/IPC waits.
+export const coopMultiVatMode = () => COOP_NO_REGIONS
+  | COOP_CHILD_TIERUP
+  | (suspendsLeaves ? COOP_LEAF_SUSPENDS : 0);
+
 // The **emitted tier** one host thread runs emitted code with (#1414 B6-3b): the shared dispatch table
 // that code calls through (Model B2, #880), what fills it — the run's region emit, installed §22 units,
 // and bounce shims for slots whose function stays on the interpreter — the globals every live
@@ -206,7 +220,8 @@ export function emittedTier(ex, memory, x) {
   const table = new WebAssembly.Table({ initial: tsize, maximum: tsize, element: 'anyfunc' });
   const envBytes = ex.temen_wasmjit_env_bytes();
   const placed = x.envCell !== undefined;
-  const envCell = placed ? x.envCell : Number(ex.temen_alloc(envBytes));
+  const baseEnvCell = placed ? x.envCell : Number(ex.temen_alloc(envBytes));
+  let envCell = baseEnvCell;
   // #1627: a collecting guest's emitted frames push their live words to a spill stack named by the
   // env cell's cursor pair; every event is an outermost entry, so each one re-arms it at the base.
   const spillBytes = x.spillBytes();
@@ -336,7 +351,12 @@ export function emittedTier(ex, memory, x) {
   // skip the per-bounce `tableGen()` FFI probe there.
   const hasSharedTable = tsize > 1 || x.nfuncs() > 0;
   // What a bounce's return fans out to the live instances — and a parked call's (#1896).
-  const afterBounce = (rc, fuelCap) => {
+  const afterBounce = (rc, fuelCap, force = false) => {
+    if (force) {
+      lastMapped = null;
+      lastPs = null;
+      lastWin = null;
+    }
     // #1233: the bounce may have been a `Jit.install`/`uninstall` issued from the emitted frame
     // itself (Forth's outer interpreter defining a word, then `call.dyn`ing it) — the table moved
     // mid-event, and the frame's next `call_indirect` must find the new occupant, not a stale or
@@ -598,8 +618,12 @@ export function emittedTier(ex, memory, x) {
     syncedGen = gen;
   };
   return {
-    memory, imports, register, mappedGlobals, fuelGlobals, pagestateGlobals, envCell, armEnv, saveTls, bounce,
+    memory, imports, register, mappedGlobals, fuelGlobals, pagestateGlobals, envCell: baseEnvCell,
+    getEnvCell: () => envCell,
+    setEnvCell: (c) => { envCell = c; },
+    armEnv, saveTls, bounce,
     afterBounce, callInterp, trap, recordTrap, trapOf, unitFor, unitForSync, syncTable, syncTableSync,
+    needsSyncTable: () => x.tableGen() !== syncedGen,
     armFuel, armFuelExact, commitFuel, resetFuelArmed, resetFuelSpent, takeFuelSpent, refillOnTrap,
     // The region emit's exports, whose `f{i}` fill the table's natural prefix.
     program: () => program,
@@ -608,7 +632,7 @@ export function emittedTier(ex, memory, x) {
       register(exports);
     },
     free: () => {
-      if (!placed) ex.temen_dealloc(envCell, envBytes);
+      if (!placed) ex.temen_dealloc(baseEnvCell, envBytes);
     },
   };
 }
@@ -1074,7 +1098,11 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     if (picCount > 0) {
       const tableSize = ex.temen_coop_program_pic_table_size(m);
       const table = new WebAssembly.Table({ initial: tableSize, element: 'anyfunc' });
-      const picImports = { env: { ...tier.imports().env, __indirect_function_table: table } };
+      const leaf = isLeaf(m);
+      const baseImports = leaf && suspendsLeaves && !session
+        ? (d.leafImports ??= tier.imports(leafCallInterp(tier), leafTrap(tier)))
+        : tier.imports();
+      const picImports = { env: { ...baseImports.env, __indirect_function_table: table } };
       for (let lib = 0; lib < picCount; lib++) {
         const wlen = ex.temen_coop_program_pic_lib_wasm_len(m, lib);
         if (wlen === 0) continue;
@@ -1122,7 +1150,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       const leaf = isLeaf(m);
       p = session && leaf ? tier.leaves?.get(key) : undefined;
       if (p === undefined) {
-        const imports = leaf && !session
+        const imports = leaf && suspendsLeaves && !session
           ? (d.leafImports ??= tier.imports(leafCallInterp(tier), leafTrap(tier)))
           : tier.imports();
         p = (await WebAssembly.instantiate(module, imports)).exports;
@@ -1150,23 +1178,52 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     for (const g of tier.pagestateGlobals) g.value = ps;
   };
 
+  let resBuf = 0;
+  let resCap = 0;
   const deliver = (ret) => {
     const rets = ret === undefined ? [] : Array.isArray(ret) ? ret : [ret];
-    const rn = ex.temen_coop_tierup_result_types_len ? ex.temen_coop_tierup_result_types_len() : 0;
-    const rtypes = rn > 0
-      ? new Uint8Array(memory.buffer, Number(ex.temen_coop_tierup_result_types_ptr()), rn).slice()
-      : null;
-    const rlen = Math.max(1, rets.length) * 8;
-    const rptr = Number(ex.temen_alloc(rlen));
-    for (let i = 0; i < rets.length; i++) {
-      i64()[(rptr >> 3) + i] = rtypes ? tierupJitRes(rets[i], rtypes[i]) : BigInt(rets[i]);
+    const rcount = rets.length;
+    if (rcount > resCap || resBuf === 0) {
+      if (resBuf !== 0) ex.temen_dealloc(resBuf, resCap * 8);
+      resCap = Math.max(16, rcount);
+      resBuf = Number(ex.temen_alloc(resCap * 8));
     }
-    ex.temen_coop_deliver(rptr, rets.length);
-    ex.temen_dealloc(rptr, rlen);
+    const rn = ex.temen_coop_tierup_result_types_len ? ex.temen_coop_tierup_result_types_len() : 0;
+    // View taken after any resBuf allocation, so memory.buffer cannot grow before the loop finishes.
+    const rtypes = rn > 0
+      ? new Uint8Array(memory.buffer, Number(ex.temen_coop_tierup_result_types_ptr()), rn)
+      : null;
+    const v64 = i64();
+    const base = resBuf >> 3;
+    for (let i = 0; i < rcount; i++) {
+      v64[base + i] = rtypes ? tierupJitRes(rets[i], rtypes[i]) : BigInt(rets[i]);
+    }
+    ex.temen_coop_deliver(resBuf, rcount);
   };
-  // #1896 — run a leaf's frames, its entry or its frames resuming, until the leaf ends or a call in
-  // it parks: deliver the end, or hold the frames (`suspended`, by task) until the call returns.
+  // #1896 / #3534 — run a leaf's frames, its entry or its frames resuming, until the leaf ends or a
+  // call in it parks: deliver the end, or hold the frames (`suspended`, by task) until the call
+  // returns. Concurrent suspended tasks over engine linear memory each get their own `envCell` so
+  // `ENV_SCRATCH_OFF`, `GROUP_SCRATCH_OFF`, and `ENV_TLS_OFF` never alias across sibling vats.
   const suspended = new Map();
+  const envBytes = ex.temen_wasmjit_env_bytes();
+  const taskEnvCells = new Map();
+  const envCellFor = (task) => {
+    let cell = taskEnvCells.get(task);
+    if (cell === undefined) {
+      cell = Number(ex.temen_alloc(envBytes));
+      taskEnvCells.set(task, cell);
+    }
+    return cell;
+  };
+  const promisingCache = new WeakMap();
+  const promisingOf = (fn) => {
+    let p = promisingCache.get(fn);
+    if (p === undefined) {
+      p = WebAssembly.promising(fn);
+      promisingCache.set(fn, p);
+    }
+    return p;
+  };
   // Resolves to `true` when the embedder stopped the run at one of the leaf's budget checkpoints.
   const settle = async (task, tier, go) => {
     const parks = new Promise((r) => { parked = r; });
@@ -1181,7 +1238,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     stopLeaf = () => {};
     if (end.stopped) return true;
     if (end.parks) {
-      suspended.set(task, { run, ...parking });
+      suspended.set(task, { run, envCell: tier.getEnvCell(), ...parking });
       parking = null;
     } else if ('trapped' in end) {
       tier.commitFuel();
@@ -1190,6 +1247,8 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     } else {
       tier.commitFuel();
       tier.saveTls();
+      const work = tier.takeFuelSpent();
+      if (work > 0n) ex.temen_coop_set_emitted_work(work);
       deliver(end.ret);
     }
     return false;
@@ -1278,19 +1337,22 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         continue;
       }
       if (ev === 4 /* COOP_RUN_RESUME */) {
-        // #1896 / #2280: a leaf's parked call returned (or a fuel-yielded leaf was re-scheduled).
+        // #1896 / #2280 / #3534: a leaf's parked call returned (or a fuel-yielded leaf was
+        // re-scheduled). Restore its dedicated `envCell` (if over engine memory) and force-refresh
+        // `mapped`/`pagestate`/`win` globals so sibling vats that ran while parked never bleed in.
         counts.resumes++;
         const task = ex.temen_coop_task();
         const leaf = suspended.get(task);
         suspended.delete(task);
         const { tier } = leaf;
+        if (tier === engine) tier.setEnvCell(leaf.envCell);
         if (!leaf.fuelYield) {
           const from = Number(ex.temen_coop_argv_ptr()) >> 3;
           const to = new BigInt64Array(tier.memory.buffer);
           for (let i = 0; i < ex.temen_coop_argv_len(); i++) to[(leaf.argsPtr >> 3) + i] = i64()[from + i];
         }
-        await tier.syncTable();
-        tier.afterBounce(0, leafSliceCap);
+        if (tier.needsSyncTable()) await tier.syncTable();
+        tier.afterBounce(0, leafSliceCap, true);
         tier.armEnv();
         const stop = await settle(task, tier, () => {
           leaf.resolve();
@@ -1322,10 +1384,11 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         tier.armFuel(COOP_FUEL_SLICE);
         // #1334 paged: the unit's `call_indirect` can reach a paged program `f{i}` — point its page
         // check at the table the engine refreshed for this event (as the TIERUP arm does below).
+        if (tier === engine) tier.setEnvCell(tier.envCell);
         pointPagestate(tier);
         tier.armEnv();
         try {
-          const ret = unit['f0'](winOf(tier), tier.envCell, ...args);
+          const ret = unit['f0'](winOf(tier), tier.getEnvCell(), ...args);
           tier.commitFuel();
           tier.saveTls();
           const rets = ret === undefined ? [] : Array.isArray(ret) ? ret : [ret];
@@ -1345,49 +1408,64 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       }
       if (ev !== 1 /* COOP_RUN_TIERUP */) break; // 0 = done (slots staged), 2 = trapped (status 3)
       // #1414 5d: the call runs on its window's memory's tier.
-      const tier = await pendingTier();
+      // #3534: stay synchronous on warm hits (tier already initialized, table generation unchanged,
+      // program already instantiated) so a burst of tier-up crossings pays zero microtask awaits.
+      const mem = ex.temen_coop_tierup_mem();
+      const tier = mem < 0 ? engineTier() : windowOf(foreignMemory(memory, mem));
+      let d = drives.get(tier);
+      if (d === undefined) d = await driveOf(tier);
       // #880: a tiered-up leaf's `call_indirect` dispatches through the shared table — sync it before
       // running the region (the per-event "mapped"/fuel fan-out covers every instance it may reach).
-      await tier.syncTable();
+      if (tier.needsSyncTable()) await tier.syncTable();
       const func = ex.temen_coop_func();
       // Before the per-event fan-out below, so a program instantiated now gets this event's sync.
       const m = ex.temen_coop_module();
       const leaf = isLeaf(m);
       if (leaf) counts.leaves++;
-      const program = await programFor(tier, m);
+      let program = d.programs.get(m);
+      if (program === undefined) program = await programFor(tier, m);
       const targetFn = program.picTable ? program.picTable.get(func) : program['f' + func];
       const argvPtr = Number(ex.temen_coop_argv_ptr());
       const n = ex.temen_coop_argv_len();
       const ptPtr = ex.temen_coop_tierup_param_types_ptr ? Number(ex.temen_coop_tierup_param_types_ptr()) : 0;
       const ptypes = ptPtr !== 0 && n > 0 ? new Uint8Array(memory.buffer, ptPtr, n) : null;
-      const args = [];
-      for (let i = 0; i < n; i++) {
-        const slot = i64()[(argvPtr >> 3) + i];
-        args.push(ptypes ? tierupJitArg(slot, ptypes[i]) : slot);
+      const args = new Array(n);
+      if (n > 0) {
+        const v64 = i64();
+        const base = argvPtr >> 3;
+        for (let i = 0; i < n; i++) {
+          const slot = v64[base + i];
+          args[i] = ptypes ? tierupJitArg(slot, ptypes[i]) : slot;
+        }
       }
       // #717 host sync: the event's committed extent → every live "mapped" global, so the emitted
       // bounds checks admit exactly what the interpreter's page map does for this call.
       const tmapped = ex.temen_coop_mapped();
       for (const g of tier.mappedGlobals) g.value = tmapped;
-      const fuelCap = leaf && suspendsLeaves && !session ? leafSliceCap : COOP_FUEL_SLICE;
+      const suspending = suspendsLeaves && leaf && !session;
+      const task = suspending ? ex.temen_coop_task() : 0;
+      if (tier === engine) {
+        tier.setEnvCell(suspending ? envCellFor(task) : tier.envCell);
+      }
+      const fuelCap = suspending ? leafSliceCap : COOP_FUEL_SLICE;
       tier.resetFuelSpent();
       tier.armFuel(fuelCap);
       // #1009 paged: point the emitted page check at the freshly rebuilt table. Empty set /
       // `_paged==0` on an unpaged run.
       pointPagestate(tier);
       tier.armEnv();
-      // #1896: a leaf program runs under JSPI where there is one, so that a call in it can park — but
-      // not a session's, which cannot.
-      if (suspendsLeaves && leaf && !session) {
-        const entry = WebAssembly.promising(targetFn);
-        if (await settle(ex.temen_coop_task(), tier, () => entry(winOf(tier), tier.envCell, ...args))) {
+      // #1896 / #3534: a suspending program runs under JSPI where there is one, so that a call in
+      // it can park — but not a session's, which cannot.
+      if (suspending) {
+        const entry = promisingOf(targetFn);
+        if (await settle(task, tier, () => entry(winOf(tier), tier.getEnvCell(), ...args))) {
           stopped = true;
           break;
         }
         continue;
       }
       try {
-        const ret = targetFn(winOf(tier), tier.envCell, ...args);
+        const ret = targetFn(winOf(tier), tier.getEnvCell(), ...args);
         tier.commitFuel();
         tier.saveTls();
         // #2474: the work the call did, for the run's tier-up profile.
@@ -1402,7 +1480,13 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     }
   } finally {
     suspended.clear();
+    for (const cell of taskEnvCells.values()) ex.temen_dealloc(cell, envBytes);
+    taskEnvCells.clear();
     if (!session) engine?.free();
+    if (resBuf !== 0) {
+      ex.temen_dealloc(resBuf, resCap * 8);
+      resBuf = 0;
+    }
     if (held.at) {
       ex.temen_dealloc(held.at, scratchBytes);
       held.at = 0;

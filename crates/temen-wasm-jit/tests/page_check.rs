@@ -799,10 +799,10 @@ block 0 (v0: i64) {
             .windows(trap_call.len())
             .filter(|w| *w == trap_call)
             .count();
-        // 1 shared fault block in f0 + 1 in each of the 4 module-internal SoftMMU helpers.
+        // 1 shared fault block in f0 + 1 shared `$softmmu_fault` helper (#3534).
         assert_eq!(
-            calls, 5,
-            "{mode}: f0 shares one MemoryFault trap call (plus 4 shared SoftMMU helpers)"
+            calls, 2,
+            "{mode}: f0 shares one MemoryFault trap call (plus 1 shared SoftMMU fault helper)"
         );
     }
 }
