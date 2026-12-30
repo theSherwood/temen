@@ -4285,7 +4285,7 @@ block 0 () {
 
   voff = i64.const 262144
   vz = i64.const 0
-  vlen = i64.const 4096
+  vlen = i64.const 65536
   vrw = i32.const 3
   _mr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (voff, vz, vlen, vrw)
 
@@ -4324,12 +4324,12 @@ block 0 () {
             .truncate(true)
             .open(&path)
             .expect("create temp backing file");
-        let mut page = vec![0u8; 4096];
+        let mut page = vec![0u8; 65536];
         page[0] = 0x42;
         file.write_all(&page).expect("seed backing page");
         file.sync_all().expect("sync backing file");
 
-        let shm = SharedMem::try_from_file(&file, 4096).expect("SharedMem::try_from_file");
+        let shm = SharedMem::try_from_file(&file, 65536).expect("SharedMem::try_from_file");
         let region = RuntimeSharedRegion::from_shared_mem(shm, 0x3005, MemSpaceId(0x3005), true);
 
         let mut router = CapRouter::new();
@@ -4401,6 +4401,7 @@ block 0 () {
   vp = i64.const 28672
   vl = i64.const 6
   vmh = self.resolve vp vl
+  vpg = call.cap 3 3 () -> (i64) vmh ()
   vi0 = i64.const 0
   vsum0 = i64.const 0
   br 1 (vi0, vsum0)
@@ -4411,7 +4412,6 @@ block 1 (vi: i64, vsum: i64) {
   br_if vdone 3 (vsum) 2 (vi, vsum)
 }
 block 2 (vi2: i64, vsum2: i64) {
-  vlen = i64.const 4096
   vone = i64.const 1
   vbit = i64.and vi2 vone
   ; Alternate RO (1) and RW (3) to stress run splitting & ProtTable tracking.
@@ -4419,7 +4419,7 @@ block 2 (vi2: i64, vsum2: i64) {
   vprot64b = i64.add vprot64 vbit
   vprot = i32.wrap_i64 vprot64b
   vflags = i32.const 0
-  vaddr = call.cap 3 5 (i64, i64, i32, i32) -> (i64) vmh (vlen, vlen, vprot, vflags)
+  vaddr = call.cap 3 5 (i64, i64, i32, i32) -> (i64) vmh (vpg, vpg, vprot, vflags)
   vok = i64.ge_s vaddr vone
   vok64 = i64.extend_i32_u vok
   vnext_sum = i64.add vsum2 vok64
@@ -4440,9 +4440,9 @@ block 3 (vres: i64) {
         &[],
         |mode, _clif| RunConfig {
             mode,
-            reserved_size_log2: Some(25), // 32 MiB reservation for 2,048 * 4 KiB = 8 MiB
+            reserved_size_log2: Some(26), // 64 MiB reservation (fits 2,048 * 16 KiB on Apple Silicon)
             limits: Limits {
-                mem: 64 * 1024 * 1024,
+                mem: 128 * 1024 * 1024,
                 fuel: 50_000_000,
                 ..Limits::default()
             },
