@@ -80,6 +80,7 @@
 //! +26%; losing SSA promotion would be far larger). `--check`/`--save-baseline` default to
 //! `--reps 5` (best-of, to stabilise the comparison); plain/`--csv` use one pass for speed.
 
+mod crypto;
 mod threads;
 
 use std::cell::RefCell;
@@ -1691,7 +1692,7 @@ const fn dispatch_host_handle() -> i32 {
 /// iteration — Temen `call.cap` through a trampoline thunk vs a Wasmtime **imported host
 /// function** — so the subtraction isolates the *per-host-call* cost (§1a interface axis).
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(crate) enum Mode {
     Compute,
     HostCall,
     /// #2319 — a `HostCall` kernel whose crossing goes where an embedder's do: `temen_run::cap_thunk`
@@ -1701,26 +1702,31 @@ enum Mode {
 
 /// A kernel resolved for this run: IR text — hand-written, or generated from C through the
 /// chibicc frontend — plus how to invoke its entry. `temen_call` appends `n` after `lead_args`.
-struct Resolved {
-    name: String,
-    ir: String,
-    entry: u32,
-    lead_args: Vec<i64>,
-    wat32: String,
-    wat64: Option<String>,
-    mode: Mode,
+pub(crate) struct Resolved {
+    pub(crate) name: String,
+    pub(crate) ir: String,
+    pub(crate) entry: u32,
+    pub(crate) lead_args: Vec<i64>,
+    pub(crate) wat32: String,
+    pub(crate) wat64: Option<String>,
+    pub(crate) mode: Mode,
     /// The `native` lane (the bare-metal ceiling), if this kernel has one — see [`Kernel::native`].
-    native: Option<fn(i64) -> i64>,
+    pub(crate) native: Option<fn(i64) -> i64>,
     /// Pre-compiled wasm32 bytes (the `irreducible` kernel: `clang --target=wasm32` output, so the
     /// LLVM wasm backend does the relooping). When `Some`, the wasm32 lane uses these directly
     /// instead of assembling `wat32` — the only kernels with a real C→wasm compile, not hand WAT.
-    wasm32_bytes: Option<Vec<u8>>,
+    pub(crate) wasm32_bytes: Option<Vec<u8>>,
     /// Optional `(n_big, n_small)` override for the subtraction span (see [`Kernel::n_span`]).
-    n_span: Option<(i64, i64)>,
+    pub(crate) n_span: Option<(i64, i64)>,
+    /// Optional `(n_big, n_small)` override for the interpreter subtraction span (`None` ⇒
+    /// `(N_INTERP_BIG, N_INTERP_SMALL)`). Keeps heavier multi-round kernels fast in tests while
+    /// [`sized_span`] still scales them up to [`SAMPLE_SECS`] in release runs.
+    pub(crate) interp_span: Option<(i64, i64)>,
 }
 
-/// The hand-written [`KERNELS`] plus, when the C frontend is buildable, the chibicc-lowered
-/// kernels (`alu_c`, `locals_c` — see [`alu_from_c`] / [`locals_from_c`]).
+/// The hand-written [`KERNELS`] plus the crypto/wide-math/SIMD kernels ([`crypto::kernels`]) and,
+/// when the C frontend is buildable, the chibicc-lowered kernels (`alu_c`, `locals_c` — see
+/// [`alu_from_c`] / [`locals_from_c`]).
 ///
 /// With `from_wasm`, each kernel's Temen IR is replaced by transpiling its `wat32` through `temen-wasm`
 /// (the same bytes Wasmtime runs) — the genuine apples-to-apples comparison. This now covers the
@@ -1731,10 +1737,10 @@ struct Resolved {
 ///
 /// **temen-wasm doesn't transpile (so these keep their hand-written IR under `--from-wasm`):**
 /// **`memory.grow` / `memory.size`**, **passive** data/element segments, imports across multiple
-/// capability interfaces, **SIMD (v128)**, and **reference types** beyond funcref tables. (Supported:
-/// i32/i64/f32/f64 numeric + all conversions, locals, the full structured control set, linear memory,
-/// direct + indirect calls, globals, active data/element segments, and **function imports / the host
-/// ABI** — enough for every kernel here.)
+/// capability interfaces, **wide arithmetic** (`i64.mul_wide_u`/`i64.add128`), and **reference
+/// types** beyond funcref tables. (Supported: i32/i64/f32/f64 numeric + all conversions, SIMD
+/// `v128`, locals, the full structured control set, linear memory, direct + indirect calls,
+/// globals, active data/element segments, and **function imports / the host ABI**.)
 fn resolve_kernels(from_wasm: bool) -> Vec<Resolved> {
     let mut v: Vec<Resolved> = KERNELS
         .iter()
@@ -1749,8 +1755,10 @@ fn resolve_kernels(from_wasm: bool) -> Vec<Resolved> {
             native: k.native,
             wasm32_bytes: None,
             n_span: k.n_span,
+            interp_span: None,
         })
         .collect();
+    v.extend(crypto::kernels());
     for k in [alu_from_c(), locals_from_c(), irreducible_from_c()] {
         match k {
             Ok(r) => v.push(r),
@@ -1868,6 +1876,7 @@ block 3 (v15: i64) {
         native: None,
         wasm32_bytes: None,
         n_span: None,
+        interp_span: None,
     }
 }
 
@@ -1912,6 +1921,7 @@ block 3 (v17: i64) {
         native: None,
         wasm32_bytes: None,
         n_span: None,
+        interp_span: None,
     }
 }
 
@@ -1975,6 +1985,7 @@ block 3 (v17: i64) {
         native: None,
         wasm32_bytes: None,
         n_span: None,
+        interp_span: None,
     }
 }
 
@@ -2020,6 +2031,7 @@ block 3 (v19: i64) {
         native: None,
         wasm32_bytes: None,
         n_span: None,
+        interp_span: None,
     }
 }
 
@@ -2060,6 +2072,7 @@ fn c_kernel(
         native,
         wasm32_bytes: None,
         n_span: None,
+        interp_span: None,
     })
 }
 
@@ -2194,6 +2207,7 @@ fn irreducible_from_c() -> Result<Resolved, String> {
         native: None,
         wasm32_bytes: Some(wasm),
         n_span: None,
+        interp_span: None,
     })
 }
 
@@ -2608,8 +2622,9 @@ fn measure(engine: &Engine, k: &Resolved, reps: u32, optimize: bool) -> Raw {
             black_box(run32.call(&mut s32, n).unwrap());
         })
     };
+    let interp_least = k.interp_span.unwrap_or((N_INTERP_BIG, N_INTERP_SMALL));
     let interp_span = interp.map(|_| {
-        sized_span((N_INTERP_BIG, N_INTERP_SMALL), |n| {
+        sized_span(interp_least, |n| {
             black_box(interp_call(m, entry, &k.lead_args, n));
         })
     });
@@ -2946,7 +2961,7 @@ fn print_table(results: &[(Resolved, Raw)]) {
         sample_ms = SAMPLE_SECS * 1e3,
     );
     println!(
-        "{:<11} | {:>8} {:>8} {:>6} {:>8} {:>6} {:>7} | {:>8} {:>6} | {:>8} {:>6} | {:>8} {:>8} {:>6}",
+        "{:<13} | {:>8} {:>8} {:>6} {:>8} {:>6} {:>7} | {:>8} {:>6} | {:>8} {:>6} | {:>8} {:>8} {:>6}",
         "kernel",
         "native",
         "jit",
@@ -2963,7 +2978,7 @@ fn print_table(results: &[(Resolved, Raw)]) {
         "ratio"
     );
     println!(
-        "{:<11} | {:>8} {:>8} {:>6} {:>8} {:>6} {:>7} | {:>8} {:>6} | {:>8} {:>6} | {:>8} {:>8} {:>6}",
+        "{:<13} | {:>8} {:>8} {:>6} {:>8} {:>6} {:>7} | {:>8} {:>6} | {:>8} {:>6} | {:>8} {:>8} {:>6}",
         "", "ns/it", "ns/it", "", "ns/it", "", "", "ns/it", "", "ns/it", "", "cold ms", "cold ms", ""
     );
     let fmt_ns = |o: Option<f64>| o.map(|v| format!("{v:.3}")).unwrap_or_else(|| "—".into());
@@ -2975,7 +2990,7 @@ fn print_table(results: &[(Resolved, Raw)]) {
             _ => ("—".into(), "—".into()),
         };
         println!(
-            "{:<11} | {:>8} {:>8.3} {:>5.2}× {:>8} {:>6} {:>7} | {:>8.3} {:>5.2}× | {:>8} {:>6} | {:>8.4} {:>8.4} {:>5.2}×",
+            "{:<13} | {:>8} {:>8.3} {:>5.2}× {:>8} {:>6} {:>7} | {:>8.3} {:>5.2}× | {:>8} {:>6} | {:>8.4} {:>8.4} {:>5.2}×",
             k.name,
             fmt_ns(raw.native_ns),
             raw.temen_ns,
@@ -3022,6 +3037,20 @@ fn print_csv(results: &[(Resolved, Raw)]) {
     }
 }
 
+/// Shared Wasmtime engine configuration for both `main` and `every_kernel_runs_on_every_tier`:
+/// - `wasm_memory64`: compiles `(memory i64 …)` twins without altering wasm32 lowering.
+/// - `wasm_threads` + `shared_memory`: drives the `--threads` concurrency comparison.
+/// - `wasm_wide_arithmetic`: enables `i64.mul_wide_u`/`i64.add128` for `wide_mul`, measuring the
+///   exact gap against Temen's current schoolbook expansion (#3527).
+fn make_engine() -> Engine {
+    let mut config = Config::new();
+    config.wasm_memory64(true);
+    config.wasm_threads(true);
+    config.shared_memory(true);
+    config.wasm_wide_arithmetic(true);
+    Engine::new(&config).expect("engine")
+}
+
 fn main() {
     // #2779 — `.cargo/config.toml` aligns every function to 64 bytes, but cargo drops it when
     // `RUSTFLAGS` is set. A build without it leaves these two aligned only by chance (1 in 16).
@@ -3058,14 +3087,7 @@ fn main() {
             1
         });
 
-    // Enable the memory64 proposal so `(memory i64 …)` modules compile; it does not change
-    // how wasm32 modules are lowered, so the wasm32 numbers stay comparable. `wasm_threads` enables
-    // shared memory + atomics for the `--threads` concurrency comparison.
-    let mut config = Config::new();
-    config.wasm_memory64(true);
-    config.wasm_threads(true);
-    config.shared_memory(true);
-    let engine = Engine::new(&config).expect("engine");
+    let engine = make_engine();
 
     // `--threads`: the concurrency comparison (Temen native thread.spawn vs Wasmtime+wasi-threads on the
     // same bytes) instead of the per-kernel compute table.
@@ -3150,11 +3172,7 @@ mod tests {
     /// unlike the schedule-only `--check` run.
     #[test]
     fn every_kernel_runs_on_every_tier() {
-        let mut config = Config::new();
-        config.wasm_memory64(true);
-        config.wasm_threads(true);
-        config.shared_memory(true);
-        let engine = Engine::new(&config).expect("engine");
+        let engine = make_engine();
         for from_wasm in [false, true] {
             let kernels = resolve_kernels(from_wasm);
             assert!(
