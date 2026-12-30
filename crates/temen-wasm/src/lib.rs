@@ -865,9 +865,11 @@ pub fn transpile(wasm: &[u8]) -> Result<Transpiled, Error> {
         },
         exports,
     };
-    // Shift 0-based per-block local indices to canonical function-flat SSA (#3496), then raise
-    // into dominance form (#2454) and fold integer immediates (#2585).
+    // Shift 0-based per-block local indices to canonical function-flat SSA (#3496), prune dead
+    // local-threaded block parameters (#1831, #3530), then raise into dominance form (#2454) and
+    // fold integer immediates (#2585).
     t.module.shift_blocks_to_flat();
+    temen_ir::prune_block_params(&mut t.module);
     t.module.raise();
     t.module.fold_immediates();
     Ok(t)
@@ -1328,6 +1330,10 @@ struct Lower<'a> {
     /// cleared on block entry). Used to recognise the compile-time `len` of a `memory.copy`/`fill`
     /// (clang's bulk ops carry a constant size) so it can be unrolled into chunked load/stores.
     consts: std::collections::HashMap<ValIdx, i64>,
+    /// Block-local cache of `i64.extend_i32_u` results keyed by the source `i32` SSA value
+    /// (cleared alongside `consts` on block entry). Avoids emitting redundant zero-extensions
+    /// when a wasm32 block accesses multiple fields off the same base pointer (#3530).
+    uext_cache: std::collections::HashMap<ValIdx, ValIdx>,
     reachable: bool,
     control: Vec<Frame>,
     types: &'a [(Vec<ValType>, Vec<ValType>)],
@@ -1510,6 +1516,7 @@ impl Lower<'_> {
             .map(|(i, t)| (nl + i as ValIdx, *t))
             .collect();
         self.consts.clear(); // SSA values are block-local; constants don't carry across blocks
+        self.uext_cache.clear();
         self.reachable = true;
     }
 
@@ -1536,6 +1543,20 @@ impl Lower<'_> {
     /// current block (used to recognise a `memory.copy`/`fill`'s constant length).
     fn const_of(&self, idx: ValIdx) -> Option<i64> {
         self.consts.get(&idx).copied()
+    }
+
+    /// Zero-extend an `i32` SSA value to `i64`, reusing an existing extension emitted earlier in
+    /// the current block so repeated wasm32 accesses off one base share a single `i64` SSA root.
+    fn emit_extend_i32_u(&mut self, a: ValIdx) -> ValIdx {
+        if let Some(&ext) = self.uext_cache.get(&a) {
+            return ext;
+        }
+        let ext = self.emit(Inst::Convert {
+            op: ConvOp::ExtendI32U,
+            a,
+        });
+        self.uext_cache.insert(a, ext);
+        ext
     }
 
     // ---- synthesized-block helpers (a transpiler-emitted runtime loop, e.g. a dynamic bulk op) ----
@@ -1572,6 +1593,7 @@ impl Lower<'_> {
             .map(|(i, t)| (stack_start + i as ValIdx, *t))
             .collect();
         self.consts.clear();
+        self.uext_cache.clear();
         self.reachable = true;
         let extra_start = stack_start + below.len() as ValIdx;
         (extra_start..extra_start + n_extra as ValIdx).collect()
@@ -1733,6 +1755,7 @@ fn lower_func(
         local_types: local_types.clone(),
         stack: Vec::new(),
         consts: std::collections::HashMap::new(),
+        uext_cache: std::collections::HashMap::new(),
         reachable: true,
         control: Vec::new(),
         types,
@@ -2327,14 +2350,7 @@ fn v_store_lane(
 /// `memory64`).
 fn pop_addr(lo: &mut Lower) -> Result<ValIdx, Error> {
     let (a, _) = lo.pop()?;
-    Ok(if lo.mem64 {
-        a
-    } else {
-        lo.emit(Inst::Convert {
-            op: ConvOp::ExtendI32U,
-            a,
-        })
-    })
+    Ok(if lo.mem64 { a } else { lo.emit_extend_i32_u(a) })
 }
 fn mem_load(lo: &mut Lower, op: LoadOp, m: MemArg) -> Result<(), Error> {
     let addr = pop_addr(lo)?;
@@ -4975,5 +4991,82 @@ mod tests {
                 "dead-code try_table must be rejected cleanly without panicking"
             );
         }
+    }
+
+    /// `#3530`: repeated wasm32 memory accesses off the same base reuse a single `i64.extend_i32_u`
+    /// in the block, and dead scratch locals are pruned from loop-header block parameters.
+    #[test]
+    fn wasm32_mem_dedup_extend_and_prune_dead_loop_params_3530() {
+        let wat_src = r#"
+            (module
+              (memory 1)
+              (func (export "run") (param $n i64) (result i64)
+                (local $i i64) (local $p i32)
+                (local $dead0 i64) (local $dead1 i64) (local $dead2 i64) (local $dead3 i64)
+                (local.set $p (i32.const 16384))
+                (i64.store offset=0 (local.get $p) (i64.const 11))
+                (i64.store offset=8 (local.get $p) (i64.const 22))
+                (i64.store offset=16 (local.get $p) (i64.const 33))
+                (block $done
+                  (loop $loop
+                    (br_if $done (i64.ge_s (local.get $i) (local.get $n)))
+                    (local.set $dead0 (i64.load offset=0 (local.get $p)))
+                    (local.set $dead1 (i64.load offset=8 (local.get $p)))
+                    (local.set $dead2 (i64.load offset=16 (local.get $p)))
+                    (local.set $dead3 (i64.add (i64.add (local.get $dead0) (local.get $dead1)) (local.get $dead2)))
+                    (i64.store offset=0 (local.get $p) (local.get $dead3))
+                    (i64.store offset=8 (local.get $p) (local.get $dead0))
+                    (i64.store offset=16 (local.get $p) (local.get $dead1))
+                    (local.set $i (i64.add (local.get $i) (i64.const 1)))
+                    (br $loop)))
+                (i64.load offset=0 (local.get $p))))
+        "#;
+        let wasm = wat::parse_str(wat_src).expect("valid wat");
+        let t = transpile(&wasm).expect("transpile");
+        temen_verify::verify_module(&t.module).expect("verify");
+
+        let f = &t.module.funcs[0];
+        // Every non-entry block must have at most 3 live params (n, i, p) — the 4 dead scratch
+        // locals must not be threaded through the loop header.
+        for (bi, blk) in f.blocks.iter().enumerate().skip(1) {
+            assert!(
+                blk.params.len() <= 3,
+                "block {bi} still carries dead local params: {:?}",
+                blk.params
+            );
+        }
+        // In every block, there should be at most 1 `i64.extend_i32_u` (deduplicated per base `$p`).
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            let exts = f
+                .insts_of(blk)
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        Inst::Convert {
+                            op: ConvOp::ExtendI32U,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert!(
+                exts <= 1,
+                "block {bi} emitted {exts} redundant i64.extend_i32_u ops"
+            );
+        }
+
+        // Differential check: OpOracle vs Cranelift JIT must agree.
+        let mut ifuel = u64::MAX;
+        let want = temen_interp::run(&t.module, 0, &[temen_interp::Value::I64(5)], &mut ifuel)
+            .expect("interp");
+        let got = temen_jit::compile_and_run(&t.module, 0, &[5]).expect("jit");
+        assert_eq!(
+            got,
+            temen_jit::JitOutcome::Returned(vec![match want[0] {
+                temen_interp::Value::I64(v) => v,
+                other => panic!("expected i64, got {other:?}"),
+            }])
+        );
     }
 }

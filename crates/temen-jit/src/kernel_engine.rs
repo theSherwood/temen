@@ -11324,6 +11324,18 @@ impl CheckedBases {
                     self.roots.insert(v, self.root_of(a, -i128::from(imm)));
                 }
             }
+            Inst::Convert {
+                op: ConvOp::ExtendI32U,
+                a,
+            } => {
+                // Repeated zero-extensions of the same i32 SSA value produce the identical u64
+                // address, so key them on the i32 source (which can never collide with an i64
+                // pointer root) to preserve D74 check-point sharing across unoptimized wasm32
+                // or cross-block accesses (#3530).
+                if let Some(src) = val(a) {
+                    self.roots.insert(v, (src, 0));
+                }
+            }
             _ => {}
         }
     }
@@ -13109,8 +13121,12 @@ fn lower_inst(
                         VPMinMaxOp::Pmin => b.ins().fcmp(FloatCC::LessThan, y, x),
                         VPMinMaxOp::Pmax => b.ins().fcmp(FloatCC::LessThan, x, y),
                     };
-                    let m = crate::vcast(b, mask, I8X16);
-                    b.ins().bitselect(m, rbv, ra)
+                    // Keep `bitselect` at `ty` (`F32X4`/`F64X2`) with `bitcast(ty, fcmp)` so
+                    // Cranelift's ISLE matcher folds this into a single `minps`/`maxps`/`minpd`/
+                    // `maxpd` instead of emitting `cmpltps` + `pblendvb` (#3529).
+                    let m = crate::vcast(b, mask, ty);
+                    let r = b.ins().bitselect(m, y, x);
+                    crate::vcast(b, r, I8X16)
                 }
                 VBinOp::Bit(o) => match o {
                     VBitBinOp::And => b.ins().band(ra, rbv),
@@ -14904,6 +14920,149 @@ block 0 (vp: i64, vi: i64) {
                 Arc::new(StubBridge)
             ),
             Err(Trap::MemoryFault)
+        );
+    }
+
+    #[test]
+    fn checked_bases_shares_across_extend_i32_u_3530() {
+        // Two separate `i64.extend_i32_u` of the same `i32` base share a D74 `CheckedBases`
+        // check-point, preserve exact in-bounds semantics, trap OOB, and pass `define_checked`.
+        let src = r#"
+memory 16
+func (i32) -> (i64) {
+block 0 (vp32: i32) {
+  va = i64.extend_i32_u vp32
+  v10 = i64.const 10
+  i64.store va v10 offset=0
+  vb = i64.extend_i32_u vp32
+  v20 = i64.const 20
+  i64.store vb v20 offset=8
+  vc = i64.extend_i32_u vp32
+  r0 = i64.load vc offset=0
+  r1 = i64.load vc offset=8
+  sum = i64.add r0 r1
+  return sum
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        for mode in [BoundMode::BakedImmediate, BoundMode::DynamicVmCtx] {
+            let compiled = compile_kernel_module(&m, mode).expect("compile");
+            let mem = KernelMemory::try_new(16, &[]).expect("mem");
+            let poll = AtomicU64::new(0);
+            let mut fuel = FuelCell::unlimited();
+            let mut tls = 0i64;
+            assert_eq!(
+                compiled.run_entry(
+                    0,
+                    &[20_000],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::new(StubBridge)
+                ),
+                Ok(vec![30])
+            );
+            // `65528 + 0` fits, `65528 + 8 = 65536` hits the trailing guard page.
+            assert_eq!(
+                compiled.run_entry(
+                    0,
+                    &[65528],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::new(StubBridge)
+                ),
+                Err(Trap::MemoryFault)
+            );
+        }
+    }
+
+    #[test]
+    fn pmin_pmax_edge_cases_and_oracle_parity_3529() {
+        // Exercises `f32x4.pmin`, `f32x4.pmax`, `f64x2.pmin`, `f64x2.pmax` across NaN, -0.0/+0.0,
+        // and ordered lanes so the Cranelift ISLE `minps`/`maxps`/`minpd`/`maxpd` fold matches
+        // `OpOracle` bit-for-bit on both operand orders (#3529).
+        let f32_bytes = |xs: [f32; 4]| -> String {
+            xs.iter()
+                .flat_map(|x| x.to_le_bytes())
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let f64_bytes = |xs: [f64; 2]| -> String {
+            xs.iter()
+                .flat_map(|x| x.to_le_bytes())
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let a32 = f32_bytes([1.5, -0.0, f32::NAN, 4.0]);
+        let b32 = f32_bytes([2.5, 0.0, 3.0, f32::NAN]);
+        let a64 = f64_bytes([-0.0, f64::NAN]);
+        let b64 = f64_bytes([0.0, -2.5]);
+        let src = format!(
+            r#"
+func () -> (i64, i64, i64, i64) {{
+block 0 () {{
+  va32 = v128.const {a32}
+  vb32 = v128.const {b32}
+  pmin32 = f32x4.pmin va32 vb32
+  pmax32 = f32x4.pmax va32 vb32
+  va64 = v128.const {a64}
+  vb64 = v128.const {b64}
+  pmin64 = f64x2.pmin va64 vb64
+  pmax64 = f64x2.pmax va64 vb64
+  r0 = i64x2.extract_lane 0 pmin32
+  r1 = i64x2.extract_lane 1 pmin32
+  r2 = i64x2.extract_lane 0 pmax32
+  r3 = i64x2.extract_lane 1 pmax32
+  r4 = i64x2.extract_lane 0 pmin64
+  r5 = i64x2.extract_lane 1 pmin64
+  r6 = i64x2.extract_lane 0 pmax64
+  r7 = i64x2.extract_lane 1 pmax64
+  o0 = i64.xor r0 r1
+  o1 = i64.xor r2 r3
+  o2 = i64.xor r4 r5
+  o3 = i64.xor r6 r7
+  return o0, o1, o2, o3
+}}
+}}
+"#
+        );
+        let m = temen_text::parse_module(&src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let mut ifuel = u64::MAX;
+        let want: Vec<i64> = temen_interp::run(&m, 0, &[], &mut ifuel)
+            .expect("interp")
+            .into_iter()
+            .map(|v| match v {
+                temen_interp::Value::I64(x) => x,
+                other => panic!("expected i64, got {other:?}"),
+            })
+            .collect();
+        let compiled = compile_kernel_module(&m, BoundMode::BakedImmediate).expect("compile");
+        let mem = KernelMemory::try_new(0, &[]).expect("mem");
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::unlimited();
+        let mut tls = 0i64;
+        let got = compiled
+            .run_entry(
+                0,
+                &[],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            )
+            .expect("jit");
+        assert_eq!(
+            got, want,
+            "PMinMax JIT output must match OpOracle bit-exact"
         );
     }
 
