@@ -90,7 +90,7 @@ pub fn value_numbers(
     // VN is monotone in practice; the cap is a pathology guard for termination.
     for _ in 0..nvals + 8 {
         let mut changed = false;
-        let mut table: Vec<(Inst, u32)> = Vec::new(); // canonical (operands→VN) pure inst → its VN
+        let mut table: Vec<(Inst, Vec<u32>)> = Vec::new(); // canonical (operands→VN) pure inst → its result VNs
         for &b in &rpo {
             let bi = b as usize;
             let nparams = f.blocks[bi].params.len();
@@ -111,27 +111,29 @@ pub fn value_numbers(
                     changed = true;
                 }
             }
-            // Instruction results: a pure single-result op is numbered by (op, operand VNs).
+            // Instruction results: any pure op with ≥1 result is numbered by (op, operand VNs).
             for (ii, inst) in f.insts_of(&f.blocks[bi]).iter().enumerate() {
                 let results = &inst_results[bi][ii];
-                if results.len() != 1 || !inst.effects().is_pure() {
+                if results.is_empty() || !inst.effects().is_pure() {
                     continue;
                 }
-                let v = results[0];
                 // Pure instructions carry only inline operands (no ValSpan/CapCall), so passing
                 // empty pool slices cannot mutate any pool.
                 let mut canon = *inst;
                 map_operands(&mut canon, &mut [], &mut [], &mut |o| vn[o as usize]);
-                let new = match table.iter().find(|(c, _)| pure_inst_eq(pools, c, &canon)) {
-                    Some(&(_, num)) => num,
-                    None => {
-                        table.push((canon, v));
-                        v
+                let nums: Vec<u32> =
+                    match table.iter().find(|(c, _)| pure_inst_eq(pools, c, &canon)) {
+                        Some((_, nums)) => nums.clone(),
+                        None => {
+                            table.push((canon, results.clone()));
+                            results.clone()
+                        }
+                    };
+                for (&v, new) in results.iter().zip(nums) {
+                    if new != vn[v as usize] {
+                        vn[v as usize] = new;
+                        changed = true;
                     }
-                };
-                if new != vn[v as usize] {
-                    vn[v as usize] = new;
-                    changed = true;
                 }
             }
         }

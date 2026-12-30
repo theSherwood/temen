@@ -111,30 +111,32 @@ pub fn gvn(
     // congruent in the first place.
     for &b in &rpo {
         for results in &inst_results[b as usize] {
-            if results.len() != 1 {
-                continue; // 0-result (no value) or multi-result (calls) — never CSE candidates
-            }
-            let v = results[0];
-            // A constant is free to rematerialize, so replacing it with a *threaded* dominating
-            // constant is pure overhead (new block params on every edge between) — the same cost model
-            // `licm` uses. It also matters for de-relooping: a relooper's dispatch selector is a local
-            // constant at each predecessor; threading it into a parameter hides it from `jump_thread`,
-            // which needs the local constant to resolve the dispatch `br_table` and recover the
-            // (TEMEN-legal) irreducible CFG. Leave constants in place.
-            if const_valued[v as usize] {
-                continue;
-            }
-            let k = vn[v as usize];
-            match leader.get(&k) {
-                Some(&l)
-                    if l != v && dominates(&idom, def_block[l as usize], def_block[v as usize]) =>
-                {
-                    let rep =
-                        threader.make_available(l, def_block[l as usize], def_block[v as usize]);
-                    replaced.insert(v, rep);
+            for &v in results {
+                // A constant is free to rematerialize, so replacing it with a *threaded* dominating
+                // constant is pure overhead (new block params on every edge between) — the same cost model
+                // `licm` uses. It also matters for de-relooping: a relooper's dispatch selector is a local
+                // constant at each predecessor; threading it into a parameter hides it from `jump_thread`,
+                // which needs the local constant to resolve the dispatch `br_table` and recover the
+                // (TEMEN-legal) irreducible CFG. Leave constants in place.
+                if const_valued[v as usize] {
+                    continue;
                 }
-                _ => {
-                    leader.insert(k, v);
+                let k = vn[v as usize];
+                match leader.get(&k) {
+                    Some(&l)
+                        if l != v
+                            && dominates(&idom, def_block[l as usize], def_block[v as usize]) =>
+                    {
+                        let rep = threader.make_available(
+                            l,
+                            def_block[l as usize],
+                            def_block[v as usize],
+                        );
+                        replaced.insert(v, rep);
+                    }
+                    _ => {
+                        leader.insert(k, v);
+                    }
                 }
             }
         }
