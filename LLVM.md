@@ -3640,20 +3640,29 @@ defines some ops of an interface but not others is refused, and so is an op symb
 descriptor names. The child binds its import to the grant by name, at spawn, as it binds any other
 import. Every engine translates the handles in `cap` slots between the two tables (INVARIANTS #8).
 
-**The serve stack.** A translated function takes the data-SP first (§3d), so each served op is a
-trampoline. It calls the op's function on a stack of its own, a 256 KiB reserve above the data stack:
-the serve loop that dispatches the call is suspended mid-frame. One stack is sound only while no two
-handlers are live at once. That fails exactly when a handler parks, because on the oracle the serve
-loop then admits the next call. So a served op that can park is refused at translation. The test is
-`temen_ir::seams::handler_never_parks`, the predicate every engine asks of a serve handler. A served
-op therefore runs to completion. It may not use an import (libc I/O, `malloc`), spawn or join,
-indirect calls, fibers or threads. The same property is why the bytecode engine serves a translated
-parent natively (`bytecode_serves_children`), never declining it.
+**The serve stack (`#2961`, `#2964`).** A translated function takes the data-SP first (§3d), so each
+served op is a trampoline calling the op's function on a stack of its own (the serve loop that
+dispatches the call is suspended mid-frame). After translating the module's functions, `temen-llvm`
+checks `temen_ir::seams::handler_never_parks` on every served op and picks one of two layouts:
 
-`tests/serve_iface.rs` builds a C parent and child with clang, and a Rust parent and child with
-rustc, the Rust pair under the dotted name `exec.host`. In each pair the parent serves `exec` and the child calls it by name: a handle crosses in a
-result and in an argument, and the parent maps the region it receives back and reads the byte the
-child wrote. All four drivers answer the same.
+- **Non-parking server (`ServeLayout::Single`):** when no served op can park, every trampoline
+  uses one static 256 KiB reserve above the data stack. This keeps `handler_never_parks == true`,
+  preserving §10.2 direct handoff with zero VA overhead.
+- **Parking server (`ServeLayout::Pool`):** when any served op can park (libc I/O, `malloc`,
+  futex waits, spawns/joins, indirect calls, fibers/threads), the module reserves an 8-byte atomic
+  `u64` bitmap plus 64 demand-zero 64 KiB stack slots (4 MiB VA, zero physical pages until touched).
+  Because `temen-kernel::ServeQueue` caps `queued + in_flight <= SVC_QUEUE_CAP` (64), at most 64
+  handlers can ever be live at once. Each trampoline atomically claims a free slot (`ctz(!old)` +
+  `i64.atomic.cmpxchg`, failing closed with `unreachable` if all 64 bits were ever set), runs the
+  op on `pool_base + (slot << 16)`, and releases its bit (`i64.atomic.rmw.and`) on return. Both the
+  bitmap and the stack slots live in normal guest linear memory, so durability captures and restores
+  parked handlers automatically across Bytecode and Cranelift with zero new IR ops and zero
+  escape-TCB.
+
+`tests/serve_iface.rs` builds both non-parking (`exec` / `exec.host`) and concurrent parking
+(`jobs` / `jobs.svc`, with `malloc`, `printf`, and two simultaneously parked futex handlers each
+holding 64 volatile stack locals) C/clang and Rust/rustc parent-child pairs, verifying identical
+results across Bytecode, Cranelift JIT, and Bytecode Parallel.
 
 ---
 

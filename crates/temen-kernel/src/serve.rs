@@ -687,7 +687,7 @@ impl ServeQueue {
             if g.closed {
                 return Err(temen_ir::errno::EBADF);
             }
-            if g.queue.len() >= SVC_QUEUE_CAP {
+            if g.queue.len() + g.in_flight.len() >= SVC_QUEUE_CAP {
                 return Err(temen_ir::errno::EAGAIN);
             }
             let call_id = CallId(g.next_call_id);
@@ -830,6 +830,15 @@ mod tests {
             q.enqueue(&waits, 0, 0, vec![], WaitableId(999)).err(),
             Some(temen_ir::errno::EAGAIN)
         );
+
+        // Popping requests into `in_flight` does NOT open queue slots until they complete (#2964).
+        let popped = q.try_pop().unwrap().expect("queued");
+        assert_eq!(
+            q.enqueue(&waits, 0, 0, vec![], WaitableId(999)).err(),
+            Some(temen_ir::errno::EAGAIN)
+        );
+        q.complete(&waits, &popped, SvcReply::Ok(vec![0]));
+        q.enqueue(&waits, 0, 0, vec![42], WaitableId(999)).unwrap();
     }
 
     #[test]

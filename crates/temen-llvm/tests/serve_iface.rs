@@ -424,14 +424,36 @@ fn the_translator_refuses_what_it_cannot_serve_or_import() {
          define i32 @main() {\n  %g = call i32 @__vm_serve_grant(ptr @__temen_iface__calc)\n  ret i32 %g\n}\n",
         "is not an interface this module serves",
     );
-    refused(
-        &format!(
-            "declare i64 @__vm_join(i32, i64, ptr)\n\
-             define i64 @__temen_op__calc__add(i64 %a, i64 %b) {{\n  %st = alloca i64\n  \
-             %j = call i64 @__vm_join(i32 0, i64 %a, ptr %st)\n  ret i64 %j\n}}\n\
-             define i64 @__temen_op__calc__neg(i64 %a) {{\n  %n = sub i64 0, %a\n  ret i64 %n\n}}\n{main}"
-        ),
-        "op `add` can park",
+    // #2964: a served op that can park is accepted and gets the 5-block lock-free pool trampoline,
+    // while a non-parking served module keeps the 1-block single-stack trampoline.
+    let parking = temen_llvm::translate_ll_str(&format!(
+        "{desc}\n\
+         declare i64 @__vm_join(i32, i64, ptr)\n\
+         define i64 @__temen_op__calc__add(i64 %a, i64 %b) {{\n  %st = alloca i64\n  \
+         %j = call i64 @__vm_join(i32 0, i64 %a, ptr %st)\n  ret i64 %j\n}}\n\
+         define i64 @__temen_op__calc__neg(i64 %a) {{\n  %n = sub i64 0, %a\n  ret i64 %n\n}}\n{main}"
+    ))
+    .expect("parking served op must translate (#2964)");
+    temen_verify::verify_module(&parking.module).expect("verify parking serve trampoline");
+    let park_tramp = parking.module.impl_exports[0].ops[0] as usize;
+    assert_eq!(
+        parking.module.funcs[park_tramp].blocks.len(),
+        5,
+        "parking server should emit 5-block lock-free pool trampoline"
+    );
+
+    let non_parking = temen_llvm::translate_ll_str(&format!(
+        "{desc}\n\
+         define i64 @__temen_op__calc__add(i64 %a, i64 %b) {{\n  %s = add i64 %a, %b\n  ret i64 %s\n}}\n\
+         define i64 @__temen_op__calc__neg(i64 %a) {{\n  %n = sub i64 0, %a\n  ret i64 %n\n}}\n{main}"
+    ))
+    .expect("non-parking served op must translate");
+    temen_verify::verify_module(&non_parking.module).expect("verify single serve trampoline");
+    let single_tramp = non_parking.module.impl_exports[0].ops[0] as usize;
+    assert_eq!(
+        non_parking.module.funcs[single_tramp].blocks.len(),
+        1,
+        "non-parking server should keep 1-block single-stack trampoline"
     );
 }
 
@@ -542,5 +564,348 @@ int main(void) {{
     let child = Arc::new(translate(&c, true));
     for b in DRIVERS {
         assert_eq!(run(&parent, &child, b), Ok(42 * 10 + 2), "{b:?}");
+    }
+}
+
+/// Run `parent` with two child modules (`child1`, `child2`) granted as `"child1"` / `"child2"`,
+/// returning `(exit_i32, stdout_utf8)`.
+fn run_two_children(
+    parent: &temen_ir::Module,
+    child1: &Arc<temen_ir::Module>,
+    child2: &Arc<temen_ir::Module>,
+    backend: Option<Backend>,
+) -> Result<(i32, String), String> {
+    let inst = temen_run::instantiate(parent.clone()).map_err(|e| e.to_string())?;
+    let caps = [
+        ("vm", HostCap::instantiator()),
+        ("budget", HostCap::detached_budget(64 << 20)),
+        ("child1", HostCap::module(Arc::clone(child1))),
+        ("child2", HostCap::module(Arc::clone(child2))),
+    ];
+    let cfg = RunConfig::default();
+    let r = match backend {
+        Some(b) => inst.run_with_caps(b, &cfg, &caps),
+        None => inst.run_with_caps_parallel(&cfg, &caps),
+    }
+    .map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&r.stdout).into_owned();
+    match r.outcome {
+        Outcome::Returned(v) => match v[..] {
+            [Value::I32(x)] => Ok((x, stdout)),
+            _ => Err(format!("result {v:?}")),
+        },
+        o => Err(format!("outcome {o:?}, notes {:?}", r.notes)),
+    }
+}
+
+/// Expected checksum of `wait(100)` (`sum_{i=0..64} (100 + i * 7)`) + `gate (77)` + `open(77)` (`77`):
+/// `64 * 100 + 7 * (63 * 64 / 2) = 6400 + 14112 = 20512`; `wait` returns `20512 + 77 = 20589`;
+/// `open` returns `sum_{i=0..64}(1000 + i * 3) + 77 = 64000 + 6048 + 77 = 70125`.
+const PARK_WAIT_ANS: i32 = 20_589;
+const PARK_OPEN_ANS: i32 = 70_125;
+
+/// #2964 / #2961: a clang-built parent serves ops that allocate (`malloc`), do I/O (`printf`),
+/// and park on a futex while holding 64 volatile stack locals. Two children invoke `wait` and
+/// `open` concurrently so both handlers occupy distinct slots from the 64-slot atomic pool at once;
+/// neither corrupts the other's locals across Bytecode, Cranelift JIT, and Bytecode Parallel.
+#[test]
+fn a_clang_parent_serves_concurrent_parking_handlers() {
+    let dir = work_dir("park_c");
+    const JOBS_DESC: &str =
+        "jobs { log: (i64) -> (i64); wait: (i64) -> (i64); open: (i64) -> (i64) }";
+
+    let parent_c = format!(
+        r#"{C_HEADER}
+int __vm_wait32(const void *addr, int expected, long timeout_ns);
+int __vm_notify(const void *addr, int count);
+void *malloc(unsigned long n);
+void free(void *p);
+int printf(const char *fmt, ...);
+
+TEMEN_INTERFACE(jobs, "{JOBS_DESC}");
+
+static int waiting = 0;
+static int gate = 0;
+
+long TEMEN_OP(jobs, log)(long x) {{
+  long *p = (long *)malloc(sizeof(long) * 4);
+  if (!p) return -1;
+  p[0] = x;
+  printf("log %ld\n", p[0]);
+  long out = p[0] + 1;
+  free(p);
+  return out;
+}}
+
+long TEMEN_OP(jobs, wait)(long tag) {{
+  volatile long locals[64];
+  for (int i = 0; i < 64; i++) locals[i] = tag + (long)i * 7L;
+  __atomic_store_n(&waiting, 1, __ATOMIC_RELEASE);
+  __vm_notify(&waiting, 1);
+  while (__atomic_load_n(&gate, __ATOMIC_ACQUIRE) == 0) {{
+    __vm_wait32(&gate, 0, -1);
+  }}
+  long sum = (long)__atomic_load_n(&gate, __ATOMIC_ACQUIRE);
+  for (int i = 0; i < 64; i++) sum += locals[i];
+  return sum;
+}}
+
+long TEMEN_OP(jobs, open)(long v) {{
+  volatile long scratch[64];
+  for (int i = 0; i < 64; i++) scratch[i] = 1000L + (long)i * 3L;
+  while (__atomic_load_n(&waiting, __ATOMIC_ACQUIRE) == 0) {{
+    __vm_wait32(&waiting, 0, -1);
+  }}
+  __atomic_store_n(&gate, (int)v, __ATOMIC_RELEASE);
+  __vm_notify(&gate, 1);
+  long sum = v;
+  for (int i = 0; i < 64; i++) sum += scratch[i];
+  return sum;
+}}
+
+static unsigned rec1[16] __attribute__((aligned(8)));
+static unsigned rec2[16] __attribute__((aligned(8)));
+static unsigned grant1[4];
+static unsigned grant2[4];
+
+int main(void) {{
+  int inst = __vm_cap_resolve("vm", 2);
+  int budget = __vm_cap_resolve("budget", 6);
+  int c1 = __vm_cap_resolve("child1", 6);
+  int c2 = __vm_cap_resolve("child2", 6);
+  if (inst < 0 || budget < 0 || c1 < 0 || c2 < 0) return -1;
+
+  int jobs_grant = TEMEN_SERVE_GRANT(jobs);
+  grant1[0] = (unsigned)(long)"jobs";
+  grant1[1] = 4;
+  grant1[2] = (unsigned)jobs_grant;
+  grant1[3] = 0;
+  grant2[0] = (unsigned)(long)"jobs";
+  grant2[1] = 4;
+  grant2[2] = (unsigned)jobs_grant;
+  grant2[3] = 0;
+
+  unsigned w1[16] = {{0, ~0u, (unsigned)c1, (unsigned)budget, (unsigned)(long)grant1, 0, 1, 0,
+                      0, 0, 0, 0, ~0u, 0, 0, 0}};
+  unsigned w2[16] = {{0, ~0u, (unsigned)c2, (unsigned)budget, (unsigned)(long)grant2, 0, 1, 0,
+                      0, 0, 0, 0, ~0u, 0, 0, 0}};
+  for (int i = 0; i < 16; i++) {{ rec1[i] = w1[i]; rec2[i] = w2[i]; }}
+
+  long h1 = __vm_instantiate_rec(inst, (long)rec1);
+  long h2 = __vm_instantiate_rec(inst, (long)rec2);
+  if (h1 < 0 || h2 < 0) return -2;
+
+  long served = 0, n;
+  while ((n = __vm_svc_wait()) > 0) served += n;
+
+  long st1 = 0, st2 = 0;
+  long r1 = __vm_join(inst, h1, &st1);
+  long r2 = __vm_join(inst, h2, &st2);
+  if (st1 != 0 || st2 != 0) return -3;
+  return (int)(r1 * 100000L + r2 + served);
+}}
+"#
+    );
+
+    let child1_c = format!(
+        r#"{C_HEADER}
+TEMEN_INTERFACE(jobs, "{JOBS_DESC}");
+long TEMEN_OP(jobs, log)(long x);
+long TEMEN_OP(jobs, wait)(long tag);
+long TEMEN_OP(jobs, open)(long v);
+
+int main(void) {{
+  if (TEMEN_OP(jobs, log)(21) != 22) return -10;
+  return (int)TEMEN_OP(jobs, wait)(100);
+}}
+"#
+    );
+
+    let child2_c = format!(
+        r#"{C_HEADER}
+TEMEN_INTERFACE(jobs, "{JOBS_DESC}");
+long TEMEN_OP(jobs, log)(long x);
+long TEMEN_OP(jobs, wait)(long tag);
+long TEMEN_OP(jobs, open)(long v);
+
+int main(void) {{
+  return (int)TEMEN_OP(jobs, open)(77);
+}}
+"#
+    );
+
+    let (Some(p), Some(c1), Some(c2)) = (
+        clang_ll(&dir, "parent", &parent_c),
+        clang_ll(&dir, "child1", &child1_c),
+        clang_ll(&dir, "child2", &child2_c),
+    ) else {
+        eprintln!("note: skipping (clang unavailable)");
+        return;
+    };
+
+    let parent = translate(&p, false);
+    let child1 = Arc::new(translate(&c1, true));
+    let child2 = Arc::new(translate(&c2, true));
+    let expected_code = PARK_WAIT_ANS * 100_000 + PARK_OPEN_ANS + 3;
+    for b in DRIVERS {
+        let (code, stdout) = run_two_children(&parent, &child1, &child2, b)
+            .unwrap_or_else(|e| panic!("clang parking server failed on {b:?}: {e}"));
+        assert_eq!(code, expected_code, "{b:?}");
+        assert_eq!(stdout, "log 21\n", "{b:?}");
+    }
+}
+
+/// #2964 / #2961: a rustc-built `no_std` parent serves concurrent parking handlers (`wait` and
+/// `open`) over a dotted interface (`jobs.svc`) without corrupting either handler's 64 volatile
+/// stack locals, across Bytecode, Cranelift JIT, and Bytecode Parallel.
+#[test]
+fn a_rustc_parent_serves_concurrent_parking_handlers() {
+    let dir = work_dir("park_rust");
+    const DESC: &str = "jobs.svc { wait: (i64) -> (i64); open: (i64) -> (i64) }";
+    let prelude = format!(
+        r##"#![no_std]
+#![allow(internal_features, non_upper_case_globals, static_mut_refs)]
+#[panic_handler]
+fn ph(_: &core::panic::PanicInfo) -> ! {{ loop {{}} }}
+#[no_mangle]
+pub extern "C" fn rust_eh_personality() {{}}
+
+#[no_mangle]
+pub static __temen_iface__jobs: [u8; {n}] = *b"{DESC}";
+
+extern "C" {{
+    fn __vm_svc_wait() -> i64;
+    fn __vm_serve_grant(descriptor: *const u8) -> i32;
+    fn __vm_cap_resolve(name: *const u8, len: i64) -> i32;
+    fn __vm_join(inst: i32, child: i64, status: *mut i64) -> i64;
+    fn __vm_wait32(addr: *const core::sync::atomic::AtomicI32, expected: i32, timeout_ns: i64) -> i32;
+    fn __vm_notify(addr: *const core::sync::atomic::AtomicI32, count: i32) -> i32;
+}}
+"##,
+        n = DESC.len(),
+    );
+
+    let parent_rs = format!(
+        r##"{prelude}
+use core::sync::atomic::{{AtomicI32, Ordering}};
+
+static WAITING: AtomicI32 = AtomicI32::new(0);
+static GATE: AtomicI32 = AtomicI32::new(0);
+
+#[export_name = "__temen_op__jobs__wait"]
+pub extern "C" fn jobs_wait(tag: i64) -> i64 {{
+    let mut locals = [0i64; 64];
+    for i in 0..64 {{
+        unsafe {{ core::ptr::write_volatile(&mut locals[i], tag + (i as i64) * 7) }};
+    }}
+    WAITING.store(1, Ordering::Release);
+    unsafe {{ __vm_notify(&WAITING, 1) }};
+    while GATE.load(Ordering::Acquire) == 0 {{
+        unsafe {{ __vm_wait32(&GATE, 0, -1) }};
+    }}
+    let mut sum = GATE.load(Ordering::Acquire) as i64;
+    for i in 0..64 {{
+        sum += unsafe {{ core::ptr::read_volatile(&locals[i]) }};
+    }}
+    sum
+}}
+
+#[export_name = "__temen_op__jobs__open"]
+pub extern "C" fn jobs_open(v: i64) -> i64 {{
+    let mut scratch = [0i64; 64];
+    for i in 0..64 {{
+        unsafe {{ core::ptr::write_volatile(&mut scratch[i], 1000 + (i as i64) * 3) }};
+    }}
+    while WAITING.load(Ordering::Acquire) == 0 {{
+        unsafe {{ __vm_wait32(&WAITING, 0, -1) }};
+    }}
+    GATE.store(v as i32, Ordering::Release);
+    unsafe {{ __vm_notify(&GATE, 1) }};
+    let mut sum = v;
+    for i in 0..64 {{
+        sum += unsafe {{ core::ptr::read_volatile(&scratch[i]) }};
+    }}
+    sum
+}}
+
+#[no_mangle]
+pub extern "C" fn main() -> i32 {{
+    unsafe {{
+        let inst = __vm_cap_resolve(b"vm".as_ptr(), 2);
+        let budget = __vm_cap_resolve(b"budget".as_ptr(), 6);
+        let c1 = __vm_cap_resolve(b"child1".as_ptr(), 6);
+        let c2 = __vm_cap_resolve(b"child2".as_ptr(), 6);
+        if inst < 0 || budget < 0 || c1 < 0 || c2 < 0 {{
+            return -1;
+        }}
+        let g = __vm_serve_grant(__temen_iface__jobs.as_ptr());
+        let h1 = vm_spawn(inst, budget, c1, &[(b"jobs.svc", g)], &[]);
+        let h2 = vm_spawn(inst, budget, c2, &[(b"jobs.svc", g)], &[]);
+        if h1 < 0 || h2 < 0 {{
+            return -2;
+        }}
+        let mut served = 0;
+        loop {{
+            let n = __vm_svc_wait();
+            if n <= 0 {{
+                break;
+            }}
+            served += n;
+        }}
+        let (mut st1, mut st2) = (0i64, 0i64);
+        let r1 = __vm_join(inst, h1, &mut st1);
+        let r2 = __vm_join(inst, h2, &mut st2);
+        if st1 != 0 || st2 != 0 {{
+            return -3;
+        }}
+        (r1 * 100_000 + r2 + served) as i32
+    }}
+}}
+{VM_SPAWN}"##
+    );
+
+    let child1_rs = format!(
+        r##"{prelude}
+extern "C" {{
+    #[link_name = "__temen_op__jobs__wait"]
+    fn jobs_wait(tag: i64) -> i64;
+}}
+#[no_mangle]
+pub extern "C" fn main() -> i32 {{
+    unsafe {{ jobs_wait(100) as i32 }}
+}}
+"##
+    );
+
+    let child2_rs = format!(
+        r##"{prelude}
+extern "C" {{
+    #[link_name = "__temen_op__jobs__open"]
+    fn jobs_open(v: i64) -> i64;
+}}
+#[no_mangle]
+pub extern "C" fn main() -> i32 {{
+    unsafe {{ jobs_open(77) as i32 }}
+}}
+"##
+    );
+
+    let (Some(p), Some(c1), Some(c2)) = (
+        rustc_ll(&dir, "parent", &parent_rs),
+        rustc_ll(&dir, "child1", &child1_rs),
+        rustc_ll(&dir, "child2", &child2_rs),
+    ) else {
+        eprintln!("note: skipping (rustc unavailable)");
+        return;
+    };
+
+    let parent = translate(&p, false);
+    let child1 = Arc::new(translate(&c1, true));
+    let child2 = Arc::new(translate(&c2, true));
+    let expected_code = PARK_WAIT_ANS * 100_000 + PARK_OPEN_ANS + 2;
+    for b in DRIVERS {
+        let (code, _) = run_two_children(&parent, &child1, &child2, b)
+            .unwrap_or_else(|e| panic!("rustc parking server failed on {b:?}: {e}"));
+        assert_eq!(code, expected_code, "{b:?}");
     }
 }

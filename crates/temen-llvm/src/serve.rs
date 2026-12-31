@@ -19,17 +19,27 @@
 //! refused. A `cap` is an `int` / `i32` in the source; two or more results are a small struct
 //! returned by value (the §3a multi-result convention).
 //!
-//! A served op runs on the module's **serve stack**, a data stack of its own: the serve loop that
-//! dispatches it is suspended mid-frame, so the op cannot share the loop's stack. One serve stack is
-//! enough only while no two handlers are live at once, which holds exactly when no handler can park
-//! (a parked handler lets its serve loop admit the next call). So an op that can reach a park seam
-//! is refused at translation, through the seam scan every engine shares ([`temen_ir::seams`]).
+//! A served op runs on a data stack of its own: the serve loop that dispatches it is suspended
+//! mid-frame, so the op cannot share the loop's stack.
+//!
+//! - When **no served op can park** ([`temen_ir::seams::handler_never_parks`]), every trampoline
+//!   uses one static 256 KiB serve stack ([`ServeLayout::Single`]), preserving `handler_never_parks`
+//!   so §10.2 direct handoff stays active with zero overhead.
+//! - When **any served op can park** (`#2964`: I/O, `malloc`, futexes, spawns/joins, indirect
+//!   calls), the module reserves an 8-byte atomic bitmap plus 64 demand-zero 64 KiB stack slots
+//!   ([`ServeLayout::Pool`]). Because `temen_kernel::ServeQueue` caps `queued + in_flight <= 64`
+//!   (`SVC_QUEUE_CAP`), each live dispatch atomically claims a free bit (`ctz(!old)` +
+//!   `i64.atomic.cmpxchg`), runs on its dedicated slot, and clears the bit (`i64.atomic.rmw.and`)
+//!   on return — zero new IR ops, zero escape-TCB, durable-clean.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use temen_ir::seams::handler_never_parks;
-use temen_ir::{Func, FuncType, IfaceOp, ImplExport, Inst, Module, TypeEntry, ValType};
+use temen_ir::{
+    AtomicRmwOp, BinOp, CmpOp, Func, FuncType, IfaceOp, ImplExport, Inst, IntTy, IntUnOp, Ordering,
+    Terminator, TypeEntry, ValType,
+};
 
 use crate::ll::ast::{Module as LModule, Parameter, Type};
 use crate::{param_vtypes, result_types, unsup, Error, Types};
@@ -38,9 +48,37 @@ use crate::{param_vtypes, result_types, unsup, Error, Types};
 pub(crate) const IFACE_PREFIX: &str = "__temen_iface__";
 /// The op symbol prefix: `__temen_op__<tag>__<op>`.
 pub(crate) const OP_PREFIX: &str = "__temen_op__";
-/// The serve stack's size: a [`temen_ir::FIBER_STACK`], what a handler fiber is charged on the
-/// oracle.
+/// Single static serve stack size when no served op can park (256 KiB).
 pub(crate) const SERVE_STACK_SIZE: u64 = 256 * 1024;
+/// Number of per-dispatch stack slots in the lock-free pool (matches `SVC_QUEUE_CAP = 64`).
+pub(crate) const SERVE_POOL_SLOTS: u64 = 64;
+/// Log2 byte size of each pool slot (`64 KiB`; 64 slots = 4 MiB demand-zero VA).
+pub(crate) const SERVE_POOL_SLOT_LOG2: u32 = 16;
+/// Byte size of one pool slot (`64 KiB`).
+pub(crate) const SERVE_POOL_SLOT_SIZE: u64 = 1u64 << SERVE_POOL_SLOT_LOG2;
+/// Total byte span of the 64 demand-zero stack slots (`4 MiB`).
+pub(crate) const SERVE_POOL_SIZE: u64 = SERVE_POOL_SLOTS * SERVE_POOL_SLOT_SIZE;
+
+/// Data-stack layout reserved for a module's served interface trampolines (`#2961`, `#2964`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ServeLayout {
+    /// No served op can park: one static 256 KiB data stack growing up from `sp`.
+    Single { sp: u64 },
+    /// At least one served op can park: an 8-byte zero-initialized atomic `u64` slot mask at
+    /// `mask_addr` followed by 64 demand-zero 64 KiB data stacks growing up from
+    /// `pool_base + (slot_idx << SERVE_POOL_SLOT_LOG2)`.
+    Pool { mask_addr: u64, pool_base: u64 },
+}
+
+impl ServeLayout {
+    /// End byte offset (exclusive) of the reserved serve stack area in the guest window.
+    pub(crate) fn end(self) -> u64 {
+        match self {
+            ServeLayout::Single { sp } => sp + SERVE_STACK_SIZE,
+            ServeLayout::Pool { pool_base, .. } => pool_base + SERVE_POOL_SIZE,
+        }
+    }
+}
 
 /// One interface a module names.
 pub(crate) struct Iface {
@@ -221,23 +259,48 @@ pub(crate) fn intern_iface(types: &RefCell<Vec<TypeEntry>>, ops: &[(String, Func
     (t.len() - 1) as u32
 }
 
+/// Whether any served op of any served interface in `ifaces` can park (evaluated on the already
+/// translated target functions via [`handler_never_parks`]).
+pub(crate) fn any_handler_can_park(
+    ifaces: &Ifaces,
+    name2idx: &HashMap<String, u32>,
+    funcs: &[Func],
+) -> bool {
+    ifaces.list.iter().filter(|i| i.served).any(|iface| {
+        iface.ops.iter().any(|(op, _)| {
+            let target = name2idx[&op_symbol(&iface.tag, op)];
+            !handler_never_parks(funcs, target)
+        })
+    })
+}
+
 /// Each served interface's impl-export. Its ops are trampolines appended to `funcs`: each takes the
-/// op's own signature, `cap` slots and all, and calls the op's source function on the serve stack
-/// (`serve_sp`), the data-SP every translated function takes first (§3d).
+/// op's own signature, `cap` slots and all, and calls the op's source function with the data-SP
+/// every translated function takes first (§3d) — either the single static stack
+/// ([`ServeLayout::Single`]) or a per-dispatch slot claimed from the lock-free 64-slot bitmap
+/// ([`ServeLayout::Pool`], `#2964`).
 pub(crate) fn impl_exports(
     ifaces: &Ifaces,
     name2idx: &HashMap<String, u32>,
-    serve_sp: u64,
+    layout: Option<ServeLayout>,
     types: &RefCell<Vec<TypeEntry>>,
     funcs: &mut Vec<Func>,
 ) -> Vec<ImplExport> {
     let mut out = Vec::new();
     for iface in ifaces.list.iter().filter(|i| i.served) {
+        let layout = layout.expect("served interfaces require a ServeLayout");
         let mut ops = Vec::with_capacity(iface.ops.len());
         for ((op, sig), storage) in iface.ops.iter().zip(&iface.storage) {
             let target = name2idx[&op_symbol(&iface.tag, op)];
             ops.push(funcs.len() as u32);
-            funcs.push(trampoline(target, sig, storage, serve_sp));
+            let f = match layout {
+                ServeLayout::Single { sp } => trampoline_single(target, sig, storage, sp),
+                ServeLayout::Pool {
+                    mask_addr,
+                    pool_base,
+                } => trampoline_pool(target, sig, storage, mask_addr, pool_base),
+            };
+            funcs.push(f);
         }
         out.push(ImplExport {
             name: iface.name.clone(),
@@ -249,28 +312,170 @@ pub(crate) fn impl_exports(
     out
 }
 
-fn trampoline(target: u32, sig: &FuncType, storage: &FuncType, serve_sp: u64) -> Func {
+fn trampoline_single(target: u32, sig: &FuncType, storage: &FuncType, serve_sp: u64) -> Func {
     let mut func = Func::new(sig.params.clone(), sig.results.clone());
     // v0..n are the op's arguments; `next` is the next value an instruction defines.
     let n = sig.params.len() as u32;
-    let mut b = Body {
-        insts: vec![Inst::ConstI64(serve_sp as i64)],
-        next: n + 1,
-    };
-    let mut args = vec![n];
+    let mut b = Body::new(n);
+    let sp = b.push(Inst::ConstI64(serve_sp as i64));
+    let mut args = vec![sp];
     for (k, (&want, &have)) in storage.params.iter().zip(&sig.params).enumerate() {
         args.push(b.convert(k as u32, have, want));
     }
     let call = func.call(target, &args);
-    b.insts.push(call);
-    let first = b.next;
-    b.next += sig.results.len() as u32;
+    let first = b.push_multi(call, sig.results.len() as u32);
     let mut results = Vec::with_capacity(sig.results.len());
     for (k, (&have, &want)) in storage.results.iter().zip(&sig.results).enumerate() {
         results.push(b.convert(first + k as u32, have, want));
     }
     let term = func.ret(&results);
     func.push_block(0, &sig.params, &b.insts, term);
+    func
+}
+
+/// Lock-free 64-slot stack pool trampoline (`#2964`):
+///
+/// - `block 0 (v0..n)`: materialize constants (`mask_addr`, `-1`, `1`, `pool_base`, `slot_log2`),
+///   branch to `block 1`.
+/// - `block 1 ()`: `old = atomic.load i64 [mask_addr]`; if `old == -1` branch to `block 4`
+///   (`unreachable`, fail closed — impossible under `SVC_QUEUE_CAP = 64`), else `block 2 (old)`.
+/// - `block 2 (old)`: `idx = ctz(!old)`, `bit = 1 << idx`, `prev = atomic.cmpxchg [mask_addr] old (old | bit)`;
+///   if `prev == old` branch to `block 3 (idx, bit)`, else retry `block 1`.
+/// - `block 3 (idx, bit)`: compute `sp = pool_base + (idx << SERVE_POOL_SLOT_LOG2)`, invoke
+///   `target(sp, converted_params...)`, release slot with `atomic.rmw.and [mask_addr] !bit`, and
+///   return converted results.
+/// - `block 4 ()`: `unreachable`.
+fn trampoline_pool(
+    target: u32,
+    sig: &FuncType,
+    storage: &FuncType,
+    mask_addr: u64,
+    pool_base: u64,
+) -> Func {
+    let mut func = Func::new(sig.params.clone(), sig.results.clone());
+    let n = sig.params.len() as u32;
+    let mut next_val = n;
+
+    // block 0: constants (strictly dominates blocks 1..=4).
+    let mut b0 = Body::new(next_val);
+    let v_mask = b0.push(Inst::ConstI64(mask_addr as i64));
+    let v_neg1 = b0.push(Inst::ConstI64(-1));
+    let v_one = b0.push(Inst::ConstI64(1));
+    let v_base = b0.push(Inst::ConstI64(pool_base as i64));
+    let v_sh = b0.push(Inst::ConstI64(SERVE_POOL_SLOT_LOG2 as i64));
+    next_val = b0.next;
+    let t0 = func.br(1, &[]);
+    func.push_block(0, &sig.params, &b0.insts, t0);
+
+    // block 1: load current slot mask and fail closed if all 64 bits are occupied.
+    let mut b1 = Body::new(next_val);
+    let v_old = b1.push(Inst::AtomicLoad {
+        ty: IntTy::I64,
+        order: Ordering::Acquire,
+        addr: v_mask,
+        offset: 0,
+    });
+    let v_full = b1.push(Inst::IntCmp {
+        ty: IntTy::I64,
+        op: CmpOp::Eq,
+        a: v_old,
+        b: v_neg1,
+    });
+    next_val = b1.next;
+    let t1 = func.br_if(v_full, 4, &[], 2, &[v_old]);
+    func.push_block(0, &[], &b1.insts, t1);
+
+    // block 2 (v_old2: i64): claim first free bit with CAS, retrying block 1 on contention.
+    let v_old2 = next_val;
+    next_val += 1;
+    let mut b2 = Body::new(next_val);
+    let v_inv = b2.push(Inst::IntBin {
+        ty: IntTy::I64,
+        op: BinOp::Xor,
+        a: v_old2,
+        b: v_neg1,
+    });
+    let v_idx = b2.push(Inst::IntUn {
+        ty: IntTy::I64,
+        op: IntUnOp::Ctz,
+        a: v_inv,
+    });
+    let v_bit = b2.push(Inst::IntBin {
+        ty: IntTy::I64,
+        op: BinOp::Shl,
+        a: v_one,
+        b: v_idx,
+    });
+    let v_new = b2.push(Inst::IntBin {
+        ty: IntTy::I64,
+        op: BinOp::Or,
+        a: v_old2,
+        b: v_bit,
+    });
+    let v_prev = b2.push(Inst::AtomicCmpxchg {
+        ty: IntTy::I64,
+        order: Ordering::AcqRel,
+        addr: v_mask,
+        expected: v_old2,
+        replacement: v_new,
+        offset: 0,
+    });
+    let v_ok = b2.push(Inst::IntCmp {
+        ty: IntTy::I64,
+        op: CmpOp::Eq,
+        a: v_prev,
+        b: v_old2,
+    });
+    next_val = b2.next;
+    let t2 = func.br_if(v_ok, 3, &[v_idx, v_bit], 1, &[]);
+    func.push_block(1, &[ValType::I64], &b2.insts, t2);
+
+    // block 3 (v_idx3: i64, v_bit3: i64): run target on claimed slot, then release bit.
+    let v_idx3 = next_val;
+    let v_bit3 = next_val + 1;
+    next_val += 2;
+    let mut b3 = Body::new(next_val);
+    let v_off = b3.push(Inst::IntBin {
+        ty: IntTy::I64,
+        op: BinOp::Shl,
+        a: v_idx3,
+        b: v_sh,
+    });
+    let v_sp = b3.push(Inst::IntBin {
+        ty: IntTy::I64,
+        op: BinOp::Add,
+        a: v_base,
+        b: v_off,
+    });
+    let mut args = vec![v_sp];
+    for (k, (&want, &have)) in storage.params.iter().zip(&sig.params).enumerate() {
+        args.push(b3.convert(k as u32, have, want));
+    }
+    let call = func.call(target, &args);
+    let first = b3.push_multi(call, sig.results.len() as u32);
+    let v_clr = b3.push(Inst::IntBin {
+        ty: IntTy::I64,
+        op: BinOp::Xor,
+        a: v_bit3,
+        b: v_neg1,
+    });
+    let _released = b3.push(Inst::AtomicRmw {
+        ty: IntTy::I64,
+        op: AtomicRmwOp::And,
+        order: Ordering::Release,
+        addr: v_mask,
+        value: v_clr,
+        offset: 0,
+    });
+    let mut results = Vec::with_capacity(sig.results.len());
+    for (k, (&have, &want)) in storage.results.iter().zip(&sig.results).enumerate() {
+        results.push(b3.convert(first + k as u32, have, want));
+    }
+    let t3 = func.ret(&results);
+    func.push_block(2, &[ValType::I64, ValType::I64], &b3.insts, t3);
+
+    // block 4: fail-closed trap if all 64 slots are ever occupied.
+    func.push_block(1, &[], &[], Terminator::Unreachable);
     func
 }
 
@@ -281,14 +486,31 @@ struct Body {
 }
 
 impl Body {
+    fn new(next: u32) -> Self {
+        Body {
+            insts: Vec::new(),
+            next,
+        }
+    }
+
+    fn push(&mut self, inst: Inst) -> u32 {
+        self.insts.push(inst);
+        let v = self.next;
+        self.next += 1;
+        v
+    }
+
+    fn push_multi(&mut self, inst: Inst, results: u32) -> u32 {
+        self.insts.push(inst);
+        let first = self.next;
+        self.next += results;
+        first
+    }
+
     /// Value `v` of type `have` as a value of type `want` ([`conversion`]).
     fn convert(&mut self, v: u32, have: ValType, want: ValType) -> u32 {
         match conversion(have, want) {
-            Some(op) => {
-                self.insts.push(Inst::Convert { op, a: v });
-                self.next += 1;
-                self.next - 1
-            }
+            Some(op) => self.push(Inst::Convert { op, a: v }),
             None => v,
         }
     }
@@ -303,31 +525,6 @@ pub(crate) fn conversion(have: ValType, want: ValType) -> Option<temen_ir::ConvO
         (ValType::I64, ValType::Cap | ValType::I32) => Some(temen_ir::ConvOp::WrapI64),
         _ => None,
     }
-}
-
-/// Refuse a module whose served op can park ([`SERVE_STACK_SIZE`]'s one stack): decided by the
-/// predicate every engine asks of a serve handler ([`temen_ir::seams::handler_never_parks`]).
-pub(crate) fn check_handlers(m: &Module) -> Result<(), Error> {
-    for e in &m.impl_exports {
-        let Some(k) = e
-            .ops
-            .iter()
-            .position(|&f| !handler_never_parks(&m.funcs, f))
-        else {
-            continue;
-        };
-        let op = match m.types.get(e.interface as usize) {
-            Some(TypeEntry::Interface(ops)) => ops.get(k).map_or("?", |o| o.name.as_str()),
-            _ => "?",
-        };
-        return unsup(format!(
-            "interface `{}`: op `{op}` can park (it reaches a blocking call, an import, a spawn or \
-             join, an indirect call, or a fiber or thread op); a served op must run to completion, \
-             since every op of a module runs on its one serve stack",
-            e.name
-        ));
-    }
-    Ok(())
 }
 
 /// Check that a source function's signature is the op's, a `cap` slot being an `i32`.
