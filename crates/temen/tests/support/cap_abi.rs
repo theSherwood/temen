@@ -431,13 +431,16 @@ fn powerbox_config(m: &temen_ir::Module, mode: RunMode) -> (RunConfig, Vec<i64>)
     let memfs = temen_run::fs::MemFsHandle::new(false);
     let vmfs_backing = temen_run::fs::MemFsHandle::new(false);
     let (_, posix) = temen_run::posix::posix_cap(WINDOW as u64 / 2, WINDOW as u64, Vec::new());
-    let exec_handler =
-        temen_run::exec::scripted_exec_cap_handler(vec![temen_run::exec::ScriptedEntry {
+    let exec_msg = temen_run::new_runtime_shared_region(1 << 16).expect("exec msg region");
+    let exec_handler = temen_run::exec::scripted_exec_cap_handler(
+        Arc::new(vec![temen_run::exec::ScriptedEntry {
             argv_prefix: vec!["echo".into()],
             stdout: b"hi\n".to_vec(),
             stderr: Vec::new(),
             exit: 0,
-        }])();
+        }]),
+        exec_msg,
+    );
 
     let mut router = CapRouter::new();
     router.with_fallback(Arc::clone(&std_pb) as Arc<dyn CapHandler>);

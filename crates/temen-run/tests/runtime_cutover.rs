@@ -717,41 +717,63 @@ block 0 () {
         "mem_fs / mem_fs_shared_cap / host_fs must never touch ExternalProcAdapter"
     );
 
-    // 3. `scripted_exec` and `domain_exec` via native `CapHandler`.
+    // 3. `scripted_exec` and `domain_exec` via native grouped `HostVtable` + `exec.msg`.
     let m_exec = parse_module(
         r#"
-memory 16
-data 32768 "exec"
+memory 18
+data 32768 "exec.msg"
 data 32784 "stdout"
 data 32800 "greet"
-func () -> (i64) {
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { run: 0, read_out: 0, read_err: 0, status: 1, close: 1 }
+import 0 interface "exec" 2 rebindable
+func 0 () -> (i64) {
 block 0 () {
   vh_self = i32.const 0
   vp_ex = i64.const 32768
   vn_ex = i64.const 4
   vh_ex64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_ex, vn_ex)
   vh_ex = i32.wrap_i64 vh_ex64
+  va = import.attach 0 vh_ex
+  vn_msg = i64.const 8
+  vh_msg64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_ex, vn_msg)
+  vh_msg = i32.wrap_i64 vh_msg64
+  vbase = i64.const 131072
+  vz = i64.const 0
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vh_msg (vbase, vz, vrlen, vprot)
   vp_out = i64.const 32784
   vn_out = i64.const 6
   vh_out64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_out, vn_out)
   vh_out = i32.wrap_i64 vh_out64
   vp_cmd = i64.const 32800
   vn_cmd = i64.const 5
-  vz = i64.const 0
-  vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh_ex (vp_cmd, vn_cmd, vz, vz)
-  vp_buf = i64.const 33000
+  mem.copy vbase vp_cmd vn_cmd
+  vjob = call.import 0.run (vz, vn_cmd, vz)
+  voff = i64.const 64
   vcap = i64.const 64
-  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh_ex (vjob, vp_buf, vcap)
-  vw = call.cap 0 1 (i64, i64) -> (i64) vh_out (vp_buf, vn)
-  vst = call.cap 268435456 3 (i64) -> (i64) vh_ex (vjob)
-  vc = call.cap 268435456 4 (i64) -> (i64) vh_ex (vjob)
+  vn = call.import 0.read_out (vjob, voff, vcap)
+  vout = i64.add vbase voff
+  vw = call.cap 0 1 (i64, i64) -> (i64) vh_out (vout, vn)
+  vst = call.import 0.status (vjob)
+  vc = call.import 0.close (vjob)
   return vst
 }
 }
+export 0 func "_start" 0
 "#,
     )
     .expect("parse exec");
-    let inst_exec = instantiate(m_exec).expect("inst exec");
+    let inst_exec = temen_run::instantiate_with_imports(
+        m_exec,
+        temen_run::Imports::new().provide(
+            "exec",
+            HostCap::template(temen_ir::cap_id::GUEST_IMPL_BASE, 0),
+        ),
+    )
+    .expect("inst exec");
 
     let cap_scripted = temen_run::exec::scripted_exec(vec![temen_run::exec::ScriptedEntry {
         argv_prefix: vec!["greet".into()],
@@ -793,7 +815,11 @@ block 0 () {
         for backend in [Backend::Bytecode, Backend::Jit] {
             let cut_before = runtime_cutover_count();
             let r = inst_exec
-                .run_with_caps(backend, &RunConfig::default(), &[("exec", cap.clone())])
+                .run_with_caps(
+                    backend,
+                    &RunConfig::default(),
+                    &[("exec", cap.clone()), ("stdout", HostCap::stdout())],
+                )
                 .unwrap_or_else(|e| panic!("{label} on {backend:?}: {e}"));
             assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(11)]));
             assert_eq!(r.stdout, b"yo");

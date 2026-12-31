@@ -53,6 +53,24 @@ pub(crate) fn note_cutover() {
 
 pub(crate) type CapHandlerFactory = Arc<dyn Fn() -> Arc<dyn CapHandler> + Send + Sync>;
 
+/// Factory for a grouped host-native capability paired with a `<slot>.msg` `SharedRegion` (#2962).
+pub(crate) type MsgCapHandlerFactory =
+    Arc<dyn Fn(Arc<dyn temen_kernel::SharedBacking>) -> Arc<dyn CapHandler> + Send + Sync>;
+
+/// Backing implementation for [`RuntimeGrant::IfaceNative`].
+#[derive(Clone)]
+pub(crate) enum IfaceNativeBackend {
+    /// Fixed [`StdPowerbox`] handle (`stdout`/`stdin`/`exit`/`clock`).
+    Std(i32),
+    /// Per-run [`CapHandler`] factory without a companion message region.
+    Handler(CapHandlerFactory),
+    /// Per-run [`CapHandler`] factory paired with a freshly minted `<slot>.msg` `SharedRegion`.
+    WithMsgRegion {
+        msg_size: u64,
+        make: MsgCapHandlerFactory,
+    },
+}
+
 /// Native `temen-runtime` grant descriptor attached to built-in [`HostCap`] constructors so
 /// `temen-run` constructs a real `temen-runtime::Powerbox` without instantiating `temen_interp::Host`.
 #[derive(Clone)]
@@ -107,13 +125,12 @@ pub(crate) enum RuntimeGrant {
     },
     /// Empty `rebindable` import template (`HostCap::template`).
     Template { type_id: u32, op: u32 },
-    /// Native grouped host-native interface provider (`HostCap::iface_of`) backed by either a
-    /// `StdPowerbox` handle (`handler: None`) or a native [`CapHandler`] (`handler: Some`).
+    /// Native grouped host-native interface provider (`HostCap::iface_of` /
+    /// `HostCap::iface_with_msg_region`).
     IfaceNative {
         shape: Arc<Vec<(String, temen_ir::FuncType)>>,
         type_id: u32,
-        inner_handle: i32,
-        handler: Option<CapHandlerFactory>,
+        backend: IfaceNativeBackend,
     },
     /// Native `temen-runtime` [`CapHandler`] capability (`mem_fs`, `host_fs`, `exec`, `net_cap`,
     /// `temen-capi` callbacks, `HostCap::cap_handler`) dispatched directly on `CapRouter` using
@@ -683,16 +700,31 @@ fn wire_host_cap(
         RuntimeGrant::IfaceNative {
             shape,
             type_id,
-            inner_handle,
-            handler,
+            backend: iface_backend,
         } => {
-            let inner = if let Some(make) = handler {
-                let h = *next_inner_handle;
-                *next_inner_handle += 1;
-                router.route_handle(*type_id, h, (make)());
-                h
-            } else {
-                *inner_handle
+            let inner = match iface_backend {
+                IfaceNativeBackend::Std(h) => *h,
+                IfaceNativeBackend::Handler(make) => {
+                    let h = *next_inner_handle;
+                    *next_inner_handle += 1;
+                    router.route_handle(*type_id, h, (make)());
+                    h
+                }
+                IfaceNativeBackend::WithMsgRegion { msg_size, make } => {
+                    let region =
+                        crate::descriptors::new_runtime_shared_region_typed(*msg_size as usize)
+                            .ok()?;
+                    let h = *next_inner_handle;
+                    *next_inner_handle += 1;
+                    let backing: Arc<dyn temen_kernel::SharedBacking> =
+                        Arc::clone(&region) as Arc<dyn temen_kernel::SharedBacking>;
+                    router.route_handle(*type_id, h, (make)(backing));
+                    cfg.initial_grants.push(InitialGrant {
+                        name: format!("{name}.msg"),
+                        kind: GrantKind::SharedRegion(region),
+                    });
+                    h
+                }
             };
             let (op_names, op_sigs): (Vec<String>, Vec<temen_ir::FuncType>) =
                 shape.iter().cloned().unzip();

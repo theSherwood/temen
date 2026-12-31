@@ -252,14 +252,16 @@ reply(serve_end, caller, result)  -> 0 | -errno            (resume that caller)
   `temen-interp/tests/revocation_unparks.rs`. Slot-parked (`call.import`) calls, their
   rebind-triggered revocation, and JIT/bytecode-scheduler parity ride the later §3.6
   slices (see IMPORTS.md §3.6 as-built scope).
-- **Wire discipline — scalars only; the data plane is explicit.** D42's borrow-only
-  `(ptr,len)` args assume the handler is the *host* (validated trampoline into any guest
-  window); a **guest** servicer cannot dereference a detached caller's window at all.
-  Nested parent↔child gets the data plane free (§14 superset); detached/sibling endpoints
-  carry scalars and move bulk data through a `SharedRegion` established at grant time.
-  Runtime copy-in/copy-out is **rejected**: it would reintroduce exactly the lift/lower
-  marshalling tax §1a defines this VM against. Consequence, stated: sibling IPC is the
-  identical *interface*, not the identical *data plane*.
+- **Wire discipline — scalars only; the data plane is explicit (`#2962`).** D42's
+  borrow-only `(ptr,len)` args assume the handler is the *host* (validated trampoline into any
+  guest window); a **guest** servicer cannot dereference a detached caller's window at all (and
+  since `#1867` retired the nested carve, every §14 child is detached). Interposable
+  buffer-taking interfaces therefore use **Universal B**: a grouped interface bound by op name
+  paired with a companion **`<slot>.msg` `SharedRegion`** minted at grant time by the wirer
+  (host or guest), with every servicer copying its input slice out of the region **once**
+  before parsing (`exec` migrated in slice 1; `crates/temen-llvm/tests/exec_region.rs`).
+  Runtime copy-in/copy-out is **rejected**: it would reintroduce the lift/lower marshalling tax
+  §1a defines this VM against.
 - **Budget flow: the servicer pays** for servicing fuel (a caller pays only its own call
   overhead). Named consequence: a client can spend its servicer's fuel by calling in a
   loop — a *liveness* exposure inside an existing trust relationship, bounded by the

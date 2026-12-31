@@ -1,7 +1,8 @@
-//! EXEC.md acceptance — the `exec` capability end to end: a guest resolves `"exec"` by name,
-//! runs `echo hi`, drains the captured stdout, and reports `{bytes, status}` — identically on
-//! all three backends, and **byte-identical** between the real-subprocess `host_exec(["echo"])`
-//! backend and a `scripted_exec` table seeded with the same entry (the guest cannot tell which
+//! EXEC.md / `#2962` acceptance — the `exec` capability end to end on the Universal B grouped
+//! interface (`run`, `read_out`, `read_err`, `status`, `close` bound by op name) paired with the
+//! `<slot>.msg` `SharedRegion`: a guest maps `<slot>.msg`, runs `echo hi`, drains the captured
+//! stdout, and reports `{bytes, status}` — identically across backends, and **byte-identical**
+//! between `host_exec(["echo"])`, `scripted_exec`, and `domain_exec` (the guest cannot tell which
 //! served it). Un-granted, resolve stays negative and the guest's fallback runs; an allowlist
 //! miss is a refused op (negative return), never a trap.
 
@@ -12,44 +13,62 @@ use temen_run::{
 };
 use temen_text::parse_module;
 
-/// The consumer: resolves `"exec"`, runs `echo hi` (argv `"echo\0hi"` — the separator byte at
-/// 16396 is fresh-memory zero), reads the output into 16416.., echoes it to the granted `out`
-/// stream (the cross-backend byte observable), and exits with `status * 100 + nread` — 3 iff the
-/// run produced `hi\n` and exit 0. All window addresses sit above the #1094 NULL guard (16384).
-const EXEC_CONSUMER: &str = "\
-memory 16
-data 16384 \"exec\"
-data 16392 \"echo\"
-data 16397 \"hi\"
-import 0 \"out\" (i64, i64) -> (i64)
-import 1 \"exit\" (i32) -> ()
-func 0 () -> () {
-block 0 () {
-  vp = i64.const 16384
-  vl = i64.const 4
-  vh = self.resolve vp vl
-  vap = i64.const 16392
-  val = i64.const 7
+/// Consumer module: imports grouped interface `slot_name` (bound by op name), resolves
+/// `<slot_name>.msg`, maps the 64 KiB message region at `131072`, copies `"echo\0hi"` into
+/// region offset 0, calls `run(0, 7, 0)`, reads stdout into region offset 64, echoes it to `out`,
+/// and exits with `status * 100 + nread` (3 iff `hi\n` + exit 0).
+fn exec_consumer(slot_name: &str) -> String {
+    let msg_name = format!("{slot_name}.msg");
+    let msg_len = msg_name.len();
+    format!(
+        "\
+memory 18
+data 16384 \"{msg_name}\"
+data 16416 \"echo\"
+data 16421 \"hi\"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface {{ run: 0, read_out: 0, read_err: 0, status: 1, close: 1 }}
+import 0 interface \"{slot_name}\" 2
+import 1 \"out\" (i64, i64) -> (i64)
+import 2 \"exit\" (i32) -> ()
+func 0 () -> () {{
+block 0 () {{
+  vmp = i64.const 16384
+  vml = i64.const {msg_len}
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
   vz = i64.const 0
-  vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)
-  vbuf = i64.const 16416
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vz, vrlen, vprot)
+  vsrc = i64.const 16416
+  val = i64.const 7
+  mem.copy vbase vsrc val
+  vjob = call.import 0.run (vz, val, vz)
+  voff = i64.const 64
   vcap = i64.const 16
-  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh (vjob, vbuf, vcap)
-  vs = call.cap 268435456 3 (i64) -> (i64) vh (vjob)
-  vw = call.import 0 (vbuf, vn)
+  vn = call.import 0.read_out (vjob, voff, vcap)
+  vs = call.import 0.status (vjob)
+  vc = call.import 0.close (vjob)
+  vout = i64.add vbase voff
+  vw = call.import 1 (vout, vn)
   vhund = i64.const 100
   vmul = i64.mul vs vhund
   vsum = i64.add vmul vn
   vcode = i32.wrap_i64 vsum
-  call.import 1 (vcode)
+  call.import 2 (vcode)
   unreachable
-  }
-}
+  }}
+}}
 export 0 func \"_start\" 0
-";
+"
+    )
+}
 
-fn registry() -> Imports {
+fn registry_with(slot: &str, cap: HostCap) -> Imports {
     Imports::new()
+        .provide(slot, cap)
         .provide("out", HostCap::stdout())
         .provide("exit", HostCap::exit())
 }
@@ -64,20 +83,36 @@ fn echo_table() -> Vec<ScriptedEntry> {
 }
 
 /// The scripted backend: deterministic, no processes — what differential tests and browser
-/// embedders grant. `echo hi` → `hi\n` + exit 0, on all three backends.
+/// embedders grant. `echo hi` → `hi\n` + exit 0, on every backend.
 #[test]
 fn scripted_exec_runs_echo_identically_on_all_three_backends() {
-    let m = parse_module(EXEC_CONSUMER).expect("parse");
-    let inst = instantiate_with_imports(m, registry()).expect("instantiate");
+    let m = parse_module(&exec_consumer("exec")).expect("parse");
+    let inst = instantiate_with_imports(m, registry_with("exec", scripted_exec(echo_table())))
+        .expect("inst");
     for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
-            .run_with_caps(
-                backend,
-                &RunConfig::default(),
-                &[("exec", scripted_exec(echo_table()))],
-            )
+            .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(r.stdout, b"hi\n", "{backend:?}: the captured output");
+        assert_eq!(r.outcome, Outcome::Exited(3), "{backend:?}: status*100 + n");
+    }
+}
+
+/// Companion region name follows `<slot>.msg` (not hardcoded `"exec.msg"`): granting under
+/// `"exec.alt"` automatically mints and grants `"exec.alt.msg"`.
+#[test]
+fn custom_slot_name_mints_matching_slot_msg_region() {
+    let m = parse_module(&exec_consumer("exec.alt")).expect("parse");
+    let inst = instantiate_with_imports(m, registry_with("exec.alt", scripted_exec(echo_table())))
+        .expect("inst");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let r = inst
+            .run(backend, &RunConfig::default())
+            .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        assert_eq!(
+            r.stdout, b"hi\n",
+            "{backend:?}: custom slot captured output"
+        );
         assert_eq!(r.outcome, Outcome::Exited(3), "{backend:?}: status*100 + n");
     }
 }
@@ -88,15 +123,12 @@ fn scripted_exec_runs_echo_identically_on_all_three_backends() {
 #[cfg(unix)]
 #[test]
 fn host_exec_matches_scripted_byte_for_byte() {
-    let m = parse_module(EXEC_CONSUMER).expect("parse");
-    let inst = instantiate_with_imports(m, registry()).expect("instantiate");
+    let m = parse_module(&exec_consumer("exec")).expect("parse");
+    let inst =
+        instantiate_with_imports(m, registry_with("exec", host_exec(&["echo"]))).expect("inst");
     for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
-            .run_with_caps(
-                backend,
-                &RunConfig::default(),
-                &[("exec", host_exec(&["echo"]))],
-            )
+            .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(r.stdout, b"hi\n", "{backend:?}: a real echo's output");
         assert_eq!(
@@ -135,19 +167,18 @@ fn echo_domain_registry() -> Vec<DomainProgram> {
 
 /// The **child-domain** backend (EXEC.md's third row), against the *same consumer*: `run` spawns
 /// a fresh temen domain whose captured stdout becomes the job's output — **byte-identical** to the
-/// scripted table and the real `echo`, on all three backends. Three kinds of spawn, one guest,
-/// no way to tell them apart: the one-interface decision, pinned end to end.
+/// scripted table and the real `echo`, on every backend.
 #[test]
 fn domain_exec_matches_scripted_byte_for_byte() {
-    let m = parse_module(EXEC_CONSUMER).expect("parse");
-    let inst = instantiate_with_imports(m, registry()).expect("instantiate");
+    let m = parse_module(&exec_consumer("exec")).expect("parse");
+    let inst = instantiate_with_imports(
+        m,
+        registry_with("exec", domain_exec(echo_domain_registry())),
+    )
+    .expect("inst");
     for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
-            .run_with_caps(
-                backend,
-                &RunConfig::default(),
-                &[("exec", domain_exec(echo_domain_registry()))],
-            )
+            .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(
             r.stdout, b"hi\n",
@@ -180,36 +211,46 @@ block 0 () {
 export 0 func \"_start\" 0
 ";
 
-/// The consumer for the cat test: runs `cat` with stdin `yo` (argv at 16392, the payload at
-/// 16400), reads the job's output, and echoes it to the granted `out` stream; exits status*100 + n.
-/// All window addresses sit above the #1094 NULL guard (16384).
+/// Consumer for the cat test: packs `"catyo"` (argv `"cat"` len 3 immediately followed by stdin
+/// `"yo"` len 2) at offset 0 of `"exec.msg"`, runs `cat`, reads output into offset 64, and emits
+/// it to `out`; exits `status * 100 + n`.
 const CAT_CONSUMER: &str = "\
-memory 16
-data 16384 \"exec\"
-data 16392 \"cat\"
-data 16400 \"yo\"
-import 0 \"out\" (i64, i64) -> (i64)
-import 1 \"exit\" (i32) -> ()
+memory 18
+data 16384 \"exec.msg\"
+data 16416 \"catyo\"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { run: 0, read_out: 0, status: 1 }
+import 0 interface \"exec\" 2
+import 1 \"out\" (i64, i64) -> (i64)
+import 2 \"exit\" (i32) -> ()
 func 0 () -> () {
 block 0 () {
-  vp = i64.const 16384
-  vl = i64.const 4
-  vh = self.resolve vp vl
-  vap = i64.const 16392
+  vmp = i64.const 16384
+  vml = i64.const 8
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
+  vz = i64.const 0
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vz, vrlen, vprot)
+  vsrc = i64.const 16416
+  vtot = i64.const 5
+  mem.copy vbase vsrc vtot
   val = i64.const 3
-  vsp = i64.const 16400
   vsl = i64.const 2
-  vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vsp, vsl)
-  vbuf = i64.const 16416
+  vjob = call.import 0.run (vz, val, vsl)
+  voff = i64.const 64
   vcap = i64.const 16
-  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh (vjob, vbuf, vcap)
-  vs = call.cap 268435456 3 (i64) -> (i64) vh (vjob)
-  vw = call.import 0 (vbuf, vn)
+  vn = call.import 0.read_out (vjob, voff, vcap)
+  vs = call.import 0.status (vjob)
+  vout = i64.add vbase voff
+  vw = call.import 1 (vout, vn)
   vhund = i64.const 100
   vmul = i64.mul vs vhund
   vsum = i64.add vmul vn
   vcode = i32.wrap_i64 vsum
-  call.import 1 (vcode)
+  call.import 2 (vcode)
   unreachable
   }
 }
@@ -225,14 +266,11 @@ fn stdin_flows_into_the_child_domain() {
         limits: Limits::default(),
     }];
     let m = parse_module(CAT_CONSUMER).expect("parse");
-    let inst = instantiate_with_imports(m, registry()).expect("instantiate");
+    let inst =
+        instantiate_with_imports(m, registry_with("exec", domain_exec(programs))).expect("inst");
     for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
-            .run_with_caps(
-                backend,
-                &RunConfig::default(),
-                &[("exec", domain_exec(programs.clone()))],
-            )
+            .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(
             r.stdout, b"yo",
@@ -247,8 +285,7 @@ fn stdin_flows_into_the_child_domain() {
 }
 
 /// A child domain that **traps** is a failed `run` — a probeable negative return, never a trap
-/// in the caller and never an invented exit code (v1, per EXEC.md). Same probe shape as the
-/// registry-miss refusal.
+/// in the caller and never an invented exit code (v1, per EXEC.md).
 #[test]
 fn a_trapping_domain_program_is_a_failed_run_not_a_trap() {
     let boom = parse_module(
@@ -266,40 +303,46 @@ fn a_trapping_domain_program_is_a_failed_run_not_a_trap() {
         instance: Arc::new(instantiate(boom).expect("instantiate boom")),
         limits: Limits::default(),
     }];
-    // The allowlist-miss consumer runs `cat hi`, which this registry doesn't have — reuse it
-    // with a `boom` entry instead: probe that running `boom`'s trap comes back negative.
     let m = parse_module(
-        "memory 16\n\
-         data 16384 \"exec\"\n\
-         data 16392 \"boom\"\n\
-         import 0 \"exit\" (i32) -> ()\n\
+        "memory 18\n\
+         data 16384 \"exec.msg\"\n\
+         data 16416 \"boom\"\n\
+         type 0 func (i64, i64, i64) -> (i64)\n\
+         type 1 interface { run: 0 }\n\
+         import 0 interface \"exec\" 1\n\
+         import 1 \"exit\" (i32) -> ()\n\
          func 0 () -> () {\n\
          block 0 () {\n\
-           vp = i64.const 16384\n\
-           vl = i64.const 4\n\
-           vh = self.resolve vp vl\n\
-           vap = i64.const 16392\n\
-           val = i64.const 4\n\
+           vmp = i64.const 16384\n\
+           vml = i64.const 8\n\
+           vmsg = self.resolve vmp vml\n\
+           vbase = i64.const 131072\n\
            vz = i64.const 0\n\
-           vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)\n\
-           vzero = i64.const 0\n\
-           vfailed = i64.lt_s vjob vzero\n\
-           call.import 0 (vfailed)\n\
+           vrlen = i64.const 65536\n\
+           vprot = i32.const 3\n\
+           vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vz, vrlen, vprot)\n\
+           vsrc = i64.const 16416\n\
+           val = i64.const 4\n\
+           mem.copy vbase vsrc val\n\
+           vjob = call.import 0.run (vz, val, vz)\n\
+           vfailed = i64.lt_s vjob vz\n\
+           call.import 1 (vfailed)\n\
            unreachable\n\
            }\n\
          }\n\
          export 0 func \"_start\" 0\n",
     )
     .expect("parse");
-    let inst =
-        instantiate_with_imports(m, Imports::new().provide("exit", HostCap::exit())).expect("inst");
+    let inst = instantiate_with_imports(
+        m,
+        Imports::new()
+            .provide("exec", domain_exec(programs))
+            .provide("exit", HostCap::exit()),
+    )
+    .expect("inst");
     for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
-            .run_with_caps(
-                backend,
-                &RunConfig::default(),
-                &[("exec", domain_exec(programs.clone()))],
-            )
+            .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(
             r.outcome,
@@ -317,7 +360,10 @@ fn ungranted_exec_resolves_negative_and_the_fallback_runs() {
     let m = parse_module(
         "memory 16\n\
          data 16384 \"exec\"\n\
-         import 0 \"exit\" (i32) -> ()\n\
+         type 0 func (i64, i64, i64) -> (i64)\n\
+         type 1 interface { run: 0 }\n\
+         import 0 interface \"exec\" 1 rebindable\n\
+         import 1 \"exit\" (i32) -> ()\n\
          func 0 () -> () {\n\
          block 0 () {\n\
            vp = i64.const 16384\n\
@@ -327,15 +373,23 @@ fn ungranted_exec_resolves_negative_and_the_fallback_runs() {
            vneg = i32.lt_s vh vz\n\
            vft = i32.const 42\n\
            vcode = i32.mul vneg vft\n\
-           call.import 0 (vcode)\n\
+           call.import 1 (vcode)\n\
            unreachable\n\
            }\n\
          }\n\
          export 0 func \"_start\" 0\n",
     )
     .expect("parse");
-    let inst =
-        instantiate_with_imports(m, Imports::new().provide("exit", HostCap::exit())).expect("inst");
+    let inst = instantiate_with_imports(
+        m,
+        Imports::new()
+            .provide(
+                "exec",
+                HostCap::template(temen_ir::cap_id::GUEST_IMPL_BASE, 0),
+            )
+            .provide("exit", HostCap::exit()),
+    )
+    .expect("inst");
     for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(backend, &RunConfig::default(), &[]) // no "exec" grant
@@ -353,34 +407,50 @@ fn ungranted_exec_resolves_negative_and_the_fallback_runs() {
 /// table with no `cat` entry, so the refusal shape does not reveal the backend either.
 #[test]
 fn a_program_outside_the_allowlist_is_refused_not_trapped() {
-    // argv "cat\0hi": "cat" at 16392..16394, fresh-zero separator at 16395, "hi" at 16396..16397,
-    // len 6 — all above the #1094 NULL guard (16384).
     let m = parse_module(
-        "memory 16\n\
-         data 16384 \"exec\"\n\
-         data 16392 \"cat\"\n\
-         data 16396 \"hi\"\n\
-         import 0 \"exit\" (i32) -> ()\n\
+        "memory 18\n\
+         data 16384 \"exec.msg\"\n\
+         data 16416 \"cat\"\n\
+         data 16420 \"hi\"\n\
+         type 0 func (i64, i64, i64) -> (i64)\n\
+         type 1 interface { run: 0 }\n\
+         import 0 interface \"exec\" 1 rebindable\n\
+         import 1 \"exit\" (i32) -> ()\n\
          func 0 () -> () {\n\
          block 0 () {\n\
-           vp = i64.const 16384\n\
-           vl = i64.const 4\n\
-           vh = self.resolve vp vl\n\
-           vap = i64.const 16392\n\
-           val = i64.const 6\n\
+           vep = i64.const 16384\n\
+           vel = i64.const 4\n\
+           vh = self.resolve vep vel\n\
+           va = import.attach 0 vh\n\
+           vml = i64.const 8\n\
+           vmsg = self.resolve vep vml\n\
+           vbase = i64.const 131072\n\
            vz = i64.const 0\n\
-           vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)\n\
-           vzero = i64.const 0\n\
-           vrefused = i64.lt_s vjob vzero\n\
-           call.import 0 (vrefused)\n\
+           vrlen = i64.const 65536\n\
+           vprot = i32.const 3\n\
+           vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vz, vrlen, vprot)\n\
+           vsrc = i64.const 16416\n\
+           val = i64.const 6\n\
+           mem.copy vbase vsrc val\n\
+           vjob = call.import 0.run (vz, val, vz)\n\
+           vrefused = i64.lt_s vjob vz\n\
+           call.import 1 (vrefused)\n\
            unreachable\n\
            }\n\
          }\n\
          export 0 func \"_start\" 0\n",
     )
     .expect("parse");
-    let inst =
-        instantiate_with_imports(m, Imports::new().provide("exit", HostCap::exit())).expect("inst");
+    let inst = instantiate_with_imports(
+        m,
+        Imports::new()
+            .provide(
+                "exec",
+                HostCap::template(temen_ir::cap_id::GUEST_IMPL_BASE, 0),
+            )
+            .provide("exit", HostCap::exit()),
+    )
+    .expect("inst");
     for (name, cap) in [
         ("host_exec", host_exec(&["echo"])),
         ("scripted_exec", scripted_exec(echo_table())),
