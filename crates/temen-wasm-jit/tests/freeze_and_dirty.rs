@@ -666,11 +666,20 @@ block 3 (bi: i64, bacc: i64) {
     );
 
     let bc_eng = compile_bytecode(&m).expect("compile_bytecode");
+    let win_size = 1usize << 17;
+    let win_layout = std::alloc::Layout::from_size_align(win_size, 8).unwrap();
+    // SAFETY: non-zero 8-aligned layout owned for the lifetime of `pump` and freed after `drop(pump)`.
+    let win_ptr = unsafe { std::alloc::alloc_zeroed(win_layout) };
+    assert!(!win_ptr.is_null());
+    // SAFETY: `win_ptr` points to `win_size` exclusively-owned bytes valid until after `drop(pump)`.
+    let back = Arc::new(unsafe { temen_mem::Region::shared(win_ptr, win_size as u64) });
     let mut coop_cfg = RunConfig {
         durable_run: Some(true),
         wasm_freeze_unwind: true,
         module_digest: Some(digest),
         caps: FreezeOnFirstCap::new(true),
+        external_region: Some(back),
+        external_region_seed: false,
         ..RunConfig::default()
     };
     coop_cfg.limits.fuel = u64::MAX;
@@ -704,19 +713,25 @@ block 3 (bi: i64, bacc: i64) {
                 let mut store = Store::new(&weng, (Option::<Memory>::None, false));
                 let mem = Memory::new(&mut store, MemoryType::new(16, None)).unwrap();
                 store.data_mut().0 = Some(mem);
-                // Copy guest window + live SoftMMU PTEs into wasmi memory.
-                {
-                    let (pte_ptr, pte_len, cover) = pump.mem_live_pagestate().expect("pagestate");
-                    let win_len = cover as usize;
+                // Copy guest window + SoftMMU PTEs (rebased to WIN_BASE) into wasmi memory.
+                let cover = {
+                    let info = pump.mem_map_info().expect("mem_map_info");
                     let region = pump.active_region().expect("active_region");
+                    let (pte_bytes, cover) = temen_runtime::tierup::build_pte_table_from_info(
+                        &info,
+                        region.len(),
+                        WIN_BASE,
+                    );
+                    let win_len = cover as usize;
                     let mut guest_win = vec![0u8; win_len];
                     region.read_into(0, &mut guest_win);
-                    let pte_slice = unsafe { core::slice::from_raw_parts(pte_ptr, pte_len) };
                     let data = mem.data_mut(&mut store);
                     data[WIN_BASE as usize..WIN_BASE as usize + win_len]
                         .copy_from_slice(&guest_win);
-                    data[PTE_PTR as usize..PTE_PTR as usize + pte_len].copy_from_slice(pte_slice);
-                }
+                    data[PTE_PTR as usize..PTE_PTR as usize + pte_bytes.len()]
+                        .copy_from_slice(&pte_bytes);
+                    cover
+                };
                 let table = wasmi::Table::new(
                     &mut store,
                     wasmi::TableType::new(ValType::FuncRef, 16, None),
@@ -772,7 +787,7 @@ block 3 (bi: i64, bacc: i64) {
                     .unwrap();
                 inst.get_global(&store, "mapped")
                     .unwrap()
-                    .set(&mut store, Val::I64(1 << 17))
+                    .set(&mut store, Val::I64(cover as i64))
                     .unwrap();
                 inst.get_global(&store, "pagestate")
                     .unwrap()
@@ -790,9 +805,30 @@ block 3 (bi: i64, bacc: i64) {
                     "CoopPump::freeze_requested() must report true"
                 );
 
-                // Sync modified guest window back from wasmi into CoopPump memory.
+                // Sync modified guest window back from wasmi into CoopPump memory and verify the
+                // SoftMMU dirty bit was set on the page written by f2 before freeze unwind.
                 let captured_frames = {
                     let data = mem.data(&store);
+                    let store_pg = (65536usize / (1usize << page_log2)) * 4;
+                    let pte = u32::from_le_bytes(
+                        data[PTE_PTR as usize + store_pg..PTE_PTR as usize + store_pg + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    assert_ne!(
+                        pte & SOFTMMU_PTE_DIRTY,
+                        0,
+                        "SoftMMU PTE dirty bit must be set on page written by f2"
+                    );
+                    let mid_val = i64::from_le_bytes(
+                        data[WIN_BASE as usize + 65536..WIN_BASE as usize + 65544]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    assert!(
+                        mid_val > 0 && mid_val < 7260,
+                        "expected partial mid-loop store in [1, 7259], got {mid_val}"
+                    );
                     let region = pump.active_region().expect("active_region");
                     region.write_from(
                         65536,
@@ -816,9 +852,12 @@ block 3 (bi: i64, bacc: i64) {
                     .expect("deliver_tierup_freeze");
             }
             PumpStep::Done(out) => {
-                break out
-                    .snapshot
-                    .expect("CoopPump must emit v61 snapshot after WasmJit freeze");
+                break out.snapshot.unwrap_or_else(|| {
+                    panic!(
+                        "CoopPump must emit v61 snapshot after WasmJit freeze (exit={:?}, tierup_hits={tierup_hits})",
+                        out.exit
+                    )
+                });
             }
             PumpStep::Idle { .. }
             | PumpStep::CapPark { .. }
@@ -826,6 +865,9 @@ block 3 (bi: i64, bacc: i64) {
             | PumpStep::JitInvoke { .. } => panic!("unexpected PumpStep"),
         }
     };
+    drop(pump);
+    // SAFETY: `pump` (and its `Region::shared`) is dropped; free the window buffer.
+    unsafe { std::alloc::dealloc(win_ptr, win_layout) };
     assert_eq!(
         tierup_hits, 1,
         "non-vacuous proof: durable CoopPump with wasm_freeze_unwind=true MUST tier up"
