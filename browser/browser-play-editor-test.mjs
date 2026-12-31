@@ -81,7 +81,7 @@ try {
     ? ok(`default Workbench Focus Mode active on "${PLAN_CARD}" with pre-run ${initialFocus.previewNodes}-node preview`)
     : fail(`initial focus/preview: ${JSON.stringify(initialFocus)}`);
 
-  initialFocus.demos === 20 && initialFocus.navLinks === 20 && initialFocus.groupHeads.length === 4
+  initialFocus.demos === 21 && initialFocus.navLinks === 21 && initialFocus.groupHeads.length === 4
     && initialFocus.editors > 0 && initialFocus.vim === 'object'
     ? ok(`${initialFocus.demos} curated showcases in ${initialFocus.groupHeads.length} feature groups, ${initialFocus.editors} editors, vim keymap`)
     : fail(`layout: ${JSON.stringify(initialFocus)}`);
