@@ -509,7 +509,6 @@ pub extern "C" fn temen_par_powerbox_io() -> i32 {
         caps: Vec::new(),
         fed_later: false,
         linked: None,
-        uses_pic: false,
     }))));
     1
 }
@@ -705,7 +704,6 @@ pub extern "C" fn temen_par_powerbox_warm(
         caps,
         fed_later: fed_later != 0,
         linked: None,
-        uses_pic: false,
     });
     set_par_recipe(Some(ParRecipeKind::Warm(std::sync::Arc::new(ParWarmCfg {
         prog,
