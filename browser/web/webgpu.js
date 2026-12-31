@@ -68,6 +68,104 @@ export function teardownWebGPU() {
   G = null;
 }
 
+// Spawn a dedicated `OffscreenCanvas` WebGPU Worker for Executor 2 (`#3558`) so every WebGPU call
+// (`submit`, `read`, `error`, `surface`, `drop`) and readback completion wake (`op::WAIT`) stays
+// off the page main thread. Accepts either an `HTMLCanvasElement` (transferred via
+// `transferControlToOffscreen()`) or an already-transferred `OffscreenCanvas`, plus a loaded
+// threads engine `{ module, memory, ex }`.
+export async function createWebGPUWorker(canvas, eng, { format } = {}) {
+  const offscreen = (typeof HTMLCanvasElement !== 'undefined' && canvas instanceof HTMLCanvasElement)
+    ? canvas.transferControlToOffscreen()
+    : canvas;
+  const w = new Worker(new URL('./webgpu-worker.js', import.meta.url), { type: 'module' });
+  const initMsg = { kind: 'init', canvas: offscreen, memory: eng.memory, format };
+  const STACK = 1 << 20;
+  let stackBase = 0, tlsAlloc = 0, tlsAllocBytes = 0;
+  if (eng.module && eng.ex?.temen_par_alloc) {
+    const roundUp = (n, a) => (a > 1 ? Math.ceil(n / a) * a : n);
+    const tlsSize = eng.ex.__tls_size?.value || 0;
+    const tlsAlign = eng.ex.__tls_align?.value || 1;
+    stackBase = eng.ex.temen_par_alloc(STACK);
+    initMsg.module = eng.module;
+    initMsg.stackTop = stackBase + STACK;
+    if (tlsSize > 0) {
+      tlsAllocBytes = tlsSize + tlsAlign;
+      tlsAlloc = eng.ex.temen_par_alloc(tlsAllocBytes);
+      initMsg.tlsBase = roundUp(tlsAlloc, tlsAlign);
+    } else {
+      initMsg.tlsBase = 0;
+    }
+  }
+  const ready = await new Promise((resolve, reject) => {
+    const onErr = (e) => reject(new Error(e?.message || 'webgpu-worker failed to initialize'));
+    w.onerror = onErr;
+    w.onmessage = (ev) => {
+      if (ev.data?.kind === 'ready') {
+        w.onerror = null;
+        w.onmessage = null;
+        resolve(ev.data);
+      } else if (ev.data?.kind === 'error') {
+        w.onerror = null;
+        w.onmessage = null;
+        w.terminate();
+        reject(new Error(ev.data.message));
+      }
+    };
+    w.postMessage(initMsg, [offscreen]);
+  });
+  let curW = ready.width, curH = ready.height;
+  const curFmt = ready.format;
+  const fmtBytes = new TextEncoder().encode(curFmt);
+  let destroyed = false;
+  return {
+    get width() { return curW; },
+    get height() { return curH; },
+    format: curFmt,
+    attachPort(port) {
+      if (destroyed) { port.close(); return; }
+      w.postMessage({ kind: 'attach', port }, [port]);
+    },
+    resize(width, height) {
+      if (destroyed) return;
+      curW = Math.max(1, width | 0);
+      curH = Math.max(1, height | 0);
+      w.postMessage({ kind: 'resize', width: curW, height: curH });
+    },
+    // Synchronous main-thread probe stub so `temen_par_powerbox_onramp` (`webgpu::available()`)
+    // sees the OffscreenCanvas surface metadata without touching `navigator.gpu` on the main thread.
+    surfaceStub() {
+      return {
+        submit: () => -19,
+        read: () => -2,
+        error: () => 0,
+        drop: () => {},
+        surface: (memory, dims, name, cap) => {
+          const d = new Uint32Array(memory.buffer, Number(dims), 2);
+          d[0] = curW;
+          d[1] = curH;
+          const n = Math.min(fmtBytes.length, Number(cap));
+          new Uint8Array(memory.buffer, Number(name), n).set(fmtBytes.subarray(0, n));
+          return fmtBytes.length;
+        },
+      };
+    },
+    async destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        w.onmessage = (ev) => {
+          if (ev.data?.kind === 'torn_down') { clearTimeout(timer); resolve(); }
+        };
+        try { w.postMessage({ kind: 'teardown' }); } catch { clearTimeout(timer); resolve(); }
+      });
+      w.terminate();
+      if (stackBase && eng.ex?.temen_par_dealloc) eng.ex.temen_par_dealloc(stackBase, STACK);
+      if (tlsAlloc && eng.ex?.temen_par_dealloc) eng.ex.temen_par_dealloc(tlsAlloc, tlsAllocBytes);
+    },
+  };
+}
+
 function session(id) {
   let s = G.sessions.get(id);
   if (!s) {

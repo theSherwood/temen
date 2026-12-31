@@ -381,12 +381,56 @@ const stream_chunk = (fd, seq, ptr, len) => {
   const bytes = new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice();
   self.postMessage({ kind: 'out', fd, seq: seq >>> 0, bytes }, [bytes.buffer]);
 };
-// A call this Worker's thread makes to a JS capability (#2579). With the run's `capModule`
-// (#2645), the module's `onCap`, imported into this Worker, answers it here, over the calling
-// task's window. Otherwise its function lives on the page: the call goes there, and the thread
-// waits inside it until the page has answered in this Worker's cell (`[flag: i32, _, result:
-// i64]`).
+// Shared synchronous Worker-to-Worker RPC over a `MessagePort` backed by a 16-byte cell
+// (`[flag: i32, _, result: i64]`) in shared engine linear memory (`#3558`). Used for both
+// dedicated `OffscreenCanvas` WebGPU Workers (`webgpu-worker.js`) and Worker-pinned JS capabilities
+// (`pinnedCaps`), keeping the browser main thread completely off the hot path.
+let taskWebgpuPort = null;
+let taskCapPorts = null; // Map<number, MessagePort> | null
+const syncPortRpc = (port, msg) => {
+  jsCell ||= ex.temen_par_alloc(16);
+  const flag = new Int32Array(memory.buffer, jsCell, 1);
+  Atomics.store(flag, 0, 0);
+  port.postMessage({ ...msg, cell: jsCell });
+  while (Atomics.load(flag, 0) === 0) Atomics.wait(flag, 0, 0);
+  return new BigInt64Array(memory.buffer, jsCell + 8, 1)[0];
+};
+const webgpuHooks = {
+  webgpu_submit: (session, json, jsonLen, blob, blobLen) => {
+    if (taskWebgpuPort) return syncPortRpc(taskWebgpuPort, { op: 'submit', a0: session, a1: json, a2: jsonLen, a3: blob, a4: blobLen });
+    const g = globalThis.__temen_webgpu;
+    return BigInt(g ? g.submit(session, memory, json, jsonLen, blob, blobLen) : -19);
+  },
+  webgpu_read: (session, buffer, dst, cap) => {
+    if (taskWebgpuPort) return syncPortRpc(taskWebgpuPort, { op: 'read', a0: session, a1: buffer, a2: dst, a3: cap });
+    const g = globalThis.__temen_webgpu;
+    return BigInt(g ? g.read(session, memory, buffer, dst, cap) : -2);
+  },
+  webgpu_error: (session, dst, cap) => {
+    if (taskWebgpuPort) return syncPortRpc(taskWebgpuPort, { op: 'error', a0: session, a1: dst, a2: cap });
+    const g = globalThis.__temen_webgpu;
+    return BigInt(g ? g.error(session, memory, dst, cap) : 0);
+  },
+  webgpu_surface: (dims, name, cap) => {
+    if (taskWebgpuPort) return syncPortRpc(taskWebgpuPort, { op: 'surface', a0: dims, a1: name, a2: cap });
+    const g = globalThis.__temen_webgpu;
+    return BigInt(g ? g.surface(memory, dims, name, cap) : -19);
+  },
+  webgpu_drop: (session) => {
+    if (taskWebgpuPort) {
+      syncPortRpc(taskWebgpuPort, { op: 'drop', a0: session });
+      return;
+    }
+    globalThis.__temen_webgpu?.drop(session);
+  },
+};
+// A call this Worker's thread makes to a JS capability (#2579, #3558). Priority:
+// 1. A Worker-pinned capability port (`pinnedCaps`, `#3558`): direct Worker-to-Worker RPC.
+// 2. A per-Worker stateless `capModule` (`#2645`): answered locally in this Worker.
+// 3. The page's `onCap`: posted to the page, waiting on this Worker's shared cell.
 const js_cap_call = (slot, op, argsPtr, nArgs, mem) => {
+  const pinnedPort = taskCapPorts?.get(Number(slot));
+  if (pinnedPort) return syncPortRpc(pinnedPort, { kind: 'jscap', slot: Number(slot), op: Number(op), argsPtr, nArgs, mem });
   if (taskLocalCap) return taskLocalCap(slot, op, argsPtr, nArgs, mem);
   jsCell ||= ex.temen_par_alloc(16);
   const flag = new Int32Array(memory.buffer, jsCell, 1);
@@ -400,6 +444,18 @@ const cleanupTask = () => {
   for (const tier of [x2Tier, x2LeafTier]) tier?.free();
   if (x2Child !== null) ex.temen_dealloc(x2ChildScratch, ex.temen_wasmjit_call_scratch_bytes());
   releaseAllForeign(memory, 1);
+  if (taskWebgpuPort) {
+    try { taskWebgpuPort.postMessage({ kind: 'close' }); } catch { /* ignore */ }
+    taskWebgpuPort.close();
+    taskWebgpuPort = null;
+  }
+  if (taskCapPorts) {
+    for (const p of taskCapPorts.values()) {
+      try { p.postMessage({ kind: 'close' }); } catch { /* ignore */ }
+      p.close();
+    }
+    taskCapPorts = null;
+  }
   x2Tier = null;
   x2LeafTier = null;
   x2Leaves.clear();
@@ -431,10 +487,15 @@ const handleMessage = async (data) => {
       memory = data.memory;
       workerStackTop = data.stackTop;
       availCell = data.avail ? new Int32Array(data.avail) : null;
-      ex = await instantiateEngine(data.module, memory, { stream_chunk, x2_spawn, x2_tierup, x2_invoke, js_cap_call }, (e) => {
-        e.__stack_pointer.value = data.stackTop; // this Worker's private stack...
-        if (e.__tls_size.value > 0) e.__wasm_init_tls(data.tlsBase); // ...and TLS block (per 4b)
-      });
+      ex = await instantiateEngine(
+        data.module,
+        memory,
+        { ...webgpuHooks, stream_chunk, x2_spawn, x2_tierup, x2_invoke, js_cap_call },
+        (e) => {
+          e.__stack_pointer.value = data.stackTop; // this Worker's private stack...
+          if (e.__tls_size.value > 0) e.__wasm_init_tls(data.tlsBase); // ...and TLS block (per 4b)
+        },
+      );
       return;
     }
 
@@ -443,11 +504,14 @@ const handleMessage = async (data) => {
     ex.__stack_pointer.value = workerStackTop;
 
     const { win, winSize, tierup, gptr, glen, tierupCell, start, seedLen,
-      x2Mem = null, x2MemId = -1, x2MemMeta = undefined, stream = false, capModule = null } = data;
+      x2Mem = null, x2MemId = -1, x2MemMeta = undefined, stream = false, capModule = null,
+      webgpuPort = null, capPorts = null } = data;
     taskStream = !!stream;
     taskTierupCell = tierupCell || 0;
     taskX2Mem = x2Mem;
     taskX2MemId = x2MemId;
+    taskWebgpuPort = webgpuPort;
+    taskCapPorts = capPorts?.length ? new Map(capPorts) : null;
     if (capModule) {
       let serv = capModules.get(capModule);
       if (serv === undefined) {

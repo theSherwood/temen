@@ -3179,3 +3179,308 @@ block 0 (vx: i64, _vsp: i64) {
         "PIC_IMPORT_BOUNCE_TAG must dispatch retained host import synchronously on ParallelRun"
     );
 }
+
+/// Regression for `#3558`: `run_parallel_bounce` must preserve `parked_serves` across
+/// `svc.wait(0)` bounces from an emitted server loop, and must leave the outer `serve_stack`
+/// untouched when an active emitted `ServeHandler` bounces into a helper so the helper's normal
+/// return resumes the emitted handler instead of popping the active serve request.
+#[test]
+fn parallel_run_bounce_preserves_parked_serves_and_active_serve_stack_3558() {
+    let server_child = parse(
+        r#"
+memory 18
+type 0 (i64) -> (i64)
+type 1 interface { slow: 0, fast: 0 }
+export 0 interface "work" 1 { 3, 4 }
+func () -> (i64) {
+block 0 () {
+  vr = call 1 ()
+  return vr
+}
+}
+; func 1: server loop (tiered up on Executor 2). Polls `svc.wait(0)` via func 2; once `slow`
+; parks on futex word 16388 (signalled by flag 16384 == 1), wakes it via func 5 and polls again.
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  br 1 (vz, vz)
+}
+block 1 (vserved: i64, vwoken: i64) {
+  v2 = i64.const 2
+  vmore = i64.lt_s vserved v2
+  br_if vmore 2 (vserved, vwoken) 5 (vserved)
+}
+block 2 (vs2: i64, vw2: i64) {
+  vn = call 2 ()
+  vnext = i64.add vs2 vn
+  vz = i64.const 0
+  vneed = i64.eq vw2 vz
+  br_if vneed 3 (vnext) 4 (vnext, vw2)
+}
+block 3 (vs3: i64) {
+  vw = call 5 ()
+  br 4 (vs3, vw)
+}
+block 4 (vs4: i64, vw4: i64) {
+  br 1 (vs4, vw4)
+}
+block 5 (vret: i64) {
+  return vret
+}
+}
+; func 2: non-blocking `svc.wait(0)` wrapper.
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vz = i64.const 0
+  vn = svc.wait vh0 (vz)
+  return vn
+}
+}
+; func 3: `slow(x)` serve handler (bytecode). Marks 16384=1, parks on futex 16388 (expecting 0)
+; into `parked_serves`, and once resumed returns `x + 100`.
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vpflag = i64.const 16384
+  vpfut = i64.const 16388
+  vone = i32.const 1
+  vz32 = i32.const 0
+  vto = i64.const -1
+  i32.store vpflag vone
+  vw = i32.atomic.wait vpfut vz32 vto
+  v100 = i64.const 100
+  vr = i64.add vx v100
+  return vr
+}
+}
+; func 4: `fast(x)` serve handler (bytecode entry -> calls tiered `fast_body` func 7).
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vr = call 7 (vx)
+  return vr
+}
+}
+; func 5: if `slow` marked 16384=1, write 16388=1 and notify futex 16388, returning 1; else 0.
+func () -> (i64) {
+block 0 () {
+  vpflag = i64.const 16384
+  vf = i32.load vpflag
+  vone = i32.const 1
+  vset = i32.eq vf vone
+  br_if vset 1 () 2 ()
+}
+block 1 () {
+  vpfut = i64.const 16388
+  vone = i32.const 1
+  i32.store vpfut vone
+  vn = atomic.notify vpfut vone
+  vr1 = i64.const 1
+  return vr1
+}
+block 2 () {
+  vr0 = i64.const 0
+  return vr0
+}
+}
+; func 6: helper `x * 2` (bytecode).
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v2 = i64.const 2
+  vr = i64.mul vx v2
+  return vr
+}
+}
+; func 7: `fast_body(x)` (tiered up on Executor 2 inside an active `ServeHandler`). Bounces into
+; bytecode helper func 6 (`x * 2`) and returns `(x * 2) + 7`.
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vd = call 6 (vx)
+  v7 = i64.const 7
+  vr = i64.add vd v7
+  return vr
+}
+}
+"#,
+    );
+
+    let parent = parse(
+        r#"
+memory 18
+type 0 (i64) -> (i64)
+type 1 interface { slow: 0, fast: 0 }
+data 32768 "inst"
+data 32784 "srv"
+data 32800 "budget"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vps = i64.const 32784
+  vls = i64.const 3
+  vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+  vpb = i64.const 32800
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vmx = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vmx offset=4
+  i32.store vr vsrv offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vmx offset=48
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
+
+  vz64 = i64.const 0
+  voff = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vz64)
+
+  v23 = i64.const 23
+  vr1 = call.import.dyn 1.slow voff (v23)
+  v10 = i64.const 10
+  vr2 = call.import.dyn 1.fast voff (v10)
+
+  vst, vjoin = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+  v1000 = i64.const 1000
+  vt = i64.mul vr1 v1000
+  vs = i64.add vt vr2
+  v1000000 = i64.const 1000000
+  vj = i64.mul vjoin v1000000
+  vout = i64.add vj vs
+  return vout
+}
+}
+"#,
+    );
+
+    let srv_bc = compile_bytecode(&server_child).expect("compile server_child");
+    let parent_bc = compile_bytecode(&parent).expect("compile parent");
+
+    let make_cfg = |tier: Option<temen_runtime::ParallelTier>| RunConfig {
+        external_region: Some(flat_region(1 << 18)),
+        child_window: Some(Arc::new(|sz| Some(flat_region(1u64 << sz)))),
+        parallel_platform: Some(test_parallel_platform()),
+        parallel_tier: tier,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+            },
+            InitialGrant {
+                name: "srv".into(),
+                kind: GrantKind::Module(srv_bc.clone()),
+            },
+        ],
+        ..RunConfig::default()
+    };
+
+    // 1. Oracle run (interpreter only): join=2, slow(23)=123, fast(10)=27 -> 2_123_027.
+    let mut oracle =
+        temen_runtime::ParallelRun::new(parent_bc.clone(), 0, &[], make_cfg(None), false)
+            .expect("oracle ParallelRun");
+    let oracle_exit = match oracle.step() {
+        temen_runtime::ParallelStep::Done(out) => out.exit,
+        _ => panic!("expected oracle Done"),
+    };
+    assert_eq!(oracle_exit, ContextExit::Returned(vec![2_123_027]));
+
+    // 2. Tiered Executor 2 run: tier up BOTH server loop (func 1) and `fast_body` (func 7, called
+    //    inside the `fast` serve handler) on the detached child module (`module > 0`).
+    let loop_hits = Arc::new(AtomicUsize::new(0));
+    let fast_hits = Arc::new(AtomicUsize::new(0));
+    let lh = Arc::clone(&loop_hits);
+    let fh = Arc::clone(&fast_hits);
+    let tier = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit::default(),
+            root_fallback: None,
+            leaf: None,
+            modules: Some(Arc::new(|offer| {
+                // `server_child` has 8 functions; tier up func 1 (server loop) and func 7 (`fast_body`).
+                if offer.image.funcs.len() == 8 {
+                    Some(ProgramEmit {
+                        eligible: Arc::from([false, true, false, false, false, false, false, true]),
+                        page_checked: false,
+                        parks: false,
+                        hot: Hotness {
+                            per_call: 0,
+                            window: 0,
+                        },
+                    })
+                } else {
+                    None
+                }
+            })),
+            linked: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            let func = match call.target {
+                temen_runtime::EmittedTarget::Region { module, func } if module > 0 => func,
+                _ => panic!("unexpected tier-up target"),
+            };
+            match func {
+                1 => {
+                    lh.fetch_add(1, Ordering::Relaxed);
+                    let mut served = 0i64;
+                    let mut woken = false;
+                    let mut io = [0i64; 4];
+                    while served < 2 {
+                        let n = call.bounce(2, &mut io, 0)?;
+                        assert_eq!(n, 1);
+                        served += io[0];
+                        if !woken {
+                            let nw = call.bounce(5, &mut io, 0)?;
+                            assert_eq!(nw, 1);
+                            if io[0] == 1 {
+                                woken = true;
+                            }
+                        }
+                        if served < 2 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    call.results = vec![served];
+                    Ok(())
+                }
+                7 => {
+                    fh.fetch_add(1, Ordering::Relaxed);
+                    let mut io = [0i64; 4];
+                    io[0] = call.argv[0];
+                    let n = call.bounce(6, &mut io, 0)?;
+                    assert_eq!(n, 1);
+                    call.results = vec![io[0] + 7];
+                    Ok(())
+                }
+                other => panic!("unexpected tiered func {other}"),
+            }
+        }),
+    };
+
+    let mut par = temen_runtime::ParallelRun::new(parent_bc, 0, &[], make_cfg(Some(tier)), false)
+        .expect("tiered ParallelRun");
+    let tiered_exit = match par.step() {
+        temen_runtime::ParallelStep::Done(out) => out.exit,
+        _ => panic!("expected tiered Done"),
+    };
+    assert_eq!(
+        tiered_exit, oracle_exit,
+        "tiered ParallelRun with parked serves and emitted serve handler must match oracle"
+    );
+    assert_eq!(
+        loop_hits.load(Ordering::Relaxed),
+        1,
+        "server loop func 1 must run in emitted tier"
+    );
+    assert_eq!(
+        fast_hits.load(Ordering::Relaxed),
+        1,
+        "fast_body func 7 inside active serve handler must run in emitted tier"
+    );
+}

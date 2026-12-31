@@ -2238,9 +2238,10 @@ pub extern "C" fn temen_x2_open(
                 // take one that parks (#1414 5c).
                 leaf: leaves.map(|p| leaf_emitter(p, true, true)),
                 modules: programs.map(|p| module_emitter(p, ModuleEmitPolicy::parallel())),
-                // `#3557`: Stage 4 PIC libraries emit with `parks = false` until `#3558` preserves
-                // `serve_stack` across `run_parallel_bounce`.
-                linked: linked_programs.map(|p| linked_emitter(p, true, false)),
+                // `#3557` / `#3558`: Stage 4 PIC libraries emit with `parks = true` on Executor 2
+                // since each Worker thread blocks synchronously inside `run_parallel_bounce` and
+                // preserves `parked_serves` / `serve_wait_deadline` / `handoff_wait`.
+                linked: linked_programs.map(|p| linked_emitter(p, true, true)),
             },
             // Region emits currently keep `spill = false`; reserve 0 spill words.
             spill_words: 0,

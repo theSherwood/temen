@@ -1063,25 +1063,30 @@ impl OnrampCapsRuntimeHandler {
             return temen_kernel::CapOutcome::Ready(vec![temen_gpu::errno::EINVAL]);
         }
         let buf = raw_buf as u32;
-        let gpu = gpu_mtx.lock().unwrap_or_else(|e| e.into_inner());
-        let sid = gpu.backend.session_id();
-        let status = gpu.backend.readback_status(buf);
-        drop(gpu);
-        if status >= 0 {
-            webgpu_waiters()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(sid, buf));
-            return temen_kernel::CapOutcome::Ready(vec![0]);
-        }
-        if status != -11 {
-            webgpu_waiters()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(sid, buf));
-            return temen_kernel::CapOutcome::Ready(vec![temen_gpu::errno::ENOENT]);
-        }
+        let sid = gpu_mtx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend
+            .session_id();
+        // Register the waiter *before* polling `readback_status` (`#3558`): when `webgpu-worker.js`
+        // runs concurrently on another Worker, `mapAsync` may resolve and invoke
+        // `temen_webgpu_notify_readback` between `readback_status` and parking. Registering first
+        // (and releasing `webgpu_waiters()` before the synchronous RPC so the WebGPU Worker can
+        // never deadlock on `webgpu_waiters()`) guarantees either `readback_status` already observes
+        // the completed bytes or `temen_webgpu_notify_readback` finds and removes our entry (which
+        // `still_waiting` checks under `WaitIndex`'s lock).
         let Some(ctl) = self.ctl_for(domain) else {
+            let status = gpu_mtx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .backend
+                .readback_status(buf);
+            if status >= 0 {
+                return temen_kernel::CapOutcome::Ready(vec![0]);
+            }
+            if status != -11 {
+                return temen_kernel::CapOutcome::Ready(vec![temen_gpu::errno::ENOENT]);
+            }
             return temen_kernel::CapOutcome::Ready(vec![temen_gpu::errno::EAGAIN]);
         };
         let waitable = {
@@ -1098,6 +1103,25 @@ impl OnrampCapsRuntimeHandler {
                 })
                 .waitable
         };
+        let status = gpu_mtx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend
+            .readback_status(buf);
+        if status >= 0 {
+            webgpu_waiters()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(sid, buf));
+            return temen_kernel::CapOutcome::Ready(vec![0]);
+        }
+        if status != -11 {
+            webgpu_waiters()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(sid, buf));
+            return temen_kernel::CapOutcome::Ready(vec![temen_gpu::errno::ENOENT]);
+        }
         temen_kernel::CapOutcome::Park {
             key: temen_kernel::WaitKey::Object(waitable),
             deadline: None,
@@ -8704,9 +8728,9 @@ fn tierup_eligible_scalar(m: &temen_ir::Module, emit: &[bool]) -> Vec<bool> {
 /// Tier-up emission policy for [`module_emitter`].
 ///
 /// Parameterizes the two browser drivers on the same emitter (`INVARIANTS.md` #15):
-/// both `coop` (`coop-driver.js`) and `parallel` (`worker.js` `x2_tierup`, `#3557`) marshal
-/// `i32`/`i64`/`f32`/`f64` via `slot_types`; `sync_only_ifaces` stays false on `parallel` until
-/// `#3558` preserves `serve_stack` across `ParallelRun` bounces.
+/// both `coop` (`coop-driver.js`) and `parallel` (`worker.js` `x2_tierup`) marshal
+/// `i32`/`i64`/`f32`/`f64` via `slot_types` (`#3557`) and preserve serve state across bounces
+/// (`sync_only_ifaces = parks`, `#3558`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ModuleEmitPolicy {
     pub shared: bool,
@@ -8725,11 +8749,7 @@ impl ModuleEmitPolicy {
 
     #[cfg(any(test, all(target_arch = "wasm32", target_feature = "atomics")))]
     pub(crate) const fn parallel() -> Self {
-        Self {
-            shared: true,
-            parks: true,
-            sync_only_ifaces: false,
-        }
+        Self::coop(true, true)
     }
 }
 
@@ -11832,9 +11852,10 @@ block 0 (vx: i32) {
             assert!(st[0].0.is_empty() && st[0].1.is_empty());
             assert_eq!(st[1], (vec![0], vec![0]));
         }
-        assert!(
-            !ModuleEmitPolicy::parallel().sync_only_ifaces,
-            "parallel keeps sync_only_ifaces=false until #3558"
+        assert_eq!(
+            ModuleEmitPolicy::parallel(),
+            ModuleEmitPolicy::coop(true, true),
+            "parallel and coop share identical ModuleEmitPolicy once serve state is preserved (#3558)"
         );
     }
 }
