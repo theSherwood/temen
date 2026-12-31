@@ -192,14 +192,14 @@ const res = await page.evaluate(async ({ outputSrc, spinSrc, sleepSrc, fsSrc }) 
   const { ex, memory } = eng;
   const u8 = () => new Uint8Array(memory.buffer);
   const dec = (b) => new TextDecoder().decode(b);
-  const parse = (src) => {
+  const parse = (src, asUnit = false) => {
     const b = new TextEncoder().encode(src);
     const p = ex.temen_alloc(b.length);
     u8().set(b, p);
-    const ok = ex.temen_parse(p, b.length);
+    const ok = asUnit ? ex.temen_parse_unit(p, b.length) : ex.temen_parse(p, b.length);
     const out = u8().slice(ex.temen_parse_ptr(), ex.temen_parse_ptr() + ex.temen_parse_len());
     ex.temen_dealloc(p, b.length);
-    if (ok !== 1) throw new Error('parse: ' + dec(out));
+    if (ok !== 1) throw new Error(`parse${asUnit ? '_unit' : ''}: ` + dec(out));
     return out;
   };
   const asset = async (name) => new Uint8Array(await (await fetch(`./assets/${name}.temen`)).arrayBuffer());
@@ -629,6 +629,247 @@ export 0 func "_start" 0
     out.workerWait = { err: e.message };
   }
 
+  // #3557: Executor 2 scalar `slot_types` marshalling (`(i32, f64) -> (f64)` and negative `i32`
+  // zero-extension) on a monolithic child module (`ModuleEmitPolicy::parallel`), plus Stage 4
+  // compile-once PIC `.temeno` root & detached PIC children sharing one library with isolated data.
+  try {
+    const scalarChild = parse(`
+memory 18
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vz64 = i64.const 0
+  vt = thread.spawn 3 vz64 vz64
+  vts, vtr = thread.join vt
+  vz = i32.const 0
+  vn = i32.const 12
+  vsum = f64.const 0.0
+  br 1 (vz, vsum)
+}
+block 1 (vi: i32, vacc: f64) {
+  vlt = i32.lt_s vi vn
+  br_if vlt 2 (vi, vacc) 3 (vacc)
+}
+block 2 (vi2: i32, vacc2: f64) {
+  vf = f64.const 2.5
+  vr = call 1 (vi2, vf)
+  vneg = call 2 (vi2)
+  vnf = f64.convert_i32_s vneg
+  vs1 = f64.add vr vnf
+  vacc3 = f64.add vacc2 vs1
+  vone = i32.const 1
+  vi3 = i32.add vi2 vone
+  br 1 (vi3, vacc3)
+}
+block 3 (vres: f64) {
+  v10 = f64.const 10.0
+  vscaled = f64.mul vres v10
+  vi64 = i64.trunc_f64_s vscaled
+  return vi64
+}
+}
+func (i32, f64) -> (f64) {
+block 0 (va: i32, vb: f64) {
+  vaf = f64.convert_i32_s va
+  v2 = f64.const 2.0
+  vm = f64.mul vaf v2
+  vr = f64.add vm vb
+  return vr
+}
+}
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  v10 = i32.const 10
+  vr = i32.sub vx v10
+  return vr
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vz = i64.add va vb
+  return vz
+}
+}
+`);
+    const scalarParent = parse(`
+memory 18
+data 65536 "worker"
+data 65600 "budget"
+data 65632 "instantiator"
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vp1 = i64.const 65632
+  vn1 = i64.const 12
+  vinst = self.resolve vp1 vn1
+  vp2 = i64.const 65600
+  vn2 = i64.const 6
+  vbud = self.resolve vp2 vn2
+  vp3 = i64.const 65536
+  vn3 = i64.const 6
+  vmod = self.resolve vp3 vn3
+  vrec = i64.const 65792
+  vz32 = i32.const 0
+  vneg1 = i32.const -1
+  vz64 = i64.const 0
+  i32.store vrec vz32 offset=0
+  i32.store vrec vneg1 offset=4
+  i32.store vrec vmod offset=8
+  i32.store vrec vbud offset=12
+  i64.store vrec vz64 offset=16
+  i64.store vrec vz64 offset=24
+  i64.store vrec vz64 offset=32
+  i64.store vrec vz64 offset=40
+  i32.store vrec vneg1 offset=48
+  i32.store vrec vz32 offset=52
+  i64.store vrec vz64 offset=56
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vst, vret = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
+  return vret
+}
+}
+`);
+    // Each iter i in 0..12: (2*i + 2.5) + (i - 10) = 3*i - 7.5.
+    // Sum = 3 * (12*11/2) - 7.5 * 12 = 198 - 90 = 108.0 -> * 10 = 1080.
+    const r = await run(scalarParent, { onramp: true, tierup: true, modules: { worker: scalarChild } });
+    out.x2Scalar = { value: r.value.toString(), tierups: r.tierups };
+  } catch (e) {
+    out.x2Scalar = { err: e.message };
+  }
+
+  try {
+    const picLib = parse(`
+memory 18
+data 65536 "\\x05\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+export 0 func "bump_counter" 0
+export 1 func "scalar_mix" 1
+func (i64) -> (i64) {
+block 0 (vdelta: i64) {
+  vp = data.self 65536
+  vold = i64.load vp
+  vnew = i64.add vold vdelta
+  i64.store vp vnew
+  return vnew
+}
+}
+func (i32, f64) -> (i32) {
+block 0 (va: i32, vb: f64) {
+  vbi = i32.trunc_f64_s vb
+  vr = i32.add va vbi
+  return vr
+}
+}
+`, true);
+    const picProg = (delta, iters) => parse(`
+memory 18
+type 0 func (i64) -> (i64)
+type 1 func (i32, f64) -> (i32)
+import 0 func "bump_counter" 0
+import 1 func "scalar_mix" 1
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  vn = i64.const ${iters}
+  br 1 (vz, vz)
+}
+block 1 (vi: i64, vacc: i64) {
+  vlt = i64.lt_s vi vn
+  br_if vlt 2 (vi, vacc) 3 (vacc)
+}
+block 2 (vi2: i64, vacc2: i64) {
+  vd = i32.const 0
+  vdel = i64.const ${delta}
+  vb = call.sym 0 vd (vdel)
+  vneg = i32.const -3
+  vf = f64.const 10.0
+  vm = call.sym 1 vd (vneg, vf)
+  vfn = ref.func 1
+  vm2 = call.dyn (i32) -> (i32) vfn (vm)
+  vm64 = i64.extend_i32_s vm2
+  vsum = i64.add vb vm64
+  vacc3 = i64.add vacc2 vsum
+  vone = i64.const 1
+  vi3 = i64.add vi2 vone
+  br 1 (vi3, vacc3)
+}
+block 3 (vres: i64) {
+  return vres
+}
+}
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  v2 = i32.const 2
+  vr = i32.mul vx v2
+  return vr
+}
+}
+`, true);
+    const picParent = parse(`
+memory 18
+data 65536 "child_a"
+data 65568 "child_b"
+data 65600 "budget"
+data 65632 "instantiator"
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vinst_p = i64.const 65632
+  vinst_n = i64.const 12
+  vinst = self.resolve vinst_p vinst_n
+  vb_p = i64.const 65600
+  vb_n = i64.const 6
+  vbud = self.resolve vb_p vb_n
+  va_p = i64.const 65536
+  va_n = i64.const 7
+  vmoda = self.resolve va_p va_n
+  vc_p = i64.const 65568
+  vc_n = i64.const 7
+  vmodb = self.resolve vc_p vc_n
+  vrec = i64.const 65792
+  vz32 = i32.const 0
+  vneg1 = i32.const -1
+  vz64 = i64.const 0
+  i32.store vrec vz32 offset=0
+  i32.store vrec vneg1 offset=4
+  i32.store vrec vmoda offset=8
+  i32.store vrec vbud offset=12
+  i64.store vrec vz64 offset=16
+  i64.store vrec vz64 offset=24
+  i64.store vrec vz64 offset=32
+  i64.store vrec vz64 offset=40
+  i32.store vrec vneg1 offset=48
+  i32.store vrec vz32 offset=52
+  i64.store vrec vz64 offset=56
+  vha = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  i32.store vrec vmodb offset=8
+  vhb = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vsa, vra = call.cap 6 1 (i32) -> (i64, i64) vinst (vha)
+  vsb, vrb = call.cap 6 1 (i32) -> (i64, i64) vinst (vhb)
+  vk = i64.const 1000
+  vt = i64.mul vra vk
+  vsum = i64.add vt vrb
+  return vsum
+}
+}
+`);
+    const rRoot = await run(picProg(10, 8), { onramp: true, tierup: true, picLibs: [picLib] });
+    const rKids = await run(picParent, {
+      onramp: true,
+      tierup: true,
+      picLibs: [picLib],
+      modules: { child_a: picProg(10, 6), child_b: picProg(100, 6) },
+    });
+    out.x2Pic = {
+      rootVal: rRoot.value.toString(),
+      rootTierups: rRoot.tierups,
+      kidsVal: rKids.value.toString(),
+      kidsTierups: rKids.tierups,
+    };
+  } catch (e) {
+    out.x2Pic = { err: e.message };
+  }
+
   return out;
 }, { outputSrc: OUTPUT_SRC, spinSrc: SPIN_SRC, sleepSrc: SLEEP_SRC, fsSrc: FS_SRC });
 
@@ -659,6 +900,8 @@ const checks = {
   'x2 i64.atomic.wait compares all 64 bits (#2231)': res.wait64 && res.wait64.value === '1',
   'nativeTrap classifies stack overflow and unreachable (#2396)': res.nativeTrap && res.nativeTrap.v8Stack === 13 && res.nativeTrap.smStack === 13 && res.nativeTrap.unreach === 4,
   'card-worker honors real timed waits while main thread stays non-blocking (#2576)': res.workerWait && res.workerWait.ok && res.workerWait.status === 0 && res.workerWait.value === 2 && res.workerWait.ms >= 30 && res.workerWait.mainVal === 2,
+  'x2 marshals scalar (i32, f64) -> f64 & negative i32 slot_types on child tier-up (#3557)': res.x2Scalar && res.x2Scalar.value === '1080' && res.x2Scalar.tierups >= 1,
+  'x2 runs Stage 4 PIC root and detached PIC children with compile-once tier-up (#3557)': res.x2Pic && res.x2Pic.rootVal === '512' && res.x2Pic.rootTierups >= 1 && res.x2Pic.kidsVal === '326214' && res.x2Pic.kidsTierups >= 2,
 };
 for (const [name, ok] of Object.entries(checks)) console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}`);
 const ok = errors.length === 0 && Object.values(checks).every(Boolean);

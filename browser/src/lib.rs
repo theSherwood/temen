@@ -8704,15 +8704,13 @@ fn tierup_eligible_scalar(m: &temen_ir::Module, emit: &[bool]) -> Vec<bool> {
 /// Tier-up emission policy for [`module_emitter`].
 ///
 /// Parameterizes the two browser drivers on the same emitter (`INVARIANTS.md` #15):
-/// - `coop` (`coop-driver.js`): marshals `i32`/`i64`/`f32`/`f64` via `slot_types` and runs on
-///   `CoopPump` (which preserves `serve_stack` across parking bounces).
-/// - `parallel` (`worker.js` `x2_tierup`): passes all-`i64` slots and runs on `ParallelRun`
-///   (which does not preserve `serve_stack` across bounces).
+/// both `coop` (`coop-driver.js`) and `parallel` (`worker.js` `x2_tierup`, `#3557`) marshal
+/// `i32`/`i64`/`f32`/`f64` via `slot_types`; `sync_only_ifaces` stays false on `parallel` until
+/// `#3558` preserves `serve_stack` across `ParallelRun` bounces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ModuleEmitPolicy {
     pub shared: bool,
     pub parks: bool,
-    pub scalar: bool,
     pub sync_only_ifaces: bool,
 }
 
@@ -8721,7 +8719,6 @@ impl ModuleEmitPolicy {
         Self {
             shared,
             parks,
-            scalar: true,
             sync_only_ifaces: parks,
         }
     }
@@ -8731,7 +8728,6 @@ impl ModuleEmitPolicy {
         Self {
             shared: true,
             parks: true,
-            scalar: false,
             sync_only_ifaces: false,
         }
     }
@@ -8808,19 +8804,14 @@ fn emit_module_cached(
     };
     let (wasm, emit) =
         temen_wasm_jit::compile_module_tierup_live(m, policy.shared, Some(page_log2), host).ok()?;
-    let eligible = if policy.scalar {
-        tierup_eligible_scalar(m, &emit)
-    } else {
-        tierup_eligible(m, &emit)
-    };
+    let eligible = tierup_eligible_scalar(m, &emit);
     if !eligible.contains(&true) {
         return None;
     }
-    let has_non_i64 = policy.scalar
-        && m.funcs.iter().zip(&eligible).any(|(f, &e)| {
-            e && (f.params.iter().any(|t| *t != temen_ir::ValType::I64)
-                || f.results.iter().any(|t| *t != temen_ir::ValType::I64))
-        });
+    let has_non_i64 = m.funcs.iter().zip(&eligible).any(|(f, &e)| {
+        e && (f.params.iter().any(|t| *t != temen_ir::ValType::I64)
+            || f.results.iter().any(|t| *t != temen_ir::ValType::I64))
+    });
     let slot_types = has_non_i64.then(|| {
         let v: Vec<(Vec<u8>, Vec<u8>)> = m
             .funcs
@@ -9242,10 +9233,7 @@ pub extern "C" fn temen_coop_open(
                 } else {
                     None
                 };
-                #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
-                {
-                    rt.cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
-                }
+                rt.cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
                 let tierup = temen_runtime::TierUpConfig {
                     root: temen_runtime::ProgramEmit::default(),
                     root_fallback: None,
@@ -11806,7 +11794,7 @@ block 0 () {
     }
 
     #[test]
-    fn parallel_module_policy_keeps_all_i64_abi_while_coop_admits_scalars() {
+    fn parallel_and_coop_module_policies_both_admit_scalars_with_slot_types() {
         let src = r#"
 memory 16
 func () -> (i64) {
@@ -11829,24 +11817,24 @@ block 0 (vx: i32) {
         temen_verify::verify_module(&m).expect("verify");
         let digest = [0x5Au8; 32];
 
-        let par = emit_module_cached(digest, &m, ModuleEmitPolicy::parallel())
-            .expect("parallel emit succeeds for i64 entry");
-        assert_eq!(
-            &*par.eligible,
-            &[true, false],
-            "parallel x2_tierup is all-i64 and must exclude (i32)->(i32) functions"
+        for (name, policy) in [
+            ("parallel", ModuleEmitPolicy::parallel()),
+            ("coop", ModuleEmitPolicy::coop(false, true)),
+        ] {
+            let emitted = emit_module_cached(digest, &m, policy)
+                .unwrap_or_else(|| panic!("{name} emit succeeds"));
+            assert_eq!(
+                &*emitted.eligible,
+                &[true, true],
+                "{name} driver marshals scalar slot_types and admits (i32)->(i32)"
+            );
+            let st = emitted.slot_types.as_ref().expect("slot_types populated");
+            assert!(st[0].0.is_empty() && st[0].1.is_empty());
+            assert_eq!(st[1], (vec![0], vec![0]));
+        }
+        assert!(
+            !ModuleEmitPolicy::parallel().sync_only_ifaces,
+            "parallel keeps sync_only_ifaces=false until #3558"
         );
-        assert!(par.slot_types.is_none());
-
-        let coop = emit_module_cached(digest, &m, ModuleEmitPolicy::coop(false, true))
-            .expect("coop emit succeeds");
-        assert_eq!(
-            &*coop.eligible,
-            &[true, true],
-            "coop-driver.js marshals scalar slot_types and admits (i32)->(i32)"
-        );
-        let st = coop.slot_types.as_ref().expect("slot_types populated");
-        assert!(st[0].0.is_empty() && st[0].1.is_empty());
-        assert_eq!(st[1], (vec![0], vec![0]));
     }
 }

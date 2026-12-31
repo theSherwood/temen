@@ -273,9 +273,9 @@ export function makeRunner({ module, memory, ex }) {
   };
 
   // `ctl` gets what the run's caller feeds it with while it goes (`stdinLater`).
-  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null } = {}, ctl) => {
-    if ((caps.length || stdinLater || onCap || capModule) && !onramp && !warm) {
-      throw new Error('`caps`, `onCap`, `capModule` and `stdinLater` need the on-ramp or warm powerbox (`onramp` / `warm`)');
+  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null, picLibs = null, modules = null } = {}, ctl) => {
+    if ((caps.length || stdinLater || onCap || capModule || picLibs?.length || modules) && !onramp && !warm) {
+      throw new Error('`caps`, `onCap`, `capModule`, `stdinLater`, `picLibs` and `modules` need the on-ramp or warm powerbox (`onramp` / `warm`)');
     }
     if (onCap && capModule) throw new Error('JS capabilities are answered by `onCap` or by `capModule`, not both');
     // A stop asked for a run before this one is withdrawn before this one starts, and what the page
@@ -365,15 +365,36 @@ export function makeRunner({ module, memory, ex }) {
     }
     if (io && ex.temen_par_powerbox_io() !== 1) throw new Error('temen_par_powerbox_io failed');
     if (onramp || warm) {
+      const enc = new TextEncoder();
+      if (picLibs?.length) {
+        for (const lib of picLibs) {
+          const lp = parAlloc(lib.length);
+          if (lib.length) u8().set(lib, lp);
+          const rc = ex.temen_onramp_stage_pic_lib(lp, lib.length);
+          if (rc !== 0) throw new Error(`temen_onramp_stage_pic_lib failed (${rc})`);
+        }
+      }
+      if (modules) {
+        const entries = Array.isArray(modules) ? modules : Object.entries(modules);
+        for (const [name, bytes] of entries) {
+          const nb = enc.encode(name);
+          const np = parAlloc(nb.length);
+          if (nb.length) u8().set(nb, np);
+          const mp = parAlloc(bytes.length);
+          if (bytes.length) u8().set(bytes, mp);
+          const rc = ex.temen_onramp_stage_module(np, nb.length, mp, bytes.length);
+          if (rc !== 0) throw new Error(`temen_onramp_stage_module(${name}) failed (${rc})`);
+        }
+      }
       const sin = stdin || new Uint8Array(0);
       const sptr = parAlloc(sin.length);
       if (sin.length) u8().set(sin, sptr);
       // Always set — an empty list clears — so one run's environment never reaches the next.
-      const envb = new TextEncoder().encode((env || []).map((e) => `${e}\0`).join(''));
+      const envb = enc.encode((env || []).map((e) => `${e}\0`).join(''));
       const eptr = parAlloc(envb.length);
       if (envb.length) u8().set(envb, eptr);
       if (ex.temen_set_run_env(eptr, envb.length) !== 0) throw new Error('temen_set_run_env refused the environment (an entry without `=`, or too large)');
-      const names = new TextEncoder().encode(caps.join('\n'));
+      const names = enc.encode(caps.join('\n'));
       const nptr = parAlloc(names.length);
       if (names.length) u8().set(names, nptr);
       if (warm) {

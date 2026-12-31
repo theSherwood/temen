@@ -942,6 +942,9 @@ impl VirtualClock {
 #[derive(Default)]
 struct ParallelProgramTable {
     by_digest: HashMap<[u8; 32], u32>,
+    /// Stage 4 PIC `LinkedProgram` domains carry per-domain GOTs (data/TLS bases), so each domain
+    /// instance gets its own module slot (`#3557`, matching `CoopPump::register_linked_program_in`).
+    by_linked_domain: HashMap<DomainId, u32>,
     emits: Vec<Option<Option<crate::ProgramEmit>>>,
 }
 
@@ -1271,6 +1274,84 @@ impl Runtime {
             module: mod_id,
             image: m,
             digest,
+        });
+        let mut tbl = self
+            .parallel_programs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = tbl.emits.get_mut(mod_id as usize) {
+            return slot.get_or_insert(offered).clone();
+        }
+        offered
+    }
+
+    /// Register a Stage 4 PIC `LinkedProgram` domain in the parallel program table (`0` for root,
+    /// per-`DomainId` slot `>= 1` for detached children since each domain carries its own GOT,
+    /// `#3557`, matching `CoopPump::register_linked_program_in`).
+    pub(crate) fn register_parallel_linked_program(
+        &self,
+        domain_id: DomainId,
+        is_root: bool,
+    ) -> u32 {
+        let mut tbl = self
+            .parallel_programs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if is_root {
+            if tbl.emits.is_empty() {
+                tbl.emits.push(None);
+            }
+            tbl.by_linked_domain.insert(domain_id, 0);
+            return 0;
+        }
+        if let Some(&id) = tbl.by_linked_domain.get(&domain_id) {
+            return id;
+        }
+        if tbl.emits.is_empty() {
+            tbl.emits.push(None);
+        }
+        let id = tbl.emits.len() as u32;
+        tbl.emits.push(None);
+        tbl.by_linked_domain.insert(domain_id, id);
+        id
+    }
+
+    /// Query (and cache by program index) the [`crate::ProgramEmit`] for a Stage 4 PIC
+    /// `LinkedProgram` domain `mod_id` (`#3557`).
+    pub(crate) fn parallel_linked_emit(
+        &self,
+        mod_id: u32,
+        digest: [u8; 32],
+        fn_table: &temen_bytecode::BytecodeFnTable,
+        world: &DomainWorld,
+    ) -> Option<crate::ProgramEmit> {
+        let tier = self.parallel_tier()?;
+        {
+            let tbl = self
+                .parallel_programs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(Some(cached)) = tbl.emits.get(mod_id as usize) {
+                return cached.clone();
+            }
+        }
+        let linked_emit = tier.config.linked.as_ref()?;
+        let img = world.image();
+        let pb = world.powerbox.lock_read();
+        let import_sync = crate::tierup::import_sync_flags(&pb, world.caps.as_ref(), img.imports());
+        let holds_jit = pb
+            .caps
+            .live()
+            .any(|(_, e)| matches!(e.kind, crate::powerbox::CapKind::Jit { .. }));
+        drop(pb);
+        let offered = linked_emit(&crate::tierup::LinkedOffer {
+            module: mod_id,
+            digest,
+            fn_table,
+            merged_imports: img.imports(),
+            merged_types: img.types(),
+            holds_jit,
+            import_sync,
         });
         let mut tbl = self
             .parallel_programs
