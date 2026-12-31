@@ -9441,6 +9441,19 @@ pub(crate) fn finish_parallel_root(world: &Arc<DomainWorld>, trap: Trap) -> RunO
 /// thread: runs `target` through the unified [`drive_parallel_loop`] so bounces may block on
 /// futex/pipe/stdin/declared-cap waits or re-enter emitted code seamlessly (Invariant 15).
 ///
+/// Borrowed per-carrier serve state preserved across [`run_parallel_bounce`] (`#3558`).
+///
+/// The caller's `serve_stack` stays untouched on the outer [`CarrierTask`] so a bounce from inside
+/// an active serve handler never pops the outer `ActiveServe` on normal return, while
+/// `parked_serves`, `serve_wait_deadline`, and `handoff_wait` persist across bounces so an emitted
+/// server loop bouncing `svc.wait`/`svc.poll` retains parked handlers across calls.
+pub(crate) struct BounceServeState<'a> {
+    pub(crate) parked_serves: &'a mut Vec<ParkedBytecodeServe>,
+    pub(crate) serve_wait_deadline: &'a mut Option<Deadline>,
+    pub(crate) handoff_wait: &'a mut Option<temen_kernel::HandoffWaitToken>,
+    pub(crate) tierup: &'a mut Option<Box<temen_bytecode::TierUpTracker>>,
+}
+
 /// `#3482`: Single-instruction outlined `MemoryNotify` wrappers fast-path directly into
 /// `BytecodeMem::confine_for_notify` + `WaitIndex::notify` without allocating a `CarrierTask` or
 /// `ExecState` when unmetered, unobserved, and no domain poll flags are pending.
@@ -9455,6 +9468,7 @@ pub(crate) fn run_parallel_bounce(
     tls: &mut i64,
     fuel: &mut FuelCell,
     spill: &mut Vec<u64>,
+    serve_state: &mut BounceServeState<'_>,
     target: u32,
     io: &mut [i64],
 ) -> Result<usize, Trap> {
@@ -9479,16 +9493,17 @@ pub(crate) fn run_parallel_bounce(
             return Ok(n);
         }
     }
-    let bounce_exec = resolve_bounce_exec(world, target, io)?;
+    let mut bounce_exec = resolve_bounce_exec(world, target, io)?;
+    bounce_exec.restore_tierup(serve_state.tierup.take());
     let mut bounce_task = CarrierTask {
         ctx,
         kind,
         exec: bounce_exec,
         fiber_stack: Vec::new(),
         serve_stack: Vec::new(),
-        parked_serves: Vec::new(),
-        serve_wait_deadline: None,
-        handoff_wait: None,
+        parked_serves: std::mem::take(serve_state.parked_serves),
+        serve_wait_deadline: serve_state.serve_wait_deadline.take(),
+        handoff_wait: serve_state.handoff_wait.take(),
         tls: *tls,
         thread_slot: thread_slot.map(|s| s as u16),
         foreign_ctx_slot: context_slot,
@@ -9498,6 +9513,10 @@ pub(crate) fn run_parallel_bounce(
     let start_epoch = world.image_epoch();
     let exit = drive_parallel_loop(world, carrier_id, &mut bounce_task, fuel, spill, None, None);
     *tls = bounce_task.tls;
+    *serve_state.parked_serves = bounce_task.parked_serves;
+    *serve_state.serve_wait_deadline = bounce_task.serve_wait_deadline;
+    *serve_state.handoff_wait = bounce_task.handoff_wait;
+    *serve_state.tierup = bounce_task.exec.take_tierup();
     match exit {
         ContextExit::Returned(vals) => {
             if world.image_epoch() != start_epoch {
@@ -9693,6 +9712,7 @@ fn drive_parallel_loop(
         if let Some(leaf) = pending_leaf.take() {
             if !tierup_blocked_by_freeze(world) {
                 if let Some(tier) = world.runtime.parallel_tier() {
+                    let mut lent_tierup = task.exec.take_tierup();
                     let mut call = crate::parallel::EmittedCall::new(
                         crate::parallel::EmittedTarget::Region {
                             module: leaf.module,
@@ -9710,14 +9730,24 @@ fn drive_parallel_loop(
                         leaf.paged,
                         leaf.is_leaf,
                         spill,
+                        BounceServeState {
+                            parked_serves: &mut task.parked_serves,
+                            serve_wait_deadline: &mut task.serve_wait_deadline,
+                            handoff_wait: &mut task.handoff_wait,
+                            tierup: &mut lent_tierup,
+                        },
                     );
                     let res = (tier.run)(&mut call);
                     task.tls = call.tls;
-                    if let Some(addr) = call.fault {
+                    let fault = call.fault;
+                    let results = std::mem::take(&mut call.results);
+                    drop(call);
+                    task.exec.restore_tierup(lent_tierup);
+                    if let Some(addr) = fault {
                         world.record_fault_addr(addr);
                     }
                     match res {
-                        Ok(()) => return ContextExit::Returned(call.results),
+                        Ok(()) => return ContextExit::Returned(results),
                         Err(Trap::Exit(code)) => {
                             let exit = ContextExit::Exited(code);
                             world.ctl.end(exit.clone());
@@ -10192,6 +10222,7 @@ fn drive_parallel_loop(
                 };
                 let paged = task.exec.tierup_page_checked();
                 let start_epoch = world.image_epoch();
+                let mut lent_tierup = task.exec.take_tierup();
                 let mut call = crate::parallel::EmittedCall::new(
                     crate::parallel::EmittedTarget::Region { module, func },
                     &argv,
@@ -10206,10 +10237,21 @@ fn drive_parallel_loop(
                     paged,
                     false,
                     spill,
+                    BounceServeState {
+                        parked_serves: &mut task.parked_serves,
+                        serve_wait_deadline: &mut task.serve_wait_deadline,
+                        handoff_wait: &mut task.handoff_wait,
+                        tierup: &mut lent_tierup,
+                    },
                 );
                 let res = (tier.run)(&mut call);
                 task.tls = call.tls;
-                if let Some(addr) = call.fault {
+                let fault = call.fault;
+                let work = call.work;
+                let results = std::mem::take(&mut call.results);
+                drop(call);
+                task.exec.restore_tierup(lent_tierup);
+                if let Some(addr) = fault {
                     world.record_fault_addr(addr);
                 }
                 match res {
@@ -10222,8 +10264,8 @@ fn drive_parallel_loop(
                             world.ctl.end(exit.clone());
                             break exit;
                         }
-                        task.exec.deliver_results(&call.results);
-                        task.exec.emitted_returned(module, func, call.work);
+                        task.exec.deliver_results(&results);
+                        task.exec.emitted_returned(module, func, work);
                     }
                     Err(Trap::Exit(code)) => {
                         let exit = ContextExit::Exited(code);
@@ -10253,6 +10295,7 @@ fn drive_parallel_loop(
                     break ContextExit::Trapped(Trap::Malformed);
                 };
                 let paged = task.exec.tierup_page_checked();
+                let mut lent_tierup = task.exec.take_tierup();
                 let mut call = crate::parallel::EmittedCall::new(
                     crate::parallel::EmittedTarget::Unit {
                         code: unit_id as i32,
@@ -10272,15 +10315,25 @@ fn drive_parallel_loop(
                     paged,
                     false,
                     spill,
+                    BounceServeState {
+                        parked_serves: &mut task.parked_serves,
+                        serve_wait_deadline: &mut task.serve_wait_deadline,
+                        handoff_wait: &mut task.handoff_wait,
+                        tierup: &mut lent_tierup,
+                    },
                 );
                 let res = (tier.run)(&mut call);
                 task.tls = call.tls;
-                if let Some(addr) = call.fault {
+                let fault = call.fault;
+                let results = std::mem::take(&mut call.results);
+                drop(call);
+                task.exec.restore_tierup(lent_tierup);
+                if let Some(addr) = fault {
                     world.record_fault_addr(addr);
                 }
                 match res {
                     Ok(()) => {
-                        task.exec.deliver_results(&call.results);
+                        task.exec.deliver_results(&results);
                     }
                     Err(Trap::Exit(code)) => {
                         let exit = ContextExit::Exited(code);

@@ -348,6 +348,7 @@ pub struct EmittedCall<'a> {
     fuel: &'a mut FuelCell,
     paged: bool,
     spill: &'a mut Vec<u64>,
+    serve_state: crate::driver::BounceServeState<'a>,
 }
 
 impl<'a> EmittedCall<'a> {
@@ -366,6 +367,7 @@ impl<'a> EmittedCall<'a> {
         paged: bool,
         is_leaf: bool,
         spill: &'a mut Vec<u64>,
+        serve_state: crate::driver::BounceServeState<'a>,
     ) -> Self {
         if let Some(ref stats) = world.observe_stats {
             stats.add_tierup();
@@ -409,6 +411,7 @@ impl<'a> EmittedCall<'a> {
             fuel,
             paged,
             spill,
+            serve_state,
         }
     }
 
@@ -439,6 +442,7 @@ impl<'a> EmittedCall<'a> {
             &mut self.tls,
             self.fuel,
             self.spill,
+            &mut self.serve_state,
             target,
             io,
         );

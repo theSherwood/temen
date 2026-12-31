@@ -98,6 +98,14 @@ export async function loadEngine(prev = null, { maxPages: askPages } = {}) {
 //   `onCap` export, which every Worker of the run imports: each call is answered in the calling
 //   task's own Worker, without a trip to the page (#2645). The module's JS state is each Worker's
 //   own, and it has a Worker's APIs, not the page's;
+//   `webgpuWorker` ⇒ a dedicated `OffscreenCanvas` WebGPU Worker from `webgpu.js`'s
+//   `createWebGPUWorker(canvas, eng)` (#3558): each Executor 2 Worker receives a direct
+//   `MessagePort` to it, keeping all `webgpu` calls and `op::WAIT` readback wakes off the main
+//   thread;
+//   `pinnedCaps` (`Map<slot, (port) => void>` or `{ [slot]: (port) => void }`) ⇒ Worker-pinned JS
+//   capabilities (#3558): each Executor 2 Worker receives a direct `MessagePort` for each slot,
+//   answering stateful off-main-thread host capabilities (OPFS, AudioWorklet, IndexedDB, etc.)
+//   via shared-memory `Atomics.wait` / `Atomics.notify` with zero main-thread hops;
 //   `stdinLater` ⇒ with `onramp`, the page feeds stdin as the run goes, through `feed(bytes)` and
 //   `end()` on the run this returns: a read of empty stdin waits for more until `end()`. `onIdle()`
 //   is called each time no task can run until the page acts, by answering or feeding.
@@ -273,9 +281,9 @@ export function makeRunner({ module, memory, ex }) {
   };
 
   // `ctl` gets what the run's caller feeds it with while it goes (`stdinLater`).
-  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null, picLibs = null, modules = null, budget = null } = {}, ctl) => {
-    if ((caps.length || stdinLater || onCap || capModule || picLibs?.length || modules || budget) && !onramp && !warm) {
-      throw new Error('`caps`, `onCap`, `capModule`, `stdinLater`, `picLibs`, `modules` and `budget` need the on-ramp or warm powerbox (`onramp` / `warm`)');
+  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null, picLibs = null, modules = null, budget = null, webgpuWorker = null, pinnedCaps = null } = {}, ctl) => {
+    if ((caps.length || stdinLater || onCap || capModule || picLibs?.length || modules || budget || webgpuWorker || pinnedCaps) && !onramp && !warm) {
+      throw new Error('`caps`, `onCap`, `capModule`, `stdinLater`, `picLibs`, `modules`, `budget`, `webgpuWorker` and `pinnedCaps` need the on-ramp or warm powerbox (`onramp` / `warm`)');
     }
     if (onCap && capModule) throw new Error('JS capabilities are answered by `onCap` or by `capModule`, not both');
     // A stop asked for a run before this one is withdrawn before this one starts, and what the page
@@ -400,12 +408,22 @@ export function makeRunner({ module, memory, ex }) {
       const names = enc.encode(caps.join('\n'));
       const nptr = parAlloc(names.length);
       if (names.length) u8().set(names, nptr);
-      if (warm) {
-        if (ex.temen_par_powerbox_warm(sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
-          throw new Error('temen_par_powerbox_warm failed (no open warm session, or invalid cap name)');
+      // #3558: temporarily expose the dedicated WebGPU Worker's cached surface metadata on the
+      // main thread ONLY for `webgpu::available()` during powerbox publication; all actual WebGPU
+      // calls route Worker-to-Worker via `webgpuPort` with zero main-thread involvement.
+      const hadWebgpu = !!globalThis.__temen_webgpu;
+      const prevWebgpu = globalThis.__temen_webgpu;
+      if (webgpuWorker && !hadWebgpu) globalThis.__temen_webgpu = webgpuWorker.surfaceStub();
+      try {
+        if (warm) {
+          if (ex.temen_par_powerbox_warm(sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
+            throw new Error('temen_par_powerbox_warm failed (no open warm session, or invalid cap name)');
+          }
+        } else if (ex.temen_par_powerbox_onramp(gptr, guestBytes.length, sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
+          throw new Error('temen_par_powerbox_onramp failed (not an on-ramp module, or a cap name that is not UTF-8)');
         }
-      } else if (ex.temen_par_powerbox_onramp(gptr, guestBytes.length, sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
-        throw new Error('temen_par_powerbox_onramp failed (not an on-ramp module, or a cap name that is not UTF-8)');
+      } finally {
+        if (webgpuWorker && !hadWebgpu) globalThis.__temen_webgpu = prevWebgpu;
       }
     }
     if (posix) {
@@ -684,6 +702,24 @@ export function makeRunner({ module, memory, ex }) {
             discardWorker(pool, w);
             reject(Object.assign(new Error(e.message || 'worker error'), { broken: true }));
           };
+          let webgpuPort = null;
+          const capPorts = [];
+          const transfer = [];
+          if (webgpuWorker) {
+            const ch = new MessageChannel();
+            webgpuWorker.attachPort(ch.port1);
+            webgpuPort = ch.port2;
+            transfer.push(ch.port2);
+          }
+          if (pinnedCaps) {
+            const entries = pinnedCaps instanceof Map ? pinnedCaps.entries() : Object.entries(pinnedCaps);
+            for (const [slot, attach] of entries) {
+              const ch = new MessageChannel();
+              attach(ch.port1);
+              capPorts.push([Number(slot), ch.port2]);
+              transfer.push(ch.port2);
+            }
+          }
           w.postMessage({
             kind: 'task',
             role: cfg.role,
@@ -696,11 +732,13 @@ export function makeRunner({ module, memory, ex }) {
             seedLen,
             stream: !!onOutput,
             capModule,
+            webgpuPort,
+            capPorts: capPorts.length ? capPorts : null,
             start: cfg.start,
             x2Mem: cfg.x2Mem,
             x2MemId: cfg.x2MemId,
             x2MemMeta: cfg.x2MemMeta,
-          });
+          }, transfer);
         };
         // The run starts on a Worker of its own (the page can't Atomics.wait).
         startWorker({ role: 'x2root' });
