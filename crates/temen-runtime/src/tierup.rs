@@ -183,6 +183,7 @@ impl ImageCensus {
                 let c = f.cap_call(*idx);
                 match c.type_id {
                     cap_id::STREAM => c.op > 2,
+                    cap_id::SHARED_REGION => c.op == 8 || c.op > 9,
                     cap_id::INSTANTIATOR => c.op > 6,
                     cap_id::BUDGET => c.op > 3,
                     cap_id::ADDRESS_SPACE

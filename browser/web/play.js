@@ -165,7 +165,7 @@ export 0 func "_start" 0
           `memory 16
 type 0 func (i64, i64, i64) -> (i64)
 type 1 interface { open: 0, read: 0 }
-import 0 interface "fs" 1
+import 0 interface "fs" 1 rebindable
 data 20480 "fs.msg"
 data 20496 "stdin"
 data 20512 "stdout"

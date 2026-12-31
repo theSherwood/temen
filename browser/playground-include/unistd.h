@@ -22,7 +22,7 @@ extern long __vm_stream_write_err(const void *buf, unsigned long n); // the stde
 extern long __vm_stream_read(void *buf, unsigned long n);
 
 // Universal B `fs` capability (#3568 / #3569): grouped interface `"fs"` paired with the `"fs.msg"`
-// SharedRegion (managed via `temen_msg.h`). fd 0/1/2 are the ambient Stream; file fds (>= 3,
+// SharedRegion (lazily mapped on first file call). fd 0/1/2 are the ambient Stream; file fds (>= 3,
 // minted by `fs.open`) reach the granted filesystem (`mem_fs`, `host_fs`, or a guest VFS servicer).
 enum { __FS_O_READ = 1, __FS_O_WRITE = 2, __FS_O_APPEND = 4, __FS_O_TRUNC = 8, __FS_O_CREATE = 16 };
 #ifndef SEEK_SET
@@ -43,8 +43,6 @@ void __pg_mmap_track(char *base, long len, int fd, long file_off, int region);
 int __pg_mmap_msync(void *addr, long len);
 int __pg_mmap_munmap(void *addr);
 #else
-#include <temen_msg.h>
-
 #ifndef TEMEN_INTERFACE
 #define TEMEN_INTERFACE(name, ops) static const char __temen_iface__##name[] = ops
 #define TEMEN_OP(iface, op) __temen_op__##iface##__##op
@@ -79,10 +77,15 @@ extern long TEMEN_OP(fs, seek)(long fd, long whence, long off);
 extern long TEMEN_OP(fs, close)(long fd);
 extern long TEMEN_OP(fs, sync)(long fd);
 extern long TEMEN_OP(fs, map_region)(long fd, long off, long len);
+extern int __vm_cap_resolve(const char *name, long len);
+extern long __vm_region_len(int region);
+extern long __vm_region_map_any(int region, long region_off, long len, int prot, int repeat);
 extern long __vm_region_unmap(int region, long win_off, long len);
 extern long __vm_region_close(int region);
 
-static struct temen_msg_pool __pg_fs_pool;
+static char *__pg_fs_msg_base;
+static long __pg_fs_msg_cap;
+static int __pg_fs_msg_state; // 0 = uninit, 1 = ready, -1 = unavailable
 
 struct __pg_mmap_ent {
   char *base;
@@ -95,46 +98,49 @@ struct __pg_mmap_ent {
 static struct __pg_mmap_ent __pg_mmaps[16];
 
 static inline int __pg_fs_ready(void) {
-  return temen_msg_init(&__pg_fs_pool, "fs.msg", 6, 8);
+  if (__pg_fs_msg_state == 1) return 0;
+  if (__pg_fs_msg_state < 0) return -1;
+  int h = __vm_cap_resolve("fs.msg", 6);
+  if (h < 0) {
+    __pg_fs_msg_state = -1;
+    return -1;
+  }
+  long len = __vm_region_len(h);
+  long base = len > 0 ? __vm_region_map_any(h, 0, len, 3, 1) : -1;
+  if (base < 0) {
+    __pg_fs_msg_state = -1;
+    return -1;
+  }
+  __pg_fs_msg_base = (char *)base;
+  __pg_fs_msg_cap = len;
+  __pg_fs_msg_state = 1;
+  return 0;
 }
 
 __PG_FN long __pg_fs_open(const char *path, long len, long flags) {
   if (!path || len < 0) return -22;
   if (__pg_fs_ready() < 0) return -1;
-  struct temen_msg_slot s = temen_msg_alloc(&__pg_fs_pool);
-  if (s.idx < 0) return -12;
-  if (len > s.cap) {
-    temen_msg_free(&__pg_fs_pool, s);
-    return -22;
-  }
-  for (long i = 0; i < len; i++) s.ptr[i] = path[i];
-  long r = TEMEN_OP(fs, open)(s.off, len, flags);
-  temen_msg_free(&__pg_fs_pool, s);
-  return r;
+  if (len > __pg_fs_msg_cap) return -22;
+  for (long i = 0; i < len; i++) __pg_fs_msg_base[i] = path[i];
+  return TEMEN_OP(fs, open)(0, len, flags);
 }
 
 __PG_FN long __pg_fs_read(long fd, void *buf, long n) {
   if (n < 0) return -22;
   if (n == 0) return 0;
   if (__pg_fs_ready() < 0) return -1;
-  struct temen_msg_slot s = temen_msg_alloc(&__pg_fs_pool);
-  if (s.idx < 0) return -12;
   char *dst = (char *)buf;
   long done = 0;
   while (done < n) {
     long chunk = n - done;
-    if (chunk > s.cap) chunk = s.cap;
-    long r = TEMEN_OP(fs, read)(fd, s.off, chunk);
-    if (r < 0) {
-      temen_msg_free(&__pg_fs_pool, s);
-      return done > 0 ? done : r;
-    }
+    if (chunk > __pg_fs_msg_cap) chunk = __pg_fs_msg_cap;
+    long r = TEMEN_OP(fs, read)(fd, 0, chunk);
+    if (r < 0) return done > 0 ? done : r;
     if (r == 0) break;
-    for (long i = 0; i < r; i++) dst[done + i] = s.ptr[i];
+    for (long i = 0; i < r; i++) dst[done + i] = __pg_fs_msg_base[i];
     done += r;
     if (r < chunk) break;
   }
-  temen_msg_free(&__pg_fs_pool, s);
   return done;
 }
 
@@ -142,23 +148,17 @@ __PG_FN long __pg_fs_write(long fd, const void *buf, long n) {
   if (n < 0) return -22;
   if (n == 0) return 0;
   if (__pg_fs_ready() < 0) return -1;
-  struct temen_msg_slot s = temen_msg_alloc(&__pg_fs_pool);
-  if (s.idx < 0) return -12;
   const char *src = (const char *)buf;
   long done = 0;
   while (done < n) {
     long chunk = n - done;
-    if (chunk > s.cap) chunk = s.cap;
-    for (long i = 0; i < chunk; i++) s.ptr[i] = src[done + i];
-    long r = TEMEN_OP(fs, write)(fd, s.off, chunk);
-    if (r < 0) {
-      temen_msg_free(&__pg_fs_pool, s);
-      return done > 0 ? done : r;
-    }
+    if (chunk > __pg_fs_msg_cap) chunk = __pg_fs_msg_cap;
+    for (long i = 0; i < chunk; i++) __pg_fs_msg_base[i] = src[done + i];
+    long r = TEMEN_OP(fs, write)(fd, 0, chunk);
+    if (r < 0) return done > 0 ? done : r;
     done += r;
     if (r < chunk) break;
   }
-  temen_msg_free(&__pg_fs_pool, s);
   return done;
 }
 

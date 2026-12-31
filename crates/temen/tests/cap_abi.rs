@@ -198,8 +198,8 @@ fn one_call(
         format!(
         "memory 20\nfunc ({}) -> (i64) {{\nblock 0 ({}) {{\n{body}  {bind}call.cap {type_id} {op} \
          ({}) -> ({}) p{cap} ({})\n  vr = i64.const 7777\n  return {}\n  }}\n}}\n",
-        ["i32"; 15].join(", "),
-        (0..15).map(|i| format!("p{i}: i32")).collect::<Vec<_>>().join(", "),
+        ["i32"; 14].join(", "),
+        (0..14).map(|i| format!("p{i}: i32")).collect::<Vec<_>>().join(", "),
         params.join(", "),
         vec!["i64"; results].join(", "),
         names.join(", "),
@@ -220,8 +220,8 @@ fn every_engine_defines_the_results_a_call_declares() {
     use temen_ir::{cap_id, self_op, trap_code::CAP_FAULT, CAP_SELF_TYPE_ID as SELF};
     // Each op with the args its contract reads.
     let served: [Call; 12] = [
-        (cap_id::JIT, 3, 14, &[("i64", 5)]),
-        (cap_id::JIT, 4, 14, &[("i64", 999)]),
+        (cap_id::JIT, 3, 13, &[("i64", 5)]),
+        (cap_id::JIT, 4, 13, &[("i64", 999)]),
         (
             cap_id::CODE,
             1,
@@ -253,7 +253,7 @@ fn every_engine_defines_the_results_a_call_declares() {
         (cap_id::STREAM, 1, 0, &[("i64", 4096), ("i64", 0)]),
         (cap_id::CLOCK, 0, 8, &[]),
         (cap_id::ADDRESS_SPACE, 3, 4, &[]),
-        (cap_id::JIT, 2, 14, &[("i64", 5)]),
+        (cap_id::JIT, 2, 13, &[("i64", 5)]),
     ];
     for (type_id, op, cap, args) in host_served {
         for (results, want) in [(0, 7777), (2, 0)] {

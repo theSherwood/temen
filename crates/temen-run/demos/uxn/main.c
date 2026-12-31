@@ -17,6 +17,8 @@ extern int __vm_cap_resolve(const char *name, long len);
 extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
 extern long __vm_region_len(int r);
 extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
+extern long __vm_region_unmap(int r, long win_off, long len);
+extern long __vm_region_close(int r);
 extern long write(int fd, const void *buf, unsigned long n);
 extern void exit(int code);
 
@@ -121,7 +123,9 @@ int main(void) {
           __temen_op__fs__close(fd);
         }
       }
+      __vm_region_unmap(fs_msg, base, cap);
     }
+    __vm_region_close(fs_msg);
   }
   if (!asm_failed) uxn_eval(&u, 0x100);
   return 0;

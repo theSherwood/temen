@@ -917,6 +917,10 @@ impl CapHandler for HostFsCapHandler {
         CapOutcome::Ready(vec![r])
     }
 
+    fn handler_parks(&self, _handle: i32, _type_id: u32) -> temen_runtime::OpParks {
+        temen_runtime::OpParks::Never
+    }
+
     fn call_ex(
         &self,
         _domain: DomainId,

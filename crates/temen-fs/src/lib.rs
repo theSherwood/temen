@@ -1795,6 +1795,10 @@ impl CapHandler for MemFsCapHandler {
         true
     }
 
+    fn handler_parks(&self, _handle: i32, _type_id: u32) -> temen_runtime::OpParks {
+        temen_runtime::OpParks::Never
+    }
+
     fn bind_pool(&self, pool: CapPool) -> Result<(), i64> {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if st.tables.payer().is_none() && !st.bind_within(&pool) {
