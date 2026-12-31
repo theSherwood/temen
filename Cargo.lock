@@ -1729,6 +1729,7 @@ dependencies = [
  "temen-peval",
  "temen-posix",
  "temen-runtime",
+ "temen-rv64",
  "temen-snapshot",
  "temen-text",
  "temen-verify",
@@ -1752,6 +1753,10 @@ dependencies = [
  "temen-text",
  "temen-verify",
 ]
+
+[[package]]
+name = "temen-rv64"
+version = "0.1.0"
 
 [[package]]
 name = "temen-snapshot"

@@ -18,7 +18,7 @@
 #   Usage:  bash scripts/rebuild-assets.sh              # rebuild everything the toolchain allows
 #           ONLY=leng,nim_card bash scripts/...         # rebuild a subset (comma-separated step names)
 #   Steps:  leng chibicc pg_libc pg_heap libtemen_alloc libtemen_gc coop_grow onramp shell coreutils forth
-#           fixtures uxn nim_card lua_snapshot
+#           fixtures uxn linux_rv64 nim_card lua_snapshot
 #
 # Toolchains, per step: leng needs rustc (+rust-src) & llvm; chibicc/onramp/pg_heap/libtemen_alloc/libtemen_gc/fixtures need
 # clang & llvm-link (onramp also fetches QuickJS/SQLite/Lua sources — skipped offline); shell and
@@ -240,6 +240,19 @@ if want uxn; then
       && note "uxn ✓ (uxn.temen + uxn_demo.rom)" || note "uxn ✗ (rebuilt but failed re-validate)"
   else
     note "uxn SKIP/✗ (cc / clang / translator?)"
+  fi
+fi
+
+# --- 4d) linux_rv64.temen (crates/temen-run/demos/linux_rv64: Rust build-std → translate, #3549) ---
+if want linux_rv64; then
+  echo "=== [linux_rv64] crates/temen-run/demos/linux_rv64/build.sh → browser/web/assets/linux_rv64.temen ==="
+  RV64_OUT="${TEMEN_LINUX_RV64_CACHE:-/tmp/temen_linux_rv64_cache}"
+  if TEMEN_LINUX_RV64_CACHE="$RV64_OUT" bash crates/temen-run/demos/linux_rv64/build.sh; then
+    cp "$RV64_OUT/linux_rv64.temen" browser/web/assets/linux_rv64.temen
+    validate browser/web/assets/linux_rv64.temen \
+      && note "linux_rv64 ✓ (linux_rv64.temen)" || note "linux_rv64 ✗ (rebuilt but failed re-validate)"
+  else
+    note "linux_rv64 SKIP/✗ (rustc + rust-src + llvm-link + translator?)"
   fi
 fi
 

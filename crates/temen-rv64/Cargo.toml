@@ -1,0 +1,11 @@
+[package]
+name = "temen-rv64"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Personality-agnostic no_std RV64GC+Sv39 Linux guest machine with 6 VirtIO/MMIO host-I/O seams"
+
+# Dependency-free no_std + alloc crate so both Temen (native, wasm32, and temen-llvm
+# guest builds) and downstream consumers can reuse the exact same RV64GC core.
+[dependencies]

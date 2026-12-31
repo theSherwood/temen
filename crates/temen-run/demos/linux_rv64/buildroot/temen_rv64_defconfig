@@ -1,0 +1,40 @@
+# Buildroot defconfig for Temen's RV64GC graphical Linux 6.x guest (#3549)
+# Target: 64 MiB guest RAM, read-only SquashFS virtio-blk rootfs, Xorg (fbdev) + Openbox +
+# mtPaint + Claws Mail (SMTPS 465/443), 9P2000.L host mount (`cache=none`), VirtIO-Net + VirtIO-RNG.
+
+BR2_riscv=y
+BR2_RISCV_64=y
+BR2_riscv_g=y
+BR2_RISCV_ISA_RVC=y
+BR2_RISCV_ABI_LP64D=y
+
+# Linux 6.6 LTS kernel with minimal VirtIO-MMIO + Goldfish RTC + SquashFS + 9P config
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.6.63"
+BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
+BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(BR2_EXTERNAL_TEMEN_RV64_PATH)/linux.config"
+BR2_LINUX_KERNEL_IMAGE=y
+
+# Read-only SquashFS rootfs (mounted on /dev/vda via virtio-blk, shared across forked timelines)
+BR2_TARGET_ROOTFS_SQUASHFS=y
+BR2_TARGET_ROOTFS_SQUASHFS4_ZSTD=y
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_TEMEN_RV64_PATH)/rootfs_overlay"
+
+# Networking + TLS certs (for Claws Mail SMTPS 465/443)
+BR2_PACKAGE_CA_CERTIFICATES=y
+BR2_PACKAGE_OPENSSL=y
+BR2_PACKAGE_GNUTLS=y
+BR2_PACKAGE_IPROUTE2=y
+BR2_PACKAGE_DHCPCD=y
+
+# Graphical stack: Xorg + fbdev + evdev + Openbox + mtPaint + Claws Mail
+BR2_PACKAGE_XORG7=y
+BR2_PACKAGE_XSERVER_XORG_SERVER=y
+BR2_PACKAGE_XDRIVER_XF86_VIDEO_FBDEV=y
+BR2_PACKAGE_XDRIVER_XF86_INPUT_EVDEV=y
+BR2_PACKAGE_XINIT=y
+BR2_PACKAGE_OPENBOX=y
+BR2_PACKAGE_MTPAINT=y
+BR2_PACKAGE_CLAWS_MAIL=y
+BR2_PACKAGE_DEJAVU=y

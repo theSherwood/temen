@@ -1,0 +1,7 @@
+# /etc/fstab for Temen RV64GC graphical Linux guest (#3549)
+proc            /proc           proc    defaults                                                0 0
+sysfs           /sys            sysfs   defaults                                                0 0
+devtmpfs        /dev            devtmpfs defaults                                               0 0
+tmpfs           /tmp            tmpfs   defaults,size=16m                                       0 0
+tmpfs           /run            tmpfs   defaults,size=4m                                        0 0
+host            /mnt/unir       9p      trans=virtio,version=9p2000.L,cache=none,nofail         0 0

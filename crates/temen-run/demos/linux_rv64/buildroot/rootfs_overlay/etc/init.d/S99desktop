@@ -1,0 +1,17 @@
+#!/bin/sh
+# Start Xorg (fbdev + evdev) + Openbox + mtPaint + Claws Mail on boot (#3549).
+case "$1" in
+  start)
+    mkdir -p /mnt/unir /tmp/.X11-unix
+    mount -a 2>/dev/null || true
+    ip link set lo up 2>/dev/null || true
+    ip link set eth0 up 2>/dev/null || true
+    if command -v Xorg >/dev/null 2>&1; then
+      Xorg :0 -nolisten tcp -noreset >/tmp/xorg.log 2>&1 &
+      sleep 1
+      DISPLAY=:0 openbox >/tmp/openbox.log 2>&1 &
+      DISPLAY=:0 mtpaint /mnt/unir/sketch.png >/tmp/mtpaint.log 2>&1 &
+      DISPLAY=:0 claws-mail >/tmp/claws.log 2>&1 &
+    fi
+    ;;
+esac
