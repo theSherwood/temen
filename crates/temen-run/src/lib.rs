@@ -1830,15 +1830,13 @@ impl HostCap {
             }) => runtime_bridge::RuntimeGrant::IfaceNative {
                 shape: Arc::clone(&ops),
                 type_id,
-                inner_handle,
-                handler: None,
+                backend: runtime_bridge::IfaceNativeBackend::Std(inner_handle),
             },
             Some(runtime_bridge::RuntimeGrant::CapHandler { make, .. }) => {
                 runtime_bridge::RuntimeGrant::IfaceNative {
                     shape: Arc::clone(&ops),
                     type_id: inner.type_id,
-                    inner_handle: 0,
-                    handler: Some(make),
+                    backend: runtime_bridge::IfaceNativeBackend::Handler(make),
                 }
             }
             _ => panic!("HostCap::iface_of requires a standard or CapHandler capability"),
@@ -1848,6 +1846,36 @@ impl HostCap {
             op: 0,
             unbound: false,
             runtime_grant: Some(runtime_grant),
+        }
+    }
+
+    /// `#2962` (Universal B): native grouped host-native interface provider paired with a freshly
+    /// minted `<slot>.msg` `SharedRegion` of `msg_size` bytes. At grant time, the wirer mints the
+    /// region, hands it to `make`, registers `<slot>` as a grouped `HostVtable`, and registers
+    /// `<slot>.msg` as a writable `SharedRegion`.
+    pub fn iface_with_msg_region<F>(
+        shape: Vec<(String, temen_ir::FuncType)>,
+        msg_size: u64,
+        make: F,
+    ) -> HostCap
+    where
+        F: Fn(Arc<dyn temen_kernel::SharedBacking>) -> Arc<dyn temen_runtime::CapHandler>
+            + Send
+            + Sync
+            + 'static,
+    {
+        HostCap {
+            type_id: cap_id::GUEST_IMPL_BASE,
+            op: 0,
+            unbound: false,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::IfaceNative {
+                shape: Arc::new(shape),
+                type_id: cap_id::GUEST_IMPL_BASE,
+                backend: runtime_bridge::IfaceNativeBackend::WithMsgRegion {
+                    msg_size,
+                    make: Arc::new(make),
+                },
+            }),
         }
     }
 

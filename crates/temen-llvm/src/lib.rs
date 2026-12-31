@@ -711,6 +711,7 @@ fn translate_impl(
     let needs_powerbox_entry = !imports.is_empty()
         || names_iface
         || uses_blocking
+        || calls_external(m, &defined_names, "__vm_cap_resolve")
         || has_global_ctors
         || need_getenv
         || need_snprintf

@@ -91,9 +91,11 @@ pub fn raise_descriptor_limit() {
 
 static NEXT_POOLED_REGION_ID: AtomicU64 = AtomicU64::new(1u64 << 61);
 
-/// #2306 — allocate an OS shared-memory `SharedRegion` backing charged against the process's
+/// #2306 — allocate an OS shared-memory `RuntimeSharedRegion` charged against the process's
 /// descriptor pool (`Descriptor::take()`), returning `-EMFILE` if the pool is exhausted.
-pub fn new_runtime_shared_region(len: usize) -> Result<Arc<dyn SharedBacking>, i64> {
+pub(crate) fn new_runtime_shared_region_typed(
+    len: usize,
+) -> Result<Arc<temen_runtime::region::RuntimeSharedRegion>, i64> {
     let held = Descriptor::take()?;
     let shm = temen_mem::SharedMem::try_new(len)
         .map_err(|_| ENOMEM)?
@@ -105,4 +107,10 @@ pub fn new_runtime_shared_region(len: usize) -> Result<Arc<dyn SharedBacking>, i
         MemSpaceId(id),
         false,
     ))
+}
+
+/// #2306 — allocate an OS shared-memory `SharedRegion` backing charged against the process's
+/// descriptor pool (`Descriptor::take()`), returning `-EMFILE` if the pool is exhausted.
+pub fn new_runtime_shared_region(len: usize) -> Result<Arc<dyn SharedBacking>, i64> {
+    new_runtime_shared_region_typed(len).map(|r| r as Arc<dyn SharedBacking>)
 }

@@ -39,14 +39,13 @@ fn call_cap(h: &Arc<dyn CapHandler>, op: u32, args: &[i64], mem: Option<&SliceGu
 #[test]
 fn an_exec_whose_output_does_not_fit_is_refused() {
     let (tree, p) = pool(1 << 20);
-    let exec = temen_run::exec::host_exec_cap_handler(&["yes", "echo"]);
+    let region = temen_run::new_runtime_shared_region(64 * 1024).expect("msg region");
+    let exec = temen_run::exec::host_exec_cap_handler(&["yes", "echo"], Arc::clone(&region));
     exec.bind_pool(p).expect("bind pool");
     let run = |argv: &[u8]| {
-        let mut buf = vec![0u8; 64];
-        buf[..argv.len()].copy_from_slice(argv);
-        let mem = SliceGuestMem::from_vec(buf);
-        let args = [0, argv.len() as i64, 0, 0];
-        call_cap(&exec, EXEC_RUN, &args, Some(&mem))
+        region.write_from(0, argv);
+        let args = [0, argv.len() as i64, 0];
+        call_cap(&exec, EXEC_RUN, &args, None)
     };
     assert_eq!(run(b"yes"), ENOMEM, "`yes` writes forever");
     assert_eq!(
@@ -151,25 +150,38 @@ fn a_twins_copy_of_a_seeded_store_is_charged_with_the_fork() {
 fn runtime_enforces_mem_limit_on_host_exec_output() {
     let m = temen_text::parse_module(
         r#"
-memory 16
-data 16384 "exec"
-data 16392 "yes"
-func () -> (i64) {
+memory 18
+data 16384 "exec.msg"
+data 16416 "yes"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface { run: 0 }
+import 0 interface "exec" 1
+func 0 () -> (i64) {
 block 0 () {
-  vep = i64.const 16384
-  vel = i64.const 4
-  vh = self.resolve vep vel
-  vap = i64.const 16392
-  val = i64.const 3
+  vmp = i64.const 16384
+  vml = i64.const 8
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
   vz = i64.const 0
-  vr = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vz, vrlen, vprot)
+  vsrc = i64.const 16416
+  val = i64.const 3
+  mem.copy vbase vsrc val
+  vr = call.import 0.run (vz, val, vz)
   return vr
   }
 }
+export 0 func "_start" 0
 "#,
     )
     .expect("parse");
-    let inst = temen_run::instantiate(m).expect("instantiate");
+    let inst = temen_run::instantiate_with_imports(
+        m,
+        temen_run::Imports::new().provide("exec", temen_run::exec::host_exec(&["yes"])),
+    )
+    .expect("instantiate");
     let cfg = temen_run::RunConfig {
         limits: temen_run::Limits {
             mem: Some(1 << 20),
@@ -179,11 +191,7 @@ block 0 () {
     };
     for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let r = inst
-            .run_with_caps(
-                backend,
-                &cfg,
-                &[("exec", temen_run::exec::host_exec(&["yes"]))],
-            )
+            .run(backend, &cfg)
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(
             r.outcome,

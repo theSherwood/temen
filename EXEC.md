@@ -7,50 +7,68 @@ Design record for the subprocess capability (first consumer: **jacl**,
 
 ## The one-interface decision
 
-A guest imports **one** interface, `"exec"`, resolved by name
-(`__vm_cap_resolve("exec")` + `__vm_host_call`, exactly like `"fs"`).
-*What runs* is the wirer's choice, invisible to the guest — the
+A guest imports **one** grouped interface, `"exec"`, bound by op name
+(`run`, `read_out`, `read_err`, `status`, `close`), paired with a companion
+`SharedRegion` granted under **`<slot>.msg`** (e.g. `"exec.msg"`, default size
+64 KiB). *What runs* is the wirer's choice, invisible to the guest — the
 interposition-invisibility property the import model already guarantees:
 
 | backend | what a spawn is | status |
 |---|---|---|
-| `host_exec(allowlist)` | a real host OS process, attenuated by an explicit program allowlist (the capability *is* the list, as `host_fs`'s *is* the root) | **BUILT 2026-07-22** (`temen-run/src/exec.rs`) |
-| `scripted_exec(table)` | no process at all: a `(argv-prefix → {stdout, stderr, exit})` table — the `mem_fs` analog; what differential tests and wasm/browser embedders grant | **BUILT 2026-07-22** (wasm-safe `temen-exec` crate) |
-| `domain_exec` | a **child temen domain** (host-served: the embedder implements the same ops over the Instantiator machinery it already has) | **BUILT 2026-07-23** (`temen-run/src/exec.rs`) |
-| guest-served | a parent domain serves its child's `"exec"` with **its own code** — the none-the-wiser nested shell | **BUILT** (#744): a detached spawn's live self-serve grant (`GRANT_SERVE_LIVE_TAG`), served natively by the tree-walker, the Cranelift JIT, the cooperative bytecode driver (`drive`, and the browser's `CoopRun`, whose tier-up regions end before a spawn, `svc.wait` or live call) and the native parallel driver (`drive_threads`, on the pump's rules since #1414 3e); the debug driver declines it until #1414 gives it the cooperative pump. A granted module a child runs is admitted by the same rule as the run's own program, so a child image, which keeps its program's serve loop and spawns, runs where its program does (#2284) |
+| `host_exec(allowlist)` | a real host OS process, attenuated by an explicit program allowlist (the capability *is* the list, as `host_fs`'s *is* the root) | **BUILT 2026-07-22; Universal B 2026-12-31 (`#2962`)** (`temen-run/src/exec.rs`) |
+| `scripted_exec(table)` | no process at all: a `(argv-prefix → {stdout, stderr, exit})` table — the `mem_fs` analog; what differential tests and wasm/browser embedders grant | **BUILT 2026-07-22; Universal B 2026-12-31 (`#2962`)** (wasm-safe `temen-exec` crate) |
+| `domain_exec` | a **child temen domain** (host-served: the embedder implements the same ops over the Instantiator machinery it already has) | **BUILT 2026-07-23; Universal B 2026-12-31 (`#2962`)** (`temen-run/src/exec.rs`) |
+| guest-served | a parent domain serves its child's `"exec"` with **its own code** — the none-the-wiser nested shell | **BUILT** (`#744` / `#2961` / `#2962`): a detached spawn's live self-serve grant (`GRANT_SERVE_LIVE_TAG`) plus a companion `<slot>.msg` `SharedRegion`, served natively across `Engine::Bytecode` (Cooperative & Parallel) and `Engine::Cranelift`. Pinned end to end by `crates/temen-llvm/tests/exec_region.rs`: one clang-built client runs `echo` and `cat` unchanged against both `host_exec` and a guest servicer. |
 
 This is how "a shell that manages real host processes" and "the same
 shell nested, its parent handling process-like domains, none the wiser"
 are the *same program*: the shell's manifest names `"exec"`; the wirer
 decides. A shell that *knowingly* wants both at once is not
 none-the-wiser — that is a visible, honest choice: two imports (e.g.
-`exec.host`, `exec.domain` — dotted names are convention), each wired,
-shared, or denied (fail-closed; the guest's fallback runs) by the parent.
+`exec.host`, `exec.domain` — dotted names are convention), each with its own
+`<slot>.msg` (`exec.host.msg`, `exec.domain.msg`), each wired, shared, or
+denied (fail-closed; the guest's fallback runs) by the parent.
 Interposition invisibility is per-slot; the manifest is the requirement
 statement.
 
-Un-granted, `__vm_cap_resolve("exec")` stays negative and the guest's
+Un-granted, `self.resolve("exec")` stays negative and the guest's
 fallback runs (jacl: a catchable error value) — a subprocess is pure
 authority; without a grant the honest behavior is an error, not
 emulation.
 
-## Op protocol (v1 — blocking one-shot)
+## Op protocol (v1 — Universal B, blocking one-shot, `#2962`)
 
-Ops on the granted handle; errors are negative errno-style returns,
-never traps (§3e D42). `argv` is NUL-separated bytes.
+Grouped interface bound by op name (`temen_exec::EXEC_IFACE_DESC`); errors are
+negative errno-style returns, never traps (§3e D42, Invariant 5). Bulk payloads
+ride the companion `<slot>.msg` `SharedRegion` — never guest window pointers —
+so host and guest servicers share the exact same ABI.
 
 ```
-run(argv_ptr, argv_len, stdin_ptr, stdin_len) -> job | -errno
-read_out(job, buf_ptr, buf_cap)               -> n | 0 = EOF | -errno
-read_err(job, buf_ptr, buf_cap)               -> n | 0 = EOF | -errno
-status(job)                                   -> exit code | -errno
-close(job)                                    -> 0 | -errno
+exec {
+    run:      (off: i64, argv_len: i64, stdin_len: i64) -> (i64);  // job | -errno
+    read_out: (job: i64, off: i64, cap: i64)            -> (i64);  // n | 0 = EOF | -errno
+    read_err: (job: i64, off: i64, cap: i64)            -> (i64);  // n | 0 = EOF | -errno
+    status:   (job: i64)                                -> (i64);  // exit code | -errno
+    close:    (job: i64)                                -> (i64);  // 0 | -errno
+}
 ```
 
+- **Message region (`<slot>.msg`)**: granted alongside `<slot>` by the wirer
+  (host grants mint a 64 KiB `SharedRegion` automatically via
+  `HostCap::iface_with_msg_region`; a guest wirer mints and grants its own).
+  In `run(off, argv_len, stdin_len)`, `argv` (NUL-separated UTF-8 tokens,
+  `argv[0]` the program) sits at `[off, off + argv_len)` and `stdin` sits
+  immediately after at `[off + argv_len, off + argv_len + stdin_len)`.
+  - `argv_len + stdin_len > region.len()` → `-E2BIG`.
+  - `off + argv_len + stdin_len > region.len()` → `-EFAULT`.
+  - Negative offset/length or empty/invalid-UTF-8 `argv` → `-EINVAL`.
+- **Copy-once rule**: every servicer (host and guest alike) copies
+  `[off, off + argv_len + stdin_len)` out of `<slot>.msg` **once** before
+  parsing, so concurrent caller writes to shared memory cannot race validation.
 - **v1 `run` is synchronous-to-completion**: the process runs with the
   given stdin, its output captured; `read_out`/`read_err` then drain the
-  captured bytes in chunks; `status` reports the exit code. Blocking
-  one-shot is what shell-out needs (the ask, verbatim); pipelines,
+  captured bytes into `<slot>.msg` in chunks; `status` reports the exit code.
+  Blocking one-shot is what shell-out needs (the ask, verbatim); pipelines,
   incremental stdin, and signals extend this surface later without
   breaking it.
 - **Streaming is reserved, not promised**: the contract permits a future
@@ -58,7 +76,7 @@ close(job)                                    -> 0 | -errno
   which point `status` may block). v1 callers that only read after
   `status` are forward-compatible with that; do not write guests that
   *depend* on reads being complete-at-run-return.
-- **A program outside the allowlist is a refused op** (negative return),
+- **A program outside the allowlist is a refused op** (`-EPERM`),
   not a trap — probeable, like every authority miss. An **empty
   allowlist means "any"** and is a choice the embedder must spell out.
 
@@ -95,13 +113,13 @@ belongs in a **separate OS process** — which is exactly what
 `attest` + attenuated grants) cover trusted and limited-trust code;
 tiers 0/1 are never a Spectre boundary (§1a).
 
-## Acceptance (from the ask)
+## Acceptance (from the ask + `#2962`)
 
-A guest that resolves `"exec"` and runs `echo hi` sees `hi\n` + exit 0
-under `host_exec(["echo"])`, byte-identical under a `scripted_exec`
-seeded with the same entry, **interp == jit** on both; un-granted,
-resolve stays negative and the fallback runs; an allowlist miss is a
-negative return, not a trap.
+A guest that imports `"exec"` and maps `"exec.msg"` runs `echo hi` and sees
+`hi\n` + exit 0 under `host_exec(["echo"])`, byte-identical under
+`scripted_exec`, `domain_exec`, and a guest servicer, **bytecode == jit ==
+parallel**; un-granted, resolve stays negative and the fallback runs; an
+allowlist miss is a negative return (`-EPERM`), never a trap.
 
 ## Implementation shape (the temen-fs mold, exactly)
 

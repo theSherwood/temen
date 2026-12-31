@@ -1,0 +1,468 @@
+//! `#2962` (Universal B, slice 1) — **interposition invisibility end to end for `exec`.**
+//!
+//! One clang-built C client binary imports the grouped `"exec"` interface (`EXEC_IFACE_DESC`:
+//! `run`, `read_out`, `read_err`, `status`, `close` bound by op name) and maps the companion
+//! `"exec.msg"` `SharedRegion`. It runs `echo hi`, `cat` with stdin `"yo"`, a disallowed command
+//! (`-EPERM`), and an oversized payload (`-E2BIG`), verifying every byte, EOF, status, and errno.
+//!
+//! That **exact same compiled `Module`** runs unchanged under:
+//! 1. **Real `host_exec(&["echo", "cat"])`** re-granted by a passthrough parent to the child,
+//! 2. **A clang-built guest servicer** that mints its own `"exec.msg"` `SharedRegion`, serves
+//!    `"exec"` via `TEMEN_SERVE_GRANT(exec)` (copying the input range out of shared memory once
+//!    before parsing, per `#2962`'s copy-once rule), and answers every call in its `__vm_svc_wait`
+//!    loop, and
+//! 3. **Direct root execution** against `host_exec` and `scripted_exec` via `Imports::provide`.
+//!
+//! Every case runs across `Backend::Bytecode`, `Backend::Jit`, and `Parallel`, plus a negative
+//! mutation check dropping `"cat"` from the `host_exec` allowlist to verify the client genuinely
+//! exercises and checks every command.
+
+#![cfg(target_os = "linux")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use temen_run::exec::{host_exec, scripted_exec, ScriptedEntry, EXEC_IFACE_DESC};
+use temen_run::{Backend, HostCap, Imports, Outcome, RunConfig, Value};
+
+const SUCCESS_CODE: i32 = 0x1337;
+
+const C_PRELUDE: &str = r#"
+#define TEMEN_INTERFACE(name, ops) const char __temen_iface__##name[] = ops
+#define TEMEN_OP(iface, op) __temen_op__##iface##__##op
+#define TEMEN_SERVE_GRANT(name) __vm_serve_grant(__temen_iface__##name)
+long __vm_svc_wait(void);
+int __vm_serve_grant(const char *descriptor);
+int __vm_cap_resolve(const char *name, long len);
+long __vm_instantiate_rec(int inst, long rec);
+long __vm_join(int inst, long child, long *status);
+long __vm_region_create(long len);
+long __vm_region_map(int r, long win_off, long region_off, long len, int prot);
+long __vm_region_page_size(int r);
+"#;
+
+/// The ONE client binary: speaks the Universal B grouped `exec` interface + `"exec.msg"`.
+/// Never knows whether `"exec"` is backed by `host_exec`, `scripted_exec`, or a guest servicer.
+fn c_client() -> String {
+    format!(
+        r#"{C_PRELUDE}
+TEMEN_INTERFACE(exec, "{EXEC_IFACE_DESC}");
+long TEMEN_OP(exec, run)(long off, long argv_len, long stdin_len);
+long TEMEN_OP(exec, read_out)(long job, long off, long cap);
+long TEMEN_OP(exec, read_err)(long job, long off, long cap);
+long TEMEN_OP(exec, status)(long job);
+long TEMEN_OP(exec, close)(long job);
+
+static char region_buf[1 << 17]; /* 128 KiB so a 64 KiB-aligned 64 KiB slice always fits */
+
+static char *map_msg_region(void) {{
+  int h = __vm_cap_resolve("exec.msg", 8);
+  if (h < 0) return (char *)0;
+  long base = ((long)region_buf + 65535L) & ~65535L;
+  if (__vm_region_map(h, base, 0, 65536, 3) < 0) return (char *)0;
+  return (char *)base;
+}}
+
+int main(void) {{
+  char *msg = map_msg_region();
+  if (!msg) return -1;
+
+  /* 1. echo hi -> "hi\n", exit 0 */
+  const char echo_argv[7] = {{ 'e','c','h','o',0,'h','i' }};
+  for (int i = 0; i < 7; i++) msg[i] = echo_argv[i];
+  long j1 = TEMEN_OP(exec, run)(0, 7, 0);
+  if (j1 < 0) return -10;
+  long n1 = TEMEN_OP(exec, read_out)(j1, 64, 32);
+  if (n1 != 3) return -11;
+  if (msg[64] != 'h' || msg[65] != 'i' || msg[66] != '\n') return -12;
+  if (TEMEN_OP(exec, read_out)(j1, 64, 32) != 0) return -13;
+  if (TEMEN_OP(exec, status)(j1) != 0) return -14;
+  if (TEMEN_OP(exec, close)(j1) != 0) return -15;
+
+  /* 2. cat <<< "yo" -> "yo", exit 0 (argv at [16, 19), stdin at [19, 21)) */
+  msg[16] = 'c'; msg[17] = 'a'; msg[18] = 't';
+  msg[19] = 'y'; msg[20] = 'o';
+  long j2 = TEMEN_OP(exec, run)(16, 3, 2);
+  if (j2 < 0) return -20;
+  long n2 = TEMEN_OP(exec, read_out)(j2, 128, 32);
+  if (n2 != 2) return -21;
+  if (msg[128] != 'y' || msg[129] != 'o') return -22;
+  if (TEMEN_OP(exec, read_out)(j2, 128, 32) != 0) return -23;
+  if (TEMEN_OP(exec, status)(j2) != 0) return -24;
+  if (TEMEN_OP(exec, close)(j2) != 0) return -25;
+
+  /* 3. Disallowed command -> -EPERM (-1), never a trap */
+  msg[0] = 'n'; msg[1] = 'o'; msg[2] = 'p'; msg[3] = 'e';
+  long j3 = TEMEN_OP(exec, run)(0, 4, 0);
+  if (j3 != -1) return -30;
+
+  /* 4. Oversized payload (> 64 KiB region) -> -E2BIG (-7) */
+  long j4 = TEMEN_OP(exec, run)(0, 4, 65536);
+  if (j4 != -7) return -40;
+
+  return {SUCCESS_CODE};
+}}
+"#
+    )
+}
+
+/// Passthrough parent: resolves `"exec"` and `"exec.msg"` granted by the host (`host_exec`),
+/// re-grants both to the child `c_client`, and returns the child's exit code.
+fn c_passthrough_parent() -> String {
+    format!(
+        r#"{C_PRELUDE}
+static unsigned rec[16] __attribute__((aligned(8)));
+static unsigned grants[8];
+
+int main(void) {{
+  int inst = __vm_cap_resolve("vm", 2);
+  int budget = __vm_cap_resolve("budget", 6);
+  int child = __vm_cap_resolve("child", 5);
+  int ex = __vm_cap_resolve("exec", 4);
+  int msg = __vm_cap_resolve("exec.msg", 8);
+  if (inst < 0 || budget < 0 || child < 0 || ex < 0 || msg < 0) return -1;
+
+  grants[0] = (unsigned)(long)"exec";
+  grants[1] = 4;
+  grants[2] = (unsigned)ex;
+  grants[3] = 0;
+
+  grants[4] = (unsigned)(long)"exec.msg";
+  grants[5] = 8;
+  grants[6] = (unsigned)msg;
+  grants[7] = 0;
+
+  unsigned words[16] = {{
+    0, ~0u, (unsigned)child, (unsigned)budget, (unsigned)(long)grants, 0, 2, 0,
+    0, 0, 0, 0, ~0u, 0, 0, 0
+  }};
+  for (int i = 0; i < 16; i++) rec[i] = words[i];
+  long h = __vm_instantiate_rec(inst, (long)rec);
+  if (h < 0) return (int)h;
+  long st = 0;
+  long r = __vm_join(inst, h, &st);
+  if (st != 0) return (int)(-1000 - st);
+  return (int)r;
+}}
+"#
+    )
+}
+
+/// Guest servicer parent: mints its own 64 KiB `"exec.msg"` `SharedRegion`, serves `"exec"` with
+/// its own C handlers (`TEMEN_SERVE_GRANT(exec)`), and follows `#2962`'s copy-once rule before
+/// parsing argv/stdin. Runs the exact same `c_client` binary as `c_passthrough_parent`.
+fn c_guest_servicer_parent() -> String {
+    format!(
+        r#"{C_PRELUDE}
+TEMEN_INTERFACE(exec, "{EXEC_IFACE_DESC}");
+
+static char region_buf[1 << 17];
+static volatile char *msg_base;
+
+struct job {{
+  int live;
+  char out[256];
+  long out_len;
+  long out_pos;
+  long exit_code;
+}};
+
+static struct job jobs[4];
+static char local_copy[512];
+
+static int eq_bytes(const char *a, long alen, const char *b, long blen) {{
+  if (alen != blen) return 0;
+  for (long i = 0; i < alen; i++) {{
+    if (a[i] != b[i]) return 0;
+  }}
+  return 1;
+}}
+
+long TEMEN_OP(exec, run)(long off, long argv_len, long stdin_len) {{
+  if (off < 0 || argv_len <= 0 || stdin_len < 0) return -22; /* -EINVAL */
+  long total = argv_len + stdin_len;
+  if (total < 0 || total > 65536) return -7;                 /* -E2BIG */
+  if (off + total > 65536) return -14;                       /* -EFAULT */
+  if (total > (long)sizeof(local_copy)) return -12;          /* -ENOMEM */
+
+  /* Copy-once rule (#2962): snapshot [off, off + total) into private memory before parsing. */
+  for (long i = 0; i < total; i++) {{
+    local_copy[i] = msg_base[off + i];
+  }}
+
+  /* Split first token (argv[0]) and optional second token (argv[1]). */
+  long a0_end = 0;
+  while (a0_end < argv_len && local_copy[a0_end] != 0) a0_end++;
+  if (a0_end == 0) return -22;
+
+  int slot = -1;
+  for (int i = 0; i < 4; i++) {{
+    if (!jobs[i].live) {{ slot = i; break; }}
+  }}
+  if (slot < 0) return -12;
+
+  if (eq_bytes(local_copy, a0_end, "echo", 4)) {{
+    long pos = 0;
+    long a1 = a0_end + 1;
+    while (a1 < argv_len && local_copy[a1] == 0) a1++;
+    long a1_end = a1;
+    while (a1_end < argv_len && local_copy[a1_end] != 0) a1_end++;
+    for (long i = a1; i < a1_end && pos < 255; i++) {{
+      jobs[slot].out[pos++] = local_copy[i];
+    }}
+    jobs[slot].out[pos++] = '\n';
+    jobs[slot].out_len = pos;
+    jobs[slot].out_pos = 0;
+    jobs[slot].exit_code = 0;
+    jobs[slot].live = 1;
+    return slot;
+  }}
+
+  if (eq_bytes(local_copy, a0_end, "cat", 3)) {{
+    long pos = 0;
+    for (long i = 0; i < stdin_len && pos < 256; i++) {{
+      jobs[slot].out[pos++] = local_copy[argv_len + i];
+    }}
+    jobs[slot].out_len = pos;
+    jobs[slot].out_pos = 0;
+    jobs[slot].exit_code = 0;
+    jobs[slot].live = 1;
+    return slot;
+  }}
+
+  return -1; /* -EPERM */
+}}
+
+long TEMEN_OP(exec, read_out)(long j, long off, long cap) {{
+  if (j < 0 || j >= 4 || !jobs[j].live) return -9; /* -EBADF */
+  if (off < 0 || cap < 0) return -22;
+  if (off > 65536) return -14;
+  long rem = jobs[j].out_len - jobs[j].out_pos;
+  long n = rem < cap ? rem : cap;
+  if (n == 0) return 0;
+  if (off + n > 65536) return -14;
+  for (long i = 0; i < n; i++) {{
+    msg_base[off + i] = jobs[j].out[jobs[j].out_pos + i];
+  }}
+  jobs[j].out_pos += n;
+  return n;
+}}
+
+long TEMEN_OP(exec, read_err)(long j, long off, long cap) {{
+  if (j < 0 || j >= 4 || !jobs[j].live) return -9;
+  if (off < 0 || cap < 0) return -22;
+  return 0;
+}}
+
+long TEMEN_OP(exec, status)(long j) {{
+  if (j < 0 || j >= 4 || !jobs[j].live) return -9;
+  return jobs[j].exit_code;
+}}
+
+long TEMEN_OP(exec, close)(long j) {{
+  if (j < 0 || j >= 4 || !jobs[j].live) return -9;
+  jobs[j].live = 0;
+  return 0;
+}}
+
+static unsigned rec[16] __attribute__((aligned(8)));
+static unsigned grants[8];
+
+int main(void) {{
+  int inst = __vm_cap_resolve("vm", 2);
+  int budget = __vm_cap_resolve("budget", 6);
+  int child = __vm_cap_resolve("child", 5);
+  int msg = (int)__vm_region_create(65536);
+  if (inst < 0 || budget < 0 || child < 0 || msg < 0) return -1;
+
+  long base = ((long)region_buf + 65535L) & ~65535L;
+  if (__vm_region_map(msg, base, 0, 65536, 3) < 0) return -2;
+  msg_base = (volatile char *)base;
+
+  grants[0] = (unsigned)(long)"exec";
+  grants[1] = 4;
+  grants[2] = (unsigned)TEMEN_SERVE_GRANT(exec);
+  grants[3] = 0;
+
+  grants[4] = (unsigned)(long)"exec.msg";
+  grants[5] = 8;
+  grants[6] = (unsigned)msg;
+  grants[7] = 0;
+
+  unsigned words[16] = {{
+    0, ~0u, (unsigned)child, (unsigned)budget, (unsigned)(long)grants, 0, 2, 0,
+    0, 0, 0, 0, ~0u, 0, 0, 0
+  }};
+  for (int i = 0; i < 16; i++) rec[i] = words[i];
+  long h = __vm_instantiate_rec(inst, (long)rec);
+  if (h < 0) return (int)h;
+
+  while (__vm_svc_wait() > 0) {{}}
+
+  long st = 0;
+  long r = __vm_join(inst, h, &st);
+  if (st != 0) return (int)(-1000 - st);
+  return (int)r;
+}}
+"#
+    )
+}
+
+fn work_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("exec_region_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&d).expect("work dir");
+    d
+}
+
+fn clang_ll(dir: &Path, name: &str, src: &str) -> Option<PathBuf> {
+    let c = dir.join(format!("{name}.c"));
+    let ll = dir.join(format!("{name}.ll"));
+    std::fs::write(&c, src).expect("write C source");
+    let ok = Command::new("clang")
+        .args(["-O2", "-emit-llvm", "-S"])
+        .arg(&c)
+        .arg("-o")
+        .arg(&ll)
+        .status()
+        .is_ok_and(|s| s.success());
+    ok.then_some(ll)
+}
+
+fn translate(ll: &Path, child_entry: bool) -> temen_ir::Module {
+    let opts = temen_llvm::TranslateOptions {
+        child_entry,
+        ..Default::default()
+    };
+    let t = temen_llvm::translate_ll_path_with_options(ll, opts).expect("translate");
+    temen_verify::verify_module(&t.module).expect("verify");
+    t.module
+}
+
+const DRIVERS: [Option<Backend>; 3] = [Some(Backend::Bytecode), Some(Backend::Jit), None];
+
+fn run_parent(
+    parent: &temen_ir::Module,
+    child: &Arc<temen_ir::Module>,
+    extra: &[(&str, HostCap)],
+    backend: Option<Backend>,
+) -> Result<i32, String> {
+    let inst = temen_run::instantiate(parent.clone()).map_err(|e| e.to_string())?;
+    let mut caps: Vec<(&str, HostCap)> = vec![
+        ("vm", HostCap::instantiator()),
+        ("budget", HostCap::detached_budget(64 << 20)),
+        ("child", HostCap::module(Arc::clone(child))),
+    ];
+    caps.extend(extra.iter().cloned());
+    let cfg = RunConfig::default();
+    let r = match backend {
+        Some(b) => inst.run_with_caps(b, &cfg, &caps),
+        None => inst.run_with_caps_parallel(&cfg, &caps),
+    }
+    .map_err(|e| e.to_string())?;
+    match r.outcome {
+        Outcome::Returned(v) => match v[..] {
+            [Value::I32(x)] => Ok(x),
+            _ => Err(format!("result {v:?}")),
+        },
+        o => Err(format!("outcome {o:?}, notes {:?}", r.notes)),
+    }
+}
+
+/// One clang-compiled client runs unchanged against BOTH real `host_exec` (re-granted to child)
+/// and a clang-compiled guest servicer across Bytecode, Cranelift JIT, and Parallel, plus direct
+/// root execution and a negative allowlist-mutation check.
+#[test]
+fn one_clang_client_runs_unchanged_against_host_exec_and_guest_servicer() {
+    let dir = work_dir("interpose");
+    let Some(client_ll) = clang_ll(&dir, "client", &c_client()) else {
+        return; // clang unavailable
+    };
+    let pass_ll = clang_ll(&dir, "pass", &c_passthrough_parent()).expect("clang pass");
+    let serve_ll = clang_ll(&dir, "serve", &c_guest_servicer_parent()).expect("clang serve");
+
+    let client_child = Arc::new(translate(&client_ll, true));
+    let pass_parent = translate(&pass_ll, false);
+    let serve_parent = translate(&serve_ll, false);
+
+    assert!(
+        client_child
+            .imports
+            .iter()
+            .any(|i| i.name == "exec" && matches!(i.shape, temen_ir::ImportShape::Interface(_))),
+        "client imports `exec` as a single grouped interface slot"
+    );
+    assert_eq!(serve_parent.impl_exports.len(), 1);
+    assert_eq!(serve_parent.impl_exports[0].name, "exec");
+
+    // 1. Real `host_exec(&["echo", "cat"])` re-granted through passthrough parent -> child.
+    for drv in DRIVERS {
+        let got = run_parent(
+            &pass_parent,
+            &client_child,
+            &[("exec", host_exec(&["echo", "cat"]))],
+            drv,
+        );
+        assert_eq!(
+            got,
+            Ok(SUCCESS_CODE),
+            "host_exec re-granted to child on {drv:?}"
+        );
+    }
+
+    // 2. Guest servicer serving the exact same `client_child` binary unchanged.
+    for drv in DRIVERS {
+        let got = run_parent(&serve_parent, &client_child, &[], drv);
+        assert_eq!(got, Ok(SUCCESS_CODE), "guest servicer on {drv:?}");
+    }
+
+    // 3. Negative mutation check: drop "cat" from the allowlist; client must detect -EPERM (-20).
+    let denied = run_parent(
+        &pass_parent,
+        &client_child,
+        &[("exec", host_exec(&["echo"]))],
+        Some(Backend::Bytecode),
+    );
+    assert_eq!(
+        denied,
+        Ok(-20),
+        "dropping `cat` from host_exec allowlist must make the client observe -EPERM at step 2"
+    );
+
+    // 4. Direct root execution via `Imports::provide("exec", ...)` against host_exec & scripted_exec.
+    let client_root = translate(&client_ll, false);
+    let table = vec![
+        ScriptedEntry {
+            argv_prefix: vec!["echo".into(), "hi".into()],
+            stdout: b"hi\n".to_vec(),
+            stderr: Vec::new(),
+            exit: 0,
+        },
+        ScriptedEntry {
+            argv_prefix: vec!["cat".into()],
+            stdout: b"yo".to_vec(),
+            stderr: Vec::new(),
+            exit: 0,
+        },
+    ];
+    for (label, cap) in [
+        ("host_exec", host_exec(&["echo", "cat"])),
+        ("scripted_exec", scripted_exec(table)),
+    ] {
+        let inst = temen_run::instantiate_with_imports(
+            client_root.clone(),
+            Imports::new().provide("exec", cap),
+        )
+        .expect("instantiate root client");
+        for backend in [Backend::Bytecode, Backend::Jit] {
+            let r = inst
+                .run(backend, &RunConfig::default())
+                .unwrap_or_else(|e| panic!("{label} root on {backend:?}: {e}"));
+            assert_eq!(
+                r.outcome,
+                Outcome::Returned(vec![Value::I32(SUCCESS_CODE)]),
+                "{label} direct root on {backend:?}"
+            );
+        }
+    }
+}

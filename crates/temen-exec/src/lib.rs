@@ -1,38 +1,46 @@
 //! **Deterministic `exec` capability backend + the shared exec-cap wire protocol.**
 //!
-//! This crate holds the wasm-safe half of the subprocess capability (EXEC.md): the op-code /
-//! argv / errno protocol every backend speaks, and the deterministic **scripted** backend
-//! (`scripted_exec_cap_handler`) — a `(argv-prefix → {stdout, stderr, exit})` table, no processes
-//! at all. It depends only on `temen-kernel` / `temen-runtime` (`CapHandler` / `GuestMem`), so it
-//! builds for **wasm**. `temen-run` keeps the real subprocess `host_exec` backend
-//! (`crates/temen-run/src/exec.rs`) and wraps these handlers in its `HostCap`; it re-exports this
-//! crate so `temen_run::exec::*` is one surface.
+//! This crate holds the wasm-safe half of the subprocess capability (EXEC.md, `#2962`): the grouped
+//! interface shape (`EXEC_IFACE_DESC` / [`exec_iface_ops`]), the region-backed wire protocol, the
+//! shared [`ExecCapHandler`] dispatcher, and the deterministic **scripted** backend
+//! ([`scripted_exec_cap_handler`]) — a `(argv-prefix → {stdout, stderr, exit})` table, no processes
+//! at all. It depends only on `temen-ir`, `temen-kernel`, and `temen-runtime`, so it builds for
+//! **wasm**. `temen-run` keeps the real subprocess `host_exec` and child-domain `domain_exec`
+//! backends (`crates/temen-run/src/exec.rs`) and wraps these handlers in its `HostCap`; it
+//! re-exports this crate so `temen_run::exec::*` is one surface.
 //!
-//! One interface, wirer-chosen backend (EXEC.md): a guest resolves `"exec"` by name and cannot
-//! tell which backend serves it — the interposition-invisibility property the capability model
-//! guarantees. v1 is **blocking one-shot**: `run` executes to completion with the given stdin;
-//! `read_out`/`read_err` drain the captured output in chunks; `status` reports the exit code.
-//! The contract *reserves* streaming (a future backend may yield output before exit) — guests
-//! must not depend on output being complete before `status` returns 0-EOF reads.
+//! ## Universal B protocol (`#2962`)
+//!
+//! `exec` is a **grouped interface** bound by op name (`run`, `read_out`, `read_err`, `status`,
+//! `close`). Bulk payloads (`argv`, `stdin`, captured `stdout`/`stderr`) ride a companion
+//! `SharedRegion` granted alongside the interface under **`<slot>.msg`** (e.g. `"exec.msg"`,
+//! default size [`EXEC_MSG_SIZE`]). Every op takes offsets into that message region instead of
+//! guest window pointers, so a guest client speaks the exact same ABI whether `<slot>` is served
+//! by `host_exec`, `scripted_exec`, `domain_exec`, or a guest domain. Every servicer copies the
+//! input range out of the region **once** before parsing so concurrent caller writes cannot cause
+//! TOCTOU bugs.
 
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
 use temen_ir::errno::*;
+use temen_ir::{FuncType, ValType};
 use temen_kernel::{
-    CapOutcome, CapPool, ContextId, DomainId, GuestMem, HostBuffer, HostCharge, TABLE_ENTRY,
+    CapOutcome, CapPool, ContextId, DomainId, GuestMem, HostBuffer, HostCharge, SharedBacking,
+    TABLE_ENTRY,
 };
 use temen_runtime::CapHandler;
 
-/// `run(argv_ptr, argv_len, stdin_ptr, stdin_len) -> job | -errno` — spawn with `argv`
-/// (NUL-separated bytes, `argv[0]` the program) and `stdin` fed to it; v1 runs the job to
+/// `run(off, argv_len, stdin_len) -> job | -errno` — spawn with `argv` at `[off, off + argv_len)`
+/// (NUL-separated UTF-8 bytes, `argv[0]` the program) and `stdin` immediately after at
+/// `[off + argv_len, off + argv_len + stdin_len)` inside `<slot>.msg`. v1 runs the job to
 /// completion before returning. A program the capability does not permit (allowlist miss /
-/// no table entry) is `-EPERM` — a refused op, never a trap.
+/// no table entry) is `-EPERM`; a payload larger than `<slot>.msg` is `-E2BIG`.
 pub const EXEC_RUN: u32 = 0;
-/// `read_out(job, buf_ptr, buf_cap) -> n | 0 = EOF | -errno` — copy the next chunk of the
-/// job's stdout into the guest buffer.
+/// `read_out(job, off, cap) -> n | 0 = EOF | -errno` — copy up to `cap` bytes of the job's stdout
+/// into `<slot>.msg` starting at `off`.
 pub const EXEC_READ_OUT: u32 = 1;
-/// `read_err(job, buf_ptr, buf_cap) -> n | 0 = EOF | -errno` — same for stderr.
+/// `read_err(job, off, cap) -> n | 0 = EOF | -errno` — same for stderr.
 pub const EXEC_READ_ERR: u32 = 2;
 /// `status(job) -> exit code | -errno` — the job's exit code (POSIX-shell collapse on the
 /// host backend: 0-255, signal death as 128+signo; verbatim on scripted/domain backends).
@@ -40,19 +48,46 @@ pub const EXEC_STATUS: u32 = 3;
 /// `close(job) -> 0 | -errno` — release the job handle.
 pub const EXEC_CLOSE: u32 = 4;
 
-fn read_slice(mem: &dyn GuestMem, ptr: u64, len: u64) -> Option<Vec<u8>> {
-    mem.read_vec(ptr, len).ok()
+/// Default byte length of the companion `<slot>.msg` `SharedRegion` minted for a host `exec`
+/// grant (64 KiB: page-aligned across 4 KiB, 16 KiB, and 64 KiB host page sizes).
+pub const EXEC_MSG_SIZE: u64 = 64 * 1024;
+
+/// Interface descriptor for LLVM/C/Rust guests (`TEMEN_INTERFACE(exec, EXEC_IFACE_DESC)`).
+pub const EXEC_IFACE_DESC: &str = "exec { \
+    run: (i64, i64, i64) -> (i64); \
+    read_out: (i64, i64, i64) -> (i64); \
+    read_err: (i64, i64, i64) -> (i64); \
+    status: (i64) -> (i64); \
+    close: (i64) -> (i64) \
+}";
+
+/// Structural `(op_name, FuncType)` list for the `exec` grouped interface in canonical op-index
+/// order (`EXEC_RUN`..=`EXEC_CLOSE`).
+pub fn exec_iface_ops() -> Vec<(String, FuncType)> {
+    let i3_1 = FuncType {
+        params: vec![ValType::I64, ValType::I64, ValType::I64],
+        results: vec![ValType::I64],
+    };
+    let i1_1 = FuncType {
+        params: vec![ValType::I64],
+        results: vec![ValType::I64],
+    };
+    vec![
+        ("run".into(), i3_1.clone()),
+        ("read_out".into(), i3_1.clone()),
+        ("read_err".into(), i3_1),
+        ("status".into(), i1_1.clone()),
+        ("close".into(), i1_1),
+    ]
 }
 
-/// Parse the wire `argv`: NUL-separated byte strings, no trailing NUL required, each a
-/// non-empty UTF-8 token. `argv[0]` is the program. Empty argv or a non-UTF-8 token is
-/// `-EINVAL`; an unreadable buffer is `-EFAULT`.
-pub fn read_argv(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Vec<String>, i64> {
-    let mem = mem.ok_or(EFAULT)?;
-    if !(1..=65536).contains(&len) || ptr < 0 {
+/// Parse the wire `argv` from an already-copied byte slice: NUL-separated byte strings, no
+/// trailing NUL required, each a non-empty UTF-8 token. `argv[0]` is the program. Empty argv or a
+/// non-UTF-8 token is `-EINVAL`.
+pub fn parse_argv(bytes: &[u8]) -> Result<Vec<String>, i64> {
+    if bytes.is_empty() {
         return Err(EINVAL);
     }
-    let bytes = read_slice(mem, ptr as u64, len as u64).ok_or(EFAULT)?;
     let argv: Vec<String> = bytes
         .split(|&b| b == 0)
         .filter(|t| !t.is_empty())
@@ -64,27 +99,42 @@ pub fn read_argv(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Vec<S
     Ok(argv)
 }
 
-/// Read a guest byte buffer (`stdin` payload); `len == 0` is an empty stdin, not an error.
-pub fn read_bytes(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Vec<u8>, i64> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let mem = mem.ok_or(EFAULT)?;
-    if len < 0 || ptr < 0 {
-        return Err(EINVAL);
-    }
-    read_slice(mem, ptr as u64, len as u64).ok_or(EFAULT)
-}
-
-/// Decode `run`'s `(argv_ptr, argv_len, stdin_ptr, stdin_len)` into `(argv, stdin_bytes)` —
-/// shared by every exec backend so the wire shape cannot drift.
-pub fn run_args(args: &[i64], mem: Option<&dyn GuestMem>) -> Result<(Vec<String>, Vec<u8>), i64> {
-    let (&ap, &al, &sp, &sl) = match (args.first(), args.get(1), args.get(2), args.get(3)) {
-        (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+/// Decode `run(off, argv_len, stdin_len)` from `region`, copying `[off, off + argv_len + stdin_len)`
+/// out of shared memory **once** before parsing so concurrent caller mutations cannot race parsing
+/// (`#2962` copy-once rule).
+///
+/// - Negative `off`/`stdin_len` or `argv_len <= 0` → `-EINVAL`
+/// - `argv_len + stdin_len > region.len()` → `-E2BIG`
+/// - `off + argv_len + stdin_len > region.len()` (or backing read fault) → `-EFAULT`
+pub fn read_run_args(
+    region: &dyn SharedBacking,
+    args: &[i64],
+) -> Result<(Vec<String>, Vec<u8>), i64> {
+    let (&off, &argv_len, &stdin_len) = match (args.first(), args.get(1), args.get(2)) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
         _ => return Err(EINVAL),
     };
-    let argv = read_argv(mem, ap, al)?;
-    let stdin = read_bytes(mem, sp, sl)?;
+    if off < 0 || argv_len <= 0 || stdin_len < 0 {
+        return Err(EINVAL);
+    }
+    let argv_u = argv_len as u64;
+    let stdin_u = stdin_len as u64;
+    let total = argv_u.checked_add(stdin_u).ok_or(E2BIG)?;
+    let rlen = region.len();
+    if total > rlen {
+        return Err(E2BIG);
+    }
+    let off_u = off as u64;
+    if off_u.checked_add(total).is_none_or(|end| end > rlen) {
+        return Err(EFAULT);
+    }
+    let total_usize = usize::try_from(total).map_err(|_| E2BIG)?;
+    let mut buf = vec![0u8; total_usize];
+    if !region.try_read_into(off_u, &mut buf) {
+        return Err(EFAULT);
+    }
+    let stdin = buf.split_off(argv_len as usize);
+    let argv = parse_argv(&buf)?;
     Ok((argv, stdin))
 }
 
@@ -100,8 +150,8 @@ pub struct Job {
 }
 
 /// Shared per-grant job table + op dispatch: everything except *how a job is produced*.
-/// Both backends (`scripted_exec` here, `host_exec` / `domain_exec` in `temen-run`) route their
-/// non-`run` ops through this, so read/status/close semantics are backend-identical by construction.
+/// All host backends (`scripted_exec`, `host_exec`, `domain_exec`) route their non-`run` ops
+/// through this, so read/status/close semantics are backend-identical by construction.
 pub struct JobTable {
     jobs: Vec<Option<Job>>,
     /// `#2306` — the jobs the guest holds, a [`TABLE_ENTRY`] each, charged with their output to
@@ -164,8 +214,8 @@ impl JobTable {
         }
     }
 
-    /// Dispatch a non-`run` op (`read_out`/`read_err`/`status`/`close`) over `GuestMem`.
-    pub fn handle(&mut self, op: u32, args: &[i64], mem: Option<&dyn GuestMem>) -> i64 {
+    /// Dispatch a non-`run` op (`read_out`/`read_err`/`status`/`close`) against `region`.
+    pub fn handle(&mut self, op: u32, args: &[i64], region: &dyn SharedBacking) -> i64 {
         let job_idx = match args.first() {
             Some(&j) if j >= 0 && (j as usize) < self.jobs.len() => j as usize,
             _ => return EBADF,
@@ -175,10 +225,15 @@ impl JobTable {
         };
         match op {
             EXEC_READ_OUT | EXEC_READ_ERR => {
-                let (&ptr, &cap) = match (args.get(1), args.get(2)) {
-                    (Some(p), Some(c)) if *p >= 0 && *c >= 0 => (p, c),
+                let (&off, &cap) = match (args.get(1), args.get(2)) {
+                    (Some(o), Some(c)) if *o >= 0 && *c >= 0 => (o, c),
                     _ => return EINVAL,
                 };
+                let off_u = off as u64;
+                let rlen = region.len();
+                if off_u > rlen {
+                    return EFAULT;
+                }
                 let (buf, pos) = if op == EXEC_READ_OUT {
                     (&job.stdout, &mut job.out_pos)
                 } else {
@@ -188,8 +243,10 @@ impl JobTable {
                 if n == 0 {
                     return 0; // EOF
                 }
-                let Some(mem) = mem else { return EFAULT };
-                if mem.write_bytes(ptr as u64, &buf[*pos..*pos + n]).is_err() {
+                if off_u.checked_add(n as u64).is_none_or(|end| end > rlen) {
+                    return EFAULT;
+                }
+                if !region.try_write_from(off_u, &buf[*pos..*pos + n]) {
                     return EFAULT;
                 }
                 *pos += n;
@@ -206,21 +263,32 @@ impl JobTable {
     }
 }
 
-/// One scripted entry: an argv **prefix** and the result any matching `run` yields.
-#[derive(Clone)]
-pub struct ScriptedEntry {
-    pub argv_prefix: Vec<String>,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub exit: i64,
-}
-
-struct ScriptedExecCap {
-    table: Arc<Vec<ScriptedEntry>>,
+/// Unified [`CapHandler`] shared by every host `exec` backend (`scripted_exec`, `host_exec`,
+/// `domain_exec` — Invariant 15). Never inspects guest linear memory (`GuestMem`); all payload I/O
+/// goes strictly through the companion `<slot>.msg` `SharedRegion`.
+pub struct ExecCapHandler<F> {
+    region: Arc<dyn SharedBacking>,
     jobs: Mutex<JobTable>,
+    run: F,
 }
 
-impl CapHandler for ScriptedExecCap {
+impl<F> ExecCapHandler<F>
+where
+    F: Fn(&mut JobTable, Vec<String>, Vec<u8>) -> i64 + Send + Sync + 'static,
+{
+    pub fn new(region: Arc<dyn SharedBacking>, run: F) -> Self {
+        Self {
+            region,
+            jobs: Mutex::new(JobTable::new(None)),
+            run,
+        }
+    }
+}
+
+impl<F> CapHandler for ExecCapHandler<F>
+where
+    F: Fn(&mut JobTable, Vec<String>, Vec<u8>) -> i64 + Send + Sync + 'static,
+{
     fn call(
         &self,
         _domain: DomainId,
@@ -229,33 +297,14 @@ impl CapHandler for ScriptedExecCap {
         _type_id: u32,
         op: u32,
         args: &[i64],
-        mem: Option<&dyn GuestMem>,
+        _mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let ret = if op != EXEC_RUN {
-            jobs.handle(op, args, mem)
+            jobs.handle(op, args, self.region.as_ref())
         } else {
-            match run_args(args, mem) {
-                Ok((argv, _stdin)) => {
-                    let hit = self
-                        .table
-                        .iter()
-                        .filter(|e| argv.starts_with(&e.argv_prefix))
-                        .max_by_key(|e| e.argv_prefix.len());
-                    match hit {
-                        None => EPERM,
-                        Some(e) => match (jobs.output_of(&e.stdout), jobs.output_of(&e.stderr)) {
-                            (Ok(stdout), Ok(stderr)) => jobs.push(Job {
-                                stdout,
-                                stderr,
-                                out_pos: 0,
-                                err_pos: 0,
-                                exit: e.exit,
-                            }),
-                            _ => ENOMEM,
-                        },
-                    }
-                }
+            match read_run_args(self.region.as_ref(), args) {
+                Ok((argv, stdin)) => (self.run)(&mut jobs, argv, stdin),
                 Err(e) => e,
             }
         };
@@ -271,17 +320,163 @@ impl CapHandler for ScriptedExecCap {
     }
 }
 
-/// Native `temen-runtime` [`CapHandler`] factory for the deterministic **scripted** backend
-/// (EXEC.md): `run` matches the wire argv against the table (longest matching argv-prefix wins)
-/// and yields that entry's `{stdout, stderr, exit}` — no host process is ever created.
+/// One scripted entry: an argv **prefix** and the result any matching `run` yields.
+#[derive(Clone)]
+pub struct ScriptedEntry {
+    pub argv_prefix: Vec<String>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit: i64,
+}
+
+/// Native `temen-runtime` [`CapHandler`] for the deterministic **scripted** backend (EXEC.md):
+/// `run` matches the wire argv against `table` (longest matching argv-prefix wins) and yields that
+/// entry's `{stdout, stderr, exit}` — no host process is ever created.
 pub fn scripted_exec_cap_handler(
-    table: Vec<ScriptedEntry>,
-) -> impl Fn() -> Arc<dyn CapHandler> + Send + Sync + 'static {
-    let table = Arc::new(table);
-    move || {
-        Arc::new(ScriptedExecCap {
-            table: Arc::clone(&table),
-            jobs: Mutex::new(JobTable::new(None)),
-        }) as Arc<dyn CapHandler>
+    table: Arc<Vec<ScriptedEntry>>,
+    region: Arc<dyn SharedBacking>,
+) -> Arc<dyn CapHandler> {
+    Arc::new(ExecCapHandler::new(region, move |jobs, argv, _stdin| {
+        let hit = table
+            .iter()
+            .filter(|e| argv.starts_with(&e.argv_prefix))
+            .max_by_key(|e| e.argv_prefix.len());
+        match hit {
+            None => EPERM,
+            Some(e) => match (jobs.output_of(&e.stdout), jobs.output_of(&e.stderr)) {
+                (Ok(stdout), Ok(stderr)) => jobs.push(Job {
+                    stdout,
+                    stderr,
+                    out_pos: 0,
+                    err_pos: 0,
+                    exit: e.exit,
+                }),
+                _ => ENOMEM,
+            },
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temen_kernel::MemSpaceId;
+
+    struct VecRegion(Mutex<Vec<u8>>);
+
+    impl VecRegion {
+        fn new(len: usize) -> Arc<Self> {
+            Arc::new(Self(Mutex::new(vec![0u8; len])))
+        }
+        fn write(&self, off: usize, data: &[u8]) {
+            let mut g = self.0.lock().unwrap();
+            g[off..off + data.len()].copy_from_slice(data);
+        }
+        fn read(&self, off: usize, len: usize) -> Vec<u8> {
+            let g = self.0.lock().unwrap();
+            g[off..off + len].to_vec()
+        }
+    }
+
+    impl SharedBacking for VecRegion {
+        fn region_id(&self) -> u64 {
+            1
+        }
+        fn mem_space(&self) -> MemSpaceId {
+            MemSpaceId(1)
+        }
+        fn len(&self) -> u64 {
+            self.0.lock().unwrap().len() as u64
+        }
+        fn read_into(&self, off: u64, out: &mut [u8]) {
+            let g = self.0.lock().unwrap();
+            let s = off as usize;
+            let e = (s + out.len()).min(g.len());
+            if s < g.len() {
+                out[..e - s].copy_from_slice(&g[s..e]);
+            }
+        }
+        fn write_from(&self, off: u64, src: &[u8]) {
+            let mut g = self.0.lock().unwrap();
+            let s = off as usize;
+            let e = (s + src.len()).min(g.len());
+            if s < g.len() {
+                g[s..e].copy_from_slice(&src[..e - s]);
+            }
+        }
+        fn atomic_load(&self, _off: u64, _width: u32) -> u64 {
+            unimplemented!()
+        }
+        fn atomic_store(&self, _off: u64, _width: u32, _val: u64) {
+            unimplemented!()
+        }
+        fn atomic_rmw(&self, _off: u64, _width: u32, _op: u8, _val: u64) -> u64 {
+            unimplemented!()
+        }
+        fn atomic_cmpxchg(&self, _off: u64, _width: u32, _expected: u64, _desired: u64) -> u64 {
+            unimplemented!()
+        }
+    }
+
+    fn call(h: &Arc<dyn CapHandler>, op: u32, args: &[i64]) -> i64 {
+        match h.call(DomainId(0), ContextId(0), 0, 0, op, args, None) {
+            CapOutcome::Ready(v) => v[0],
+            other => panic!("unexpected CapOutcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn region_protocol_roundtrip_and_bounds() {
+        let reg = VecRegion::new(16);
+        let table = Arc::new(vec![ScriptedEntry {
+            argv_prefix: vec!["echo".into(), "hi".into()],
+            stdout: b"hello world".to_vec(),
+            stderr: b"warn".to_vec(),
+            exit: 7,
+        }]);
+        let h = scripted_exec_cap_handler(table, reg.clone());
+
+        // Payload larger than region -> -E2BIG.
+        assert_eq!(call(&h, EXEC_RUN, &[0, 10, 7]), E2BIG);
+        // Offset + total past end of region -> -EFAULT.
+        assert_eq!(call(&h, EXEC_RUN, &[12, 7, 0]), EFAULT);
+        // Invalid args -> -EINVAL.
+        assert_eq!(call(&h, EXEC_RUN, &[-1, 4, 0]), EINVAL);
+        assert_eq!(call(&h, EXEC_RUN, &[0, 0, 0]), EINVAL);
+        assert_eq!(call(&h, EXEC_RUN, &[0, 4, -1]), EINVAL);
+
+        // Valid run: argv = "echo\0hi" (7 bytes) at off 2, stdin = "xy" (2 bytes) immediately after.
+        reg.write(2, b"echo\0hixy");
+        let job = call(&h, EXEC_RUN, &[2, 7, 2]);
+        assert!(job >= 0, "expected job handle, got {job}");
+
+        // Out-of-bounds read_out -> -EFAULT, cursor does not advance.
+        assert_eq!(call(&h, EXEC_READ_OUT, &[job, 12, 6]), EFAULT);
+        assert_eq!(call(&h, EXEC_READ_OUT, &[job, 17, 1]), EFAULT);
+
+        // Chunked read_out + EOF.
+        assert_eq!(call(&h, EXEC_READ_OUT, &[job, 0, 5]), 5);
+        assert_eq!(reg.read(0, 5), b"hello");
+        assert_eq!(call(&h, EXEC_READ_OUT, &[job, 5, 10]), 6);
+        assert_eq!(reg.read(5, 6), b" world");
+        assert_eq!(call(&h, EXEC_READ_OUT, &[job, 0, 10]), 0);
+
+        // read_err, status, close.
+        assert_eq!(call(&h, EXEC_READ_ERR, &[job, 0, 8]), 4);
+        assert_eq!(reg.read(0, 4), b"warn");
+        assert_eq!(call(&h, EXEC_STATUS, &[job]), 7);
+        assert_eq!(call(&h, EXEC_CLOSE, &[job]), 0);
+        assert_eq!(call(&h, EXEC_STATUS, &[job]), EBADF);
+    }
+
+    #[test]
+    fn iface_ops_match_op_indices() {
+        let ops = exec_iface_ops();
+        assert_eq!(ops.len(), 5);
+        assert_eq!(ops[EXEC_RUN as usize].0, "run");
+        assert_eq!(ops[EXEC_READ_OUT as usize].0, "read_out");
+        assert_eq!(ops[EXEC_READ_ERR as usize].0, "read_err");
+        assert_eq!(ops[EXEC_STATUS as usize].0, "status");
+        assert_eq!(ops[EXEC_CLOSE as usize].0, "close");
     }
 }
