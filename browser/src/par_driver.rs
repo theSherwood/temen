@@ -2131,9 +2131,10 @@ pub extern "C" fn temen_x2_open(
             (cfg, vec![0i64; entry_nparams])
         }
     };
+    let win_log2 = win_log2.max(cfg.memory_size_log2.unwrap_or(0));
     cfg.module_digest = Some(digest);
     if cfg.reserved_size_log2.is_none() {
-        cfg.reserved_size_log2 = Some(temen_ir::default_reserved_log2());
+        cfg.reserved_size_log2 = Some(temen_ir::default_reserved_log2().max(win_log2));
     }
     // Whatever the recipe, the page can stop the run or wake the Worker that pumps it
     // ([`temen_x2_stop`], [`temen_x2_wake`]).
