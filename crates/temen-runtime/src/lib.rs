@@ -80,8 +80,8 @@ pub use pic_link::{
     compile_library_from_wire_cranelift_with_opts, LibraryCompileOpts,
 };
 pub use powerbox::{
-    CodeCap, GrantKind, ImportSlotRule, InitialGrant, LiveOfferHandle, OfferPolicy, Runtime,
-    VirtualClock,
+    CodeCap, GrantKind, HostMsgCapFactory, ImportSlotRule, InitialGrant, LiveOfferHandle,
+    OfferPolicy, Runtime, VirtualClock,
 };
 pub use region::{PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
 pub use std_caps::{

@@ -2049,6 +2049,16 @@ impl KernelMemory {
 
     /// Re-alias all §13 `SharedRegion` mappings from `self` into `dst` (used by `fork()`).
     pub fn clone_aliases_into(&self, dst: &KernelMemory) -> Result<(), i64> {
+        self.clone_aliases_into_with(dst, &[])
+    }
+
+    /// Re-alias all §13 `SharedRegion` mappings from `self` into `dst`, substituting any
+    /// `old_region_id` present in `remaps` with its replacement backing (`#2970`).
+    pub fn clone_aliases_into_with(
+        &self,
+        dst: &KernelMemory,
+        remaps: &[(u64, Arc<dyn SharedBacking>)],
+    ) -> Result<(), i64> {
         struct AliasSpan {
             win_off: u64,
             region_off: u64,
@@ -2062,9 +2072,14 @@ impl KernelMemory {
             let mut out: Vec<AliasSpan> = Vec::new();
             for (&pg, bp) in &st.backed {
                 let win_off = pg * page;
+                let backing = remaps
+                    .iter()
+                    .find(|(id, _)| *id == bp.backing.region_id())
+                    .map(|(_, b)| Arc::clone(b))
+                    .unwrap_or_else(|| Arc::clone(&bp.backing));
                 if let Some(last) = out.last_mut() {
                     if last.win_off + last.len == win_off
-                        && last.backing.region_id() == bp.backing.region_id()
+                        && last.backing.region_id() == backing.region_id()
                         && last.region_off + last.len == bp.region_off
                         && last.writable == bp.writable
                     {
@@ -2077,7 +2092,7 @@ impl KernelMemory {
                     region_off: bp.region_off,
                     len: page,
                     writable: bp.writable,
-                    backing: Arc::clone(&bp.backing),
+                    backing,
                 });
             }
             out

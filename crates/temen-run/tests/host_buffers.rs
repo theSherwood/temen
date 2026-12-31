@@ -200,3 +200,154 @@ export 0 func "_start" 0
         );
     }
 }
+
+/// `#3567`: `self.pipe()` charges `DEFAULT_PIPE_CAP` (64 KiB) to `Budget.mem` up front, refuses
+/// with `-ENOMEM` past the ceiling, and refunds immediately when both pipe ends are closed.
+#[test]
+fn self_pipe_charges_budget_mem_and_refunds_on_close() {
+    let m = temen_text::parse_module(
+        r#"
+memory 18
+func 0 () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vz = i64.const 0
+  ven = i64.const -12
+  vp1 = i64.const 16384
+  vr1 = call.cap 4294967295 14 (i64) -> (i64) vh0 (vp1)
+  vc1 = i64.ne vr1 vz
+  br_if vc1 1 () 2 ()
+  }
+block 1 () {
+  ve1 = i64.const -101
+  return ve1
+  }
+block 2 () {
+  vp2 = i64.const 16400
+  vr2 = call.cap 4294967295 14 (i64) -> (i64) vh0 (vp2)
+  vc2 = i64.ne vr2 vz
+  br_if vc2 3 () 4 ()
+  }
+block 3 () {
+  ve2 = i64.const -102
+  return ve2
+  }
+block 4 () {
+  ; Third pipe exceeds 128 KiB of headroom (window is 256 KiB; ceiling is 384 KiB).
+  vp3 = i64.const 16416
+  vr3 = call.cap 4294967295 14 (i64) -> (i64) vh0 (vp3)
+  vc3 = i64.ne vr3 ven
+  br_if vc3 5 (vr3) 6 (vp3)
+  }
+block 5 (verr3: i64) {
+  return verr3
+  }
+block 6 (vp3_b: i64) {
+  ; Close both ends of pipe 1 -> refunds 64 KiB immediately.
+  vrh = i32.load vp1 offset=0
+  vwh = i32.load vp1 offset=4
+  vcr = call.cap 0 2 () -> (i64) vrh ()
+  vcw = call.cap 0 2 () -> (i64) vwh ()
+  ; Third pipe now succeeds.
+  vr4 = call.cap 4294967295 14 (i64) -> (i64) vh0 (vp3_b)
+  return vr4
+  }
+}
+export 0 func "_start" 0
+"#,
+    )
+    .expect("parse");
+    let inst = temen_run::instantiate(m).expect("instantiate");
+    // Declared window is 256 KiB (1 << 18); allow 128 KiB headroom (exactly two 64 KiB pipes).
+    let cfg = temen_run::RunConfig {
+        limits: temen_run::Limits {
+            mem: Some((256 + 128) * 1024),
+            ..temen_run::Limits::default()
+        },
+        ..temen_run::RunConfig::default()
+    };
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let r = inst
+            .run(backend, &cfg)
+            .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        assert_eq!(
+            r.outcome,
+            temen_run::Outcome::Returned(vec![temen_ir::Value::I64(0)]),
+            "{backend:?}: third pipe must fail with -ENOMEM and succeed after closing pipe 1"
+        );
+    }
+}
+
+/// `#3567`: `StdPowerbox` captured `stdout` and `stderr` buffers charge `Budget.mem` via
+/// `HostBuffer` and refuse writes with `-ENOMEM` past the domain ceiling.
+#[test]
+fn std_powerbox_stdout_and_stderr_charge_budget_mem() {
+    for (label, stream_name) in [("stdout", "stdout"), ("stderr", "stderr")] {
+        let src = format!(
+            r#"
+memory 18
+data 16384 "{stream_name}"
+func 0 () -> (i64) {{
+block 0 () {{
+  vnp = i64.const 16384
+  vnl = i64.const 6
+  vh = self.resolve vnp vnl
+  vbuf = i64.const 32768
+  vchunk = i64.const 8192
+  v0 = i64.const 0
+  v1 = i64.const 1
+  vlim = i64.const 32
+  br 1 (v0)
+  }}
+block 1 (vi: i64) {{
+  vw = call.cap 0 1 (i64, i64) -> (i64) vh (vbuf, vchunk)
+  vneg = i64.lt_s vw v0
+  br_if vneg 2 (vw) 3 (vi)
+  }}
+block 2 (verr: i64) {{
+  return verr
+  }}
+block 3 (vi2: i64) {{
+  vn = i64.add vi2 v1
+  vdone = i64.ge_s vn vlim
+  br_if vdone 4 () 1 (vn)
+  }}
+block 4 () {{
+  return v0
+  }}
+}}
+export 0 func "_start" 0
+"#
+        );
+        let m = temen_text::parse_module(&src).expect("parse");
+        let inst = temen_run::instantiate(m).expect("instantiate");
+        // Declared window is 256 KiB; allow 32 KiB headroom so writing 32 * 8 KiB = 256 KiB hits -ENOMEM.
+        let cfg = temen_run::RunConfig {
+            limits: temen_run::Limits {
+                mem: Some((256 + 32) * 1024),
+                ..temen_run::Limits::default()
+            },
+            ..temen_run::RunConfig::default()
+        };
+        for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+            let r = inst
+                .run(backend, &cfg)
+                .unwrap_or_else(|e| panic!("{label}/{backend:?}: {e}"));
+            assert_eq!(
+                r.outcome,
+                temen_run::Outcome::Returned(vec![temen_ir::Value::I64(ENOMEM)]),
+                "{label}/{backend:?}: captured stream must refuse writes past Limits.mem with -ENOMEM"
+            );
+            let captured = if label == "stdout" {
+                &r.stdout
+            } else {
+                &r.stderr
+            };
+            assert!(
+                !captured.is_empty() && captured.len() <= 32 * 1024,
+                "{label}/{backend:?}: captured len {} must be > 0 and <= 32 KiB",
+                captured.len()
+            );
+        }
+    }
+}

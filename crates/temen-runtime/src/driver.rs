@@ -1358,10 +1358,13 @@ fn validate_imports_from(
     let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
     let mut pb = Powerbox::new(imports.len());
     let mut pipes = HashMap::new();
+    let mut entries = Vec::with_capacity(cfg.initial_grants.len());
     for g in &cfg.initial_grants {
-        let entry = materialize_grant(&runtime, BudgetId::ROOT, g, cfg, &mut pipes)
+        materialize_grant(&runtime, BudgetId::ROOT, g, cfg, &mut pipes, &mut entries)
             .map_err(|_| g.name.clone())?;
-        let name = (!g.name.is_empty()).then_some(g.name.as_str());
+    }
+    for (g_name, entry) in entries {
+        let name = (!g_name.is_empty()).then_some(g_name.as_str());
         let _ = pb.insert(entry, name);
     }
     pb.apply_aliases(&cfg.grant_aliases);
@@ -1378,11 +1381,13 @@ pub fn probe_module_imports(m: &temen_ir::Module, cfg: &RunConfig) -> Vec<bool> 
     let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
     let mut pb = Powerbox::new(m.imports.len());
     let mut pipes = HashMap::new();
+    let mut entries = Vec::with_capacity(cfg.initial_grants.len());
     for g in &cfg.initial_grants {
-        if let Ok(entry) = materialize_grant(&runtime, BudgetId::ROOT, g, cfg, &mut pipes) {
-            let name = (!g.name.is_empty()).then_some(g.name.as_str());
-            let _ = pb.insert(entry, name);
-        }
+        let _ = materialize_grant(&runtime, BudgetId::ROOT, g, cfg, &mut pipes, &mut entries);
+    }
+    for (g_name, entry) in entries {
+        let name = (!g_name.is_empty()).then_some(g_name.as_str());
+        let _ = pb.insert(entry, name);
     }
     pb.apply_aliases(&cfg.grant_aliases);
     pb.probe_imports(&m.imports, &m.types, &cfg.import_slot_rules)
@@ -1482,8 +1487,7 @@ impl DomainWorld {
         let mut grants = Vec::with_capacity(cfg.initial_grants.len());
         let mut pipes = HashMap::new();
         for g in &cfg.initial_grants {
-            let entry = materialize_grant(&runtime, budget, g, &cfg, &mut pipes)?;
-            grants.push((g.name.clone(), entry));
+            materialize_grant(&runtime, budget, g, &cfg, &mut pipes, &mut grants)?;
         }
         let on_created = cfg.on_domain_created.clone();
         let init_mem = cfg.init_mem;
@@ -12996,10 +13000,19 @@ pub(crate) fn restore_cut_from_artifact(
     {
         let mut pipes = HashMap::new();
         for g in &cfg.initial_grants {
-            let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg, &mut pipes)
-                .map_err(|_| RuntimeSnapshotError::Malformed("failed to materialize thaw grant"))?;
-            host_external_grants.insert(g.name.clone(), entry.clone());
-            root_grants.push((g.name.clone(), entry));
+            let start = root_grants.len();
+            materialize_grant(
+                &runtime,
+                BudgetId::ROOT,
+                g,
+                &cfg,
+                &mut pipes,
+                &mut root_grants,
+            )
+            .map_err(|_| RuntimeSnapshotError::Malformed("failed to materialize thaw grant"))?;
+            for (g_name, entry) in &root_grants[start..] {
+                host_external_grants.insert(g_name.clone(), entry.clone());
+            }
         }
         for (alias, target) in &cfg.grant_aliases {
             if !host_external_grants.contains_key(alias) {

@@ -367,10 +367,11 @@ struct StdState {
     stdin_blocking: bool,
     stdin_parked: bool,
     stdin_source: Option<StdinSourceFn>,
-    stdout: Vec<u8>,
+    stdout: temen_kernel::HostBuffer,
     stdout_closed: bool,
-    stderr: Vec<u8>,
+    stderr: temen_kernel::HostBuffer,
     stderr_closed: bool,
+    pool: Option<temen_kernel::CapPool>,
     stdout_tee: Option<StreamTeeFn>,
     stderr_tee: Option<StreamTeeFn>,
     exit_code: Option<i32>,
@@ -405,10 +406,11 @@ impl StdPowerbox {
                 stdin_blocking: false,
                 stdin_parked: false,
                 stdin_source: None,
-                stdout: Vec::new(),
+                stdout: temen_kernel::HostBuffer::new(None),
                 stdout_closed: false,
-                stderr: Vec::new(),
+                stderr: temen_kernel::HostBuffer::new(None),
                 stderr_closed: false,
+                pool: None,
                 stdout_tee: None,
                 stderr_tee: None,
                 exit_code: None,
@@ -492,9 +494,9 @@ impl StdPowerbox {
             stdin_pos: st.stdin_pos,
             stdin_read_cursor: st.stdin_read_cursor,
             stdin_closed: st.stdin_closed,
-            stdout: st.stdout.clone(),
+            stdout: st.stdout.to_vec(),
             stdout_closed: st.stdout_closed,
-            stderr: st.stderr.clone(),
+            stderr: st.stderr.to_vec(),
             stderr_closed: st.stderr_closed,
             exit_code: st.exit_code,
         }
@@ -507,9 +509,9 @@ impl StdPowerbox {
         st.stdin_read_cursor = snap.stdin_read_cursor.min(st.stdin_read_history.len());
         st.stdin_closed = snap.stdin_closed;
         st.stdin_parked = false;
-        st.stdout = snap.stdout.clone();
+        st.stdout.restore(snap.stdout.clone());
         st.stdout_closed = snap.stdout_closed;
-        st.stderr = snap.stderr.clone();
+        st.stderr.restore(snap.stderr.clone());
         st.stderr_closed = snap.stderr_closed;
         st.exit_code = snap.exit_code;
     }
@@ -596,12 +598,16 @@ impl StdPowerbox {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stdout
-            .clone()
+            .to_vec()
     }
 
     /// Take and clear captured `stdout` bytes.
     pub fn take_stdout(&self) -> Vec<u8> {
-        std::mem::take(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).stdout)
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stdout
+            .take()
     }
 
     /// Return a copy of captured `stderr` bytes.
@@ -610,12 +616,16 @@ impl StdPowerbox {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stderr
-            .clone()
+            .to_vec()
     }
 
     /// Take and clear captured `stderr` bytes.
     pub fn take_stderr(&self) -> Vec<u8> {
-        std::mem::take(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).stderr)
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stderr
+            .take()
     }
 
     /// Return the guest exit code if `Exit.exit(code)` was invoked.
@@ -835,28 +845,37 @@ impl CapHandler for StdPowerbox {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
                         }
                         let len = len_u64 as usize;
+                        let st = &mut *st;
+                        let (target, tee) = if is_out {
+                            (&mut st.stdout, &st.stdout_tee)
+                        } else {
+                            (&mut st.stderr, &st.stderr_tee)
+                        };
+                        let old_len = target.len();
+                        let Some(new_len) = (old_len as u64).checked_add(len_u64) else {
+                            return CapOutcome::Ready(vec![errno::ENOMEM]);
+                        };
+                        if !target.resize(new_len) {
+                            return CapOutcome::Ready(vec![errno::ENOMEM]);
+                        }
                         const CHUNK: usize = 64 * 1024;
-                        let mut buf = Vec::new();
                         let mut off = 0usize;
-                        let mut tmp = vec![0u8; len.min(CHUNK)];
                         while off < len {
                             let step = (len - off).min(CHUNK);
-                            if mem.read_bytes(ptr + off as u64, &mut tmp[..step]).is_err() {
+                            if mem
+                                .read_bytes(
+                                    ptr + off as u64,
+                                    &mut target[old_len + off..old_len + off + step],
+                                )
+                                .is_err()
+                            {
+                                let _ = target.resize(old_len as u64);
                                 return CapOutcome::Ready(vec![errno::EFAULT]);
                             }
-                            buf.extend_from_slice(&tmp[..step]);
                             off += step;
                         }
-                        if is_out {
-                            st.stdout.extend_from_slice(&buf);
-                            if let Some(ref tee) = st.stdout_tee {
-                                tee(&buf);
-                            }
-                        } else {
-                            st.stderr.extend_from_slice(&buf);
-                            if let Some(ref tee) = st.stderr_tee {
-                                tee(&buf);
-                            }
+                        if let Some(ref tee) = tee {
+                            tee(&target[old_len..]);
                         }
                         CapOutcome::Ready(vec![len as i64])
                     }
@@ -1025,6 +1044,16 @@ impl CapHandler for StdPowerbox {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stdin_blocking
+    }
+
+    fn bind_pool(&self, pool: temen_kernel::CapPool) -> Result<(), i64> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.pool.is_none() {
+            st.stdout.bind(&pool);
+            st.stderr.bind(&pool);
+            st.pool = Some(pool);
+        }
+        Ok(())
     }
 }
 

@@ -578,6 +578,47 @@ impl BytecodeMem {
         })
     }
 
+    /// Re-alias any mapped §13 `SharedRegion` pages matching `(old_region_id, new_backing)` onto
+    /// `new_backing` in place (used by `fork()` to isolate `<slot>.msg` regions on twins, `#2970`).
+    pub fn remap_aliased_regions(&self, remaps: &[(u64, Arc<dyn SharedBacking>)]) {
+        if remaps.is_empty() {
+            return;
+        }
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        let remap_page = |bp: &mut BackedPage| {
+            let old_id = bp.backing.region_id();
+            if let Some((_, new_backing)) = remaps.iter().find(|(id, _)| *id == old_id) {
+                if bp.max_writable {
+                    new_backing.retain_write_mapping_pages_unchecked(1);
+                }
+                *bp = BackedPage {
+                    backing: Arc::clone(new_backing),
+                    region_off: bp.region_off,
+                    writable: bp.writable,
+                    max_writable: bp.max_writable,
+                };
+                return true;
+            }
+            false
+        };
+        match &mut st.backed {
+            BackedPageTable::Flat { pages, .. } => {
+                for bp in pages.iter_mut().flatten() {
+                    changed |= remap_page(bp);
+                }
+            }
+            BackedPageTable::Sparse(map) => {
+                for bp in map.values_mut() {
+                    changed |= remap_page(bp);
+                }
+            }
+        }
+        if changed {
+            self.map_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
     /// Debugger inspection read over `[0, reserved)` — reads data-segment / variable bytes even
     /// within the NULL guard prefix without weakening guest memory confinement (Invariant 13).
     /// Uncommitted pages in `[mapped, reserved)` read as zero without faulting or materializing

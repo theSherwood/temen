@@ -1879,6 +1879,20 @@ impl HostCap {
         }
     }
 
+    /// `#3570`: override the `<slot>.msg` `SharedRegion` size in bytes for a Universal B
+    /// (`iface_with_msg_region`) host capability (e.g. `host_exec(cfg).with_msg_size(128 * 1024)`).
+    /// Non-region capabilities ignore this call unchanged.
+    pub fn with_msg_size(mut self, bytes: u64) -> HostCap {
+        if let Some(runtime_bridge::RuntimeGrant::IfaceNative {
+            backend: runtime_bridge::IfaceNativeBackend::WithMsgRegion { msg_size, .. },
+            ..
+        }) = self.runtime_grant.as_mut()
+        {
+            *msg_size = bytes;
+        }
+        self
+    }
+
     /// Shape of a grouped host-native interface provider, if any.
     fn iface_shape(&self) -> Option<&[(String, temen_ir::FuncType)]> {
         match &self.runtime_grant {

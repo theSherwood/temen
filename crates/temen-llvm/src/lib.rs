@@ -12468,12 +12468,14 @@ fn lower_vm_builtin(
             Ok(true)
         }
         // #1936 / #3263 / #3272 — `SharedRegion` post, read-only attenuation, write-seal, and `POST` ops:
+        // `long __vm_region_len(int region)` (op 2),
         // `long __vm_post(int region, long off, long badge)` (op 5),
         // `long __vm_region_readonly(int region)` (op 6),
         // `long __vm_region_seal_write(int region)` (op 7),
         // `long __vm_signal(int post)` (`POST` iface 5, op 0),
         // `long __vm_post_close(int post)` (`POST` iface 5, op 1).
-        "__vm_post"
+        "__vm_region_len"
+        | "__vm_post"
         | "__vm_signal"
         | "__vm_post_close"
         | "__vm_region_readonly"
@@ -12481,6 +12483,7 @@ fn lower_vm_builtin(
             use ValType::I64;
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?;
             let (type_id, op, args) = match name {
+                "__vm_region_len" => (SHARED_REGION_TYPE_ID, 2, vec![]),
                 "__vm_post" => (
                     SHARED_REGION_TYPE_ID,
                     5,

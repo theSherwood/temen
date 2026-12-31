@@ -205,6 +205,17 @@ pub enum GrantKind {
         inner_handle: i32,
         vtable: Arc<(Vec<String>, Vec<FuncType>)>,
     },
+    /// Universal B (`#2962`, `#2970`, `#3570`): grouped host interface paired with a
+    /// `<slot>.msg` `SharedRegion` of `msg_size` bytes. Materialization mints the region, builds
+    /// the handler via `make`, binds the domain's `CapPool`, and installs both `<slot>` and
+    /// `<slot>.msg`. Fork and isolated child re-grants derive fresh regions and handlers from
+    /// `make` automatically.
+    HostVtableWithMsg {
+        type_id: u32,
+        vtable: Arc<(Vec<String>, Vec<FuncType>)>,
+        msg_size: u64,
+        make: HostMsgCapFactory,
+    },
     /// Pre-granted core pipe end (`cap_id::STREAM`). Grants sharing the same `pipe_group` share
     /// one underlying [`PipeState`] bound to the runtime's [`WaitIndex`]; `cap == 0` uses
     /// `DEFAULT_PIPE_CAP`.
@@ -319,6 +330,20 @@ pub struct CapEntry {
     pub trust: TrustLabel,
 }
 
+/// Factory constructing a Universal B host capability handler bound to a `<slot>.msg`
+/// [`SharedBacking`] (`#2962`, `#2970`, `#3570`).
+pub type HostMsgCapFactory =
+    Arc<dyn Fn(Arc<dyn SharedBacking>) -> Arc<dyn CapHandler> + Send + Sync>;
+
+/// Live `<slot>.msg` binding carried on `CapKind::Host` for Universal B host capabilities
+/// (`#2970`, `#3570`). Calls dispatch directly to `handler` with `mem = None` (least privilege),
+/// and fork / isolated child re-grants derive a fresh region and handler from `make`.
+pub struct HostMsgBinding {
+    pub region: Arc<RuntimeSharedRegion>,
+    pub make: HostMsgCapFactory,
+    pub handler: Arc<dyn CapHandler>,
+}
+
 #[derive(Clone)]
 pub enum CapKind {
     Instantiator,
@@ -356,6 +381,9 @@ pub enum CapKind {
         type_id: u32,
         inner_handle: i32,
         vtable: Option<Arc<(Vec<String>, Vec<FuncType>)>>,
+        /// Universal B (`#2970`, `#3570`): when `Some`, dispatches directly to `msg.handler`
+        /// with `mem = None` and isolates `<slot>.msg` across fork and child re-grants.
+        msg: Option<Arc<HostMsgBinding>>,
     },
     /// Dynamically minted host capability object (`CapResult::MintHostCap`, `#3330`), dispatched
     /// directly to its [`CapHandler`] and re-grantable down the grant graph.
@@ -2520,6 +2548,34 @@ impl Powerbox {
         }
     }
 
+    /// Rebind any live `CapKind::Host { msg: Some(_) }` and matching `CapKind::SharedRegion`
+    /// handles in place, preserving exact handle slots and generations (`#2970`).
+    pub(crate) fn remap_host_msg_bindings(&mut self, remaps: &HashMap<u64, Arc<HostMsgBinding>>) {
+        if remaps.is_empty() {
+            return;
+        }
+        let handles: Vec<i32> = self.caps.iter_live().map(|(h, _)| h).collect();
+        for h in handles {
+            if let Named::Live(slot) = self.caps.name(h) {
+                if let Some(entry) = self.caps.get_mut(slot) {
+                    match &mut entry.kind {
+                        CapKind::Host { msg: Some(b), .. } => {
+                            if let Some(twin) = remaps.get(&b.region.region_id()) {
+                                *b = Arc::clone(twin);
+                            }
+                        }
+                        CapKind::SharedRegion { region, .. } => {
+                            if let Some(twin) = remaps.get(&region.region_id()) {
+                                *region = Arc::clone(&twin.region);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// Build a fresh `Powerbox` for a committed `execve` / `pspawn`, carrying all non-ephemeral
     /// capabilities plus any handle explicitly listed in `keep_handles`, and returning
     /// `(old_handle, new_handle)` remap pairs for every carried capability.
@@ -2806,16 +2862,19 @@ impl Engine {
     }
 }
 
-/// Build a [`CapEntry`] from an [`InitialGrant`] inside `runtime` under `parent_budget`.
+/// Build [`CapEntry`] items from an [`InitialGrant`] inside `runtime` under `parent_budget`.
+/// Most grants emit one entry under `grant.name`; [`GrantKind::HostVtableWithMsg`] emits both
+/// `<slot>` and its companion writable `<slot>.msg` `SharedRegion`.
 pub(crate) fn materialize_grant(
     runtime: &Arc<Runtime>,
     parent_budget: BudgetId,
     grant: &InitialGrant,
     default_cfg: &RunConfig,
     pipes: &mut HashMap<u64, Arc<PipeState>>,
-) -> Result<CapEntry, Trap> {
+    out: &mut Vec<(String, CapEntry)>,
+) -> Result<(), Trap> {
     let trust = TrustLabel::for_host_name(&grant.name);
-    materialize_grant_kind(
+    let (entry, extra) = materialize_grant_kind(
         runtime,
         parent_budget,
         &grant.name,
@@ -2823,7 +2882,12 @@ pub(crate) fn materialize_grant(
         trust,
         default_cfg,
         pipes,
-    )
+    )?;
+    out.push((grant.name.clone(), entry));
+    if let Some(companion) = extra {
+        out.push(companion);
+    }
+    Ok(())
 }
 
 fn materialize_grant_kind(
@@ -2834,7 +2898,7 @@ fn materialize_grant_kind(
     trust: TrustLabel,
     default_cfg: &RunConfig,
     pipes: &mut HashMap<u64, Arc<PipeState>>,
-) -> Result<CapEntry, Trap> {
+) -> Result<(CapEntry, Option<(String, CapEntry)>), Trap> {
     let label = Some(name.to_string());
     match kind {
         GrantKind::WithTrust {
@@ -2849,6 +2913,88 @@ fn materialize_grant_kind(
             default_cfg,
             pipes,
         ),
+        GrantKind::HostVtableWithMsg {
+            type_id,
+            vtable,
+            msg_size,
+            make,
+        } => {
+            let region = RuntimeSharedRegion::try_new_embedder(
+                *msg_size,
+                runtime.alloc_region_id(),
+                runtime.alloc_shared_mem_space(),
+                false,
+            )
+            .map_err(|_| Trap::MemoryFault)?;
+            let handler = make(Arc::clone(&region) as Arc<dyn SharedBacking>);
+            let pool = temen_kernel::CapPool::new(Arc::clone(&runtime.budgets), parent_budget);
+            let _ = handler.bind_pool(pool);
+            let entry_type_id = if temen_ir::is_non_builtin_iface(*type_id) {
+                let ops: Vec<(String, FuncType)> = vtable
+                    .0
+                    .iter()
+                    .cloned()
+                    .zip(vtable.1.iter().cloned())
+                    .collect();
+                runtime.intern_iface(&ops)
+            } else {
+                *type_id
+            };
+            let binding = Arc::new(HostMsgBinding {
+                region: Arc::clone(&region),
+                make: Arc::clone(make),
+                handler,
+            });
+            let msg_name = format!("{name}.msg");
+            let msg_entry = CapEntry {
+                type_id: cap_id::SHARED_REGION,
+                label: Some(msg_name.clone()),
+                kind: CapKind::SharedRegion {
+                    region,
+                    writable: true,
+                },
+                trust: TrustLabel::for_host_name(&msg_name),
+            };
+            Ok((
+                CapEntry {
+                    type_id: entry_type_id,
+                    label,
+                    kind: CapKind::Host {
+                        type_id: *type_id,
+                        inner_handle: -1,
+                        vtable: Some(Arc::clone(vtable)),
+                        msg: Some(binding),
+                    },
+                    trust,
+                },
+                Some((msg_name, msg_entry)),
+            ))
+        }
+        _ => materialize_grant_single(
+            runtime,
+            parent_budget,
+            name,
+            kind,
+            trust,
+            default_cfg,
+            pipes,
+        )
+        .map(|e| (e, None)),
+    }
+}
+
+fn materialize_grant_single(
+    runtime: &Arc<Runtime>,
+    parent_budget: BudgetId,
+    name: &str,
+    kind: &GrantKind,
+    trust: TrustLabel,
+    default_cfg: &RunConfig,
+    pipes: &mut HashMap<u64, Arc<PipeState>>,
+) -> Result<CapEntry, Trap> {
+    let label = Some(name.to_string());
+    match kind {
+        GrantKind::WithTrust { .. } | GrantKind::HostVtableWithMsg { .. } => unreachable!(),
         GrantKind::Instantiator => Ok(CapEntry {
             type_id: cap_id::INSTANTIATOR,
             label,
@@ -3028,6 +3174,7 @@ fn materialize_grant_kind(
                 type_id: *type_id,
                 inner_handle: *inner_handle,
                 vtable: None,
+                msg: None,
             },
             trust,
         }),
@@ -3054,6 +3201,7 @@ fn materialize_grant_kind(
                     type_id: *type_id,
                     inner_handle: *inner_handle,
                     vtable: Some(Arc::clone(vtable)),
+                    msg: None,
                 },
                 trust,
             })
@@ -3260,9 +3408,16 @@ pub(crate) fn classify_cap_for_replay(
             .map(|(_, entry)| (entry.kind.clone(), entry.type_id, op))
     };
     match resolved {
-        Some((CapKind::Host { inner_handle, .. }, tid, mapped_op)) => {
-            world.caps.reexec_on_replay(inner_handle, tid, mapped_op)
-        }
+        Some((
+            CapKind::Host {
+                inner_handle, msg, ..
+            },
+            tid,
+            mapped_op,
+        )) => match msg {
+            Some(b) => b.handler.reexec_on_replay(inner_handle, tid, mapped_op),
+            None => world.caps.reexec_on_replay(inner_handle, tid, mapped_op),
+        },
         Some(_) => true,
         None => world.caps.reexec_on_replay(handle, type_id, op),
     }
@@ -3825,6 +3980,7 @@ fn dispatch_cap_call_slow_inner(
                         CapKind::Host {
                             type_id,
                             inner_handle,
+                            msg: None,
                             ..
                         } => BoundLookup::Host {
                             bound_handle: *h,
@@ -3965,6 +4121,7 @@ fn dispatch_cap_call_slow_inner(
                             CapKind::Host {
                                 type_id: host_tid,
                                 inner_handle,
+                                msg: None,
                                 ..
                             } => CapLookup::Host {
                                 type_id: *host_tid,
@@ -4765,7 +4922,7 @@ fn dispatch_self(
             let total = budget_rem.saturating_add(fuel.remaining);
             CapOutcome::Ready(vec![total.min(i64::MAX as u64) as i64])
         }
-        // op 14 (`self_op::PIPE`): `self.pipe(fds_ptr) -> 0 | -EFAULT | -EMFILE`
+        // op 14 (`self_op::PIPE`): `self.pipe(fds_ptr) -> 0 | -EFAULT | -EMFILE | -ENOMEM`
         self_op::PIPE => {
             let Some(mem) = world.guest_mem_arc() else {
                 return CapOutcome::Ready(vec![errno::EFAULT]);
@@ -4774,13 +4931,18 @@ fn dispatch_self(
             let pipe_id = world.runtime.alloc_pipe_id();
             let r_wid = world.runtime.alloc_waitable();
             let w_wid = world.runtime.alloc_waitable();
-            let pipe = PipeState::new(
+            let pipe = match PipeState::try_new_charged(
                 pipe_id,
                 DEFAULT_PIPE_CAP,
                 r_wid,
                 w_wid,
                 Arc::clone(&world.waits),
-            );
+                &world.budgets,
+                world.domain.budget,
+            ) {
+                Ok(p) => p,
+                Err(e) => return CapOutcome::Ready(vec![e]),
+            };
             if let Some(obs) = world.runtime.observer() {
                 obs.register_pipe(&pipe);
             }
@@ -5578,17 +5740,28 @@ fn dispatch_powerbox_entry(
         CapKind::Host {
             type_id,
             inner_handle,
+            msg,
             ..
-        } => SlowDispatchOutcome::Result(dispatch_host_cap(
-            world,
-            ctx,
-            handle,
-            *type_id,
-            *inner_handle,
-            op,
-            args,
-            mem,
-        )),
+        } => {
+            if let Some(binding) = msg {
+                let res =
+                    binding
+                        .handler
+                        .call_ex(world.domain.id, ctx, handle, *type_id, op, args, None);
+                SlowDispatchOutcome::Result(finish_host_cap_result(world, res))
+            } else {
+                SlowDispatchOutcome::Result(dispatch_host_cap(
+                    world,
+                    ctx,
+                    handle,
+                    *type_id,
+                    *inner_handle,
+                    op,
+                    args,
+                    mem,
+                ))
+            }
+        }
         CapKind::HostObj(handler) => {
             let res = handler.call_ex(
                 world.domain.id,
@@ -8027,7 +8200,90 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         },
     ));
     let starter_handles = (temen_ir::handles::pack(0, 1), temen_ir::handles::pack(1, 1));
-    child_grants.extend(parsed_grants.grants);
+    // Universal B (`#3570`): when a parent grants a host capability carrying a `<slot>.msg`
+    // binding without explicitly granting `<slot>.msg`, derive an isolated per-child
+    // `SharedRegion` (charged to `child_budget`) and fresh handler bound to the child's
+    // `CapPool`. If the parent explicitly grants a *different* `SharedRegion` as `<slot>.msg`,
+    // rebind the child's host handler to that region; if it passes its own `<slot>.msg`, keep
+    // the passthrough binding verbatim.
+    let explicit_msg_regions: HashMap<String, Option<Arc<RuntimeSharedRegion>>> = parsed_grants
+        .grants
+        .iter()
+        .filter(|(g_name, _)| g_name.ends_with(".msg"))
+        .map(|(g_name, entry)| {
+            let reg = match &entry.kind {
+                CapKind::SharedRegion { region, .. } => Some(Arc::clone(region)),
+                _ => None,
+            };
+            (g_name.clone(), reg)
+        })
+        .collect();
+    let mut extra_msg_grants: Vec<(String, CapEntry)> = Vec::new();
+    for (g_name, mut entry) in parsed_grants.grants {
+        if let CapKind::Host {
+            msg: Some(ref mut binding),
+            ..
+        } = entry.kind
+        {
+            let msg_name = format!("{g_name}.msg");
+            match explicit_msg_regions.get(&msg_name) {
+                None => {
+                    let Ok(child_region) = RuntimeSharedRegion::try_mint_charged(
+                        binding.region.len(),
+                        world.runtime.alloc_region_id(),
+                        world.runtime.alloc_shared_mem_space(),
+                        &world.budgets,
+                        child_budget,
+                        &world.runtime.host_caps,
+                        world.runtime.region_factory(),
+                    ) else {
+                        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Room.errno()]);
+                    };
+                    let child_handler =
+                        (binding.make)(Arc::clone(&child_region) as Arc<dyn SharedBacking>);
+                    let _ = child_handler.bind_pool(temen_kernel::CapPool::new(
+                        Arc::clone(&world.budgets),
+                        child_budget,
+                    ));
+                    *binding = Arc::new(HostMsgBinding {
+                        region: Arc::clone(&child_region),
+                        make: Arc::clone(&binding.make),
+                        handler: child_handler,
+                    });
+                    extra_msg_grants.push((
+                        msg_name.clone(),
+                        CapEntry {
+                            type_id: cap_id::SHARED_REGION,
+                            label: Some(msg_name.clone()),
+                            kind: CapKind::SharedRegion {
+                                region: child_region,
+                                writable: true,
+                            },
+                            trust: TrustLabel::for_host_name(&msg_name),
+                        },
+                    ));
+                }
+                Some(Some(custom_region))
+                    if custom_region.region_id() != binding.region.region_id() =>
+                {
+                    let child_handler =
+                        (binding.make)(Arc::clone(custom_region) as Arc<dyn SharedBacking>);
+                    let _ = child_handler.bind_pool(temen_kernel::CapPool::new(
+                        Arc::clone(&world.budgets),
+                        child_budget,
+                    ));
+                    *binding = Arc::new(HostMsgBinding {
+                        region: Arc::clone(custom_region),
+                        make: Arc::clone(&binding.make),
+                        handler: child_handler,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        child_grants.push((g_name, entry));
+    }
+    child_grants.extend(extra_msg_grants);
     let child_empty_grants = parsed_grants.empty_grants;
     let child_end_post = parsed_grants.end_post;
 
@@ -8705,18 +8961,32 @@ fn invoke_offer_entry(
         CapKind::Host {
             type_id,
             inner_handle,
+            msg,
             ..
         } => {
-            let mem_arc = caller_world.guest_mem_arc();
-            SlowDispatchOutcome::Result(call_host_cap(
-                caller_world,
-                ctx,
-                *inner_handle,
-                *type_id,
-                mapped_op,
-                args,
-                mem_arc.as_deref(),
-            ))
+            if let Some(binding) = msg {
+                let res = binding.handler.call_ex(
+                    caller_world.domain.id,
+                    ctx,
+                    -1,
+                    *type_id,
+                    mapped_op,
+                    args,
+                    None,
+                );
+                SlowDispatchOutcome::Result(finish_host_cap_result(caller_world, res))
+            } else {
+                let mem_arc = caller_world.guest_mem_arc();
+                SlowDispatchOutcome::Result(call_host_cap(
+                    caller_world,
+                    ctx,
+                    *inner_handle,
+                    *type_id,
+                    mapped_op,
+                    args,
+                    mem_arc.as_deref(),
+                ))
+            }
         }
         CapKind::HostObj(handler) => {
             let mem_arc = caller_world.guest_mem_arc();
@@ -10291,6 +10561,16 @@ fn clone_bytecode_domain_inner(
     };
 
     // 2. Clone memory snapshot, powerbox, and execution state (`reply_twin` delivered to twin).
+    let mut child_pb = parent.powerbox.lock_read().clone_for_fork();
+    let msg_remaps = match fork_isolate_msg_regions(parent, &mut child_pb, budget) {
+        Ok(r) => r,
+        Err(e) => {
+            drop(lane_guard);
+            parent.budgets.refund_mem(budget, mem_bytes);
+            parent.budgets.refund_tasks(budget, 1);
+            return Err(e);
+        }
+    };
     let child_bmem = match parent_img.bytecode_mem.as_ref() {
         Some(m) => match parent.runtime.child_window() {
             Some(make) => {
@@ -10305,13 +10585,18 @@ fn clone_bytecode_domain_inner(
                     parent.budgets.refund_tasks(budget, 1);
                     return Err(errno::ENOMEM);
                 };
-                Some(m.clone_snapshot_into(region))
+                let cloned = m.clone_snapshot_into(region);
+                cloned.remap_aliased_regions(&msg_remaps);
+                Some(cloned)
             }
-            None => Some(m.clone_snapshot()),
+            None => {
+                let cloned = m.clone_snapshot();
+                cloned.remap_aliased_regions(&msg_remaps);
+                Some(cloned)
+            }
         },
         None => None,
     };
-    let child_pb = parent.powerbox.lock_read().clone_for_fork();
     let mut child_exec = parent_exec.clone();
     child_exec.deliver_results(&[reply_twin]);
 
@@ -10367,6 +10652,76 @@ fn clone_bytecode_domain_inner(
     // Keep `abandon` unused on success path (only invoked if pre-launch failed).
     let _ = twin.abandon;
     Ok((child_world, child_exec, lane_guard))
+}
+
+type RegionRemaps = Vec<(u64, Arc<dyn SharedBacking>)>;
+
+/// Isolate Universal B `<slot>.msg` regions for a forked twin (`#2970`):
+/// for every live `CapKind::Host { msg: Some(b), .. }` in `child_pb`, mint a fresh
+/// `RuntimeSharedRegion` charged to `budget`, copy the parent's current bytes into it so any
+/// pre-fork staged contents survive, build a fresh handler via `(b.make)(twin_region)` bound to
+/// `budget`'s `CapPool`, rebind all matching `CapKind::Host` and `CapKind::SharedRegion` entries
+/// in `child_pb` in place (preserving handle slots/generations), and return
+/// `(old_region_id, new_backing)` pairs so the caller can re-alias already-mapped pages.
+fn fork_isolate_msg_regions(
+    parent: &Arc<DomainWorld>,
+    child_pb: &mut Powerbox,
+    budget: BudgetId,
+) -> Result<RegionRemaps, i64> {
+    let sources: Vec<Arc<HostMsgBinding>> = child_pb
+        .caps
+        .iter_live()
+        .filter_map(|(_, e)| match &e.kind {
+            CapKind::Host { msg: Some(b), .. } => Some(Arc::clone(b)),
+            _ => None,
+        })
+        .collect();
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut remaps: HashMap<u64, Arc<HostMsgBinding>> = HashMap::new();
+    let mut buf = [0u8; 16 * 1024];
+    for b in sources {
+        let old_id = b.region.region_id();
+        if remaps.contains_key(&old_id) {
+            continue;
+        }
+        let len = b.region.len();
+        let twin_region = RuntimeSharedRegion::try_mint_charged(
+            len,
+            parent.runtime.alloc_region_id(),
+            parent.runtime.alloc_shared_mem_space(),
+            &parent.budgets,
+            budget,
+            &parent.runtime.host_caps,
+            parent.runtime.region_factory(),
+        )?;
+        let mut off = 0u64;
+        while off < len {
+            let step = ((len - off) as usize).min(buf.len());
+            b.region.read_into(off, &mut buf[..step]);
+            twin_region.write_from(off, &buf[..step]);
+            off += step as u64;
+        }
+        let twin_handler = (b.make)(Arc::clone(&twin_region) as Arc<dyn SharedBacking>);
+        let _ = twin_handler.bind_pool(temen_kernel::CapPool::new(
+            Arc::clone(&parent.budgets),
+            budget,
+        ));
+        remaps.insert(
+            old_id,
+            Arc::new(HostMsgBinding {
+                region: twin_region,
+                make: Arc::clone(&b.make),
+                handler: twin_handler,
+            }),
+        );
+    }
+    child_pb.remap_host_msg_bindings(&remaps);
+    Ok(remaps
+        .into_iter()
+        .map(|(old_id, b)| (old_id, Arc::clone(&b.region) as Arc<dyn SharedBacking>))
+        .collect())
 }
 
 /// Execute `fork` on `Engine::Bytecode` (Cooperative & Parallel): clones memory, powerbox, and
@@ -10480,6 +10835,17 @@ fn clone_cranelift_domain_frames_inner(
         return Err(errno::EAGAIN);
     };
 
+    let mut child_pb = parent.powerbox.lock_read().clone_for_fork();
+    let msg_remaps = match fork_isolate_msg_regions(parent, &mut child_pb, budget) {
+        Ok(r) => r,
+        Err(e) => {
+            drop(lane_guard);
+            parent.budgets.refund_mem(budget, mem_bytes);
+            parent.budgets.refund_tasks(budget, 1);
+            return Err(e);
+        }
+    };
+
     let (mapped, pages) = crate::durable::snapshot_guest_mem(parent_kmem.as_ref(), &[]);
     let res_log2 = parent_kmem.reserved_size().trailing_zeros() as u8;
     let init_log2 = compiled
@@ -10495,14 +10861,15 @@ fn clone_cranelift_domain_frames_inner(
         return Err(errno::ENOMEM);
     };
     if crate::durable::restore_guest_mem(child_kmem.as_ref(), mapped, &pages, &[]).is_err()
-        || parent_kmem.clone_aliases_into(&child_kmem).is_err()
+        || parent_kmem
+            .clone_aliases_into_with(&child_kmem, &msg_remaps)
+            .is_err()
     {
         drop(lane_guard);
         parent.budgets.refund_mem(budget, mem_bytes);
         parent.budgets.refund_tasks(budget, 1);
         return Err(errno::ENOMEM);
     }
-    let child_pb = parent.powerbox.lock_read().clone_for_fork();
     let cached_bc = parent_img.thaw_bytecode.get().cloned();
     drop(parent_img);
 
