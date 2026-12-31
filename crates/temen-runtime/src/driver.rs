@@ -3706,6 +3706,19 @@ impl DomainWorld {
         cf.freeze_epoch != my_epoch || cf.resume_after_wait
     }
 
+    /// True when a `WaitKey::Futex` woken by `WakeReason::Freeze` during parent `freeze_child`
+    /// with `REVOKE_EXTERNAL_REGIONS` targets a cut-external `SharedRegion`
+    /// (`space != self.mem_space`), so the waiter must complete with spurious `WAIT_OK` rather
+    /// than rewinding to re-execute `memory.wait` on a page that will be unmapped on thaw (`#3548`).
+    pub(crate) fn should_spurious_wake_futex_on_freeze(&self, key: WaitKey) -> bool {
+        matches!(key, WaitKey::Futex { space, .. } if space != self.mem_space)
+            && self
+                .child_freeze
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke_external_regions
+    }
+
     /// Capture canonical `v66` (or incremental `TAG_DELTA_BASE` delta) artifact bytes for a
     /// quiesced child domain during `Instantiator.freeze_child` (`#3548`).
     pub(crate) fn capture_parent_child_freeze_bytes(
@@ -6689,6 +6702,9 @@ fn step_carrier_once_inner<O: StepObserver>(
     let mut host_steps: u32 = 0;
 
     loop {
+        if world.is_frame_freezing() {
+            return CarrierPause::Frozen;
+        }
         if !parallel {
             if host_steps >= max_host_steps {
                 return CarrierPause::Yielded;
@@ -6994,7 +7010,11 @@ fn step_carrier_once_inner<O: StepObserver>(
                     RegisteredPark::Immediate(_) => {
                         world.maybe_activate_pending_freeze();
                         if world.is_frame_freezing() {
-                            task.exec.rewind_for_reexec();
+                            if world.should_spurious_wake_futex_on_freeze(key) {
+                                task.exec.deliver_i32(WAIT_OK);
+                            } else {
+                                task.exec.rewind_for_reexec();
+                            }
                             return CarrierPause::Frozen;
                         }
                         if !world.domain.poll_flags().is_empty() {
@@ -9681,11 +9701,21 @@ fn drive_parallel_loop(
                             }
                         }
                     }
-                    if matches!(
-                        kind,
-                        ParkKind::Futex | ParkKind::CapFutex { .. } | ParkKind::CapCall
-                    ) {
-                        task.exec.rewind_for_reexec();
+                    match kind {
+                        ParkKind::Futex => {
+                            if world.should_spurious_wake_futex_on_freeze(key) {
+                                task.exec.deliver_i32(WAIT_OK);
+                            } else {
+                                task.exec.rewind_for_reexec();
+                            }
+                        }
+                        ParkKind::CapFutex { .. } => {
+                            task.exec.deliver_results(&[i64::from(WAIT_OK)]);
+                        }
+                        ParkKind::CapCall => {
+                            task.exec.rewind_for_reexec();
+                        }
+                        ParkKind::Reexec | ParkKind::ServeWait | ParkKind::PageFault { .. } => {}
                     }
                     world.record_frozen_carrier_task(task);
                     let nres = world.active_result_types().len();
@@ -9744,11 +9774,23 @@ fn drive_parallel_loop(
                         })
                     else {
                         if world.is_frame_freezing() {
-                            if matches!(
-                                kind,
-                                ParkKind::Futex | ParkKind::CapFutex { .. } | ParkKind::CapCall
-                            ) {
-                                task.exec.rewind_for_reexec();
+                            match kind {
+                                ParkKind::Futex => {
+                                    if world.should_spurious_wake_futex_on_freeze(key) {
+                                        task.exec.deliver_i32(WAIT_OK);
+                                    } else {
+                                        task.exec.rewind_for_reexec();
+                                    }
+                                }
+                                ParkKind::CapFutex { .. } => {
+                                    task.exec.deliver_results(&[i64::from(WAIT_OK)]);
+                                }
+                                ParkKind::CapCall => {
+                                    task.exec.rewind_for_reexec();
+                                }
+                                ParkKind::Reexec
+                                | ParkKind::ServeWait
+                                | ParkKind::PageFault { .. } => {}
                             }
                             world.record_frozen_carrier_task(task);
                             let nres = world.active_result_types().len();
@@ -9765,7 +9807,14 @@ fn drive_parallel_loop(
                 if matches!(reason, WakeReason::Freeze) {
                     if world.trigger_frame_freeze() {
                         match kind {
-                            ParkKind::Futex | ParkKind::CapCall => {
+                            ParkKind::Futex => {
+                                if world.should_spurious_wake_futex_on_freeze(key) {
+                                    task.exec.deliver_i32(WAIT_OK);
+                                } else {
+                                    task.exec.rewind_for_reexec();
+                                }
+                            }
+                            ParkKind::CapCall => {
                                 task.exec.rewind_for_reexec();
                             }
                             ParkKind::CapFutex { .. } => {
@@ -10285,7 +10334,11 @@ pub(crate) fn drain_coop_queues<O: CoopQueueObserver>(
                 ParkKind::Futex => match reason {
                     WakeReason::Freeze => {
                         if p.entry.world.trigger_frame_freeze() {
-                            p.entry.task.exec.rewind_for_reexec();
+                            if p.entry.world.should_spurious_wake_futex_on_freeze(p.key) {
+                                p.entry.task.exec.deliver_i32(WAIT_OK);
+                            } else {
+                                p.entry.task.exec.rewind_for_reexec();
+                            }
                             runnable.push_back(p.entry);
                         } else if obs.on_entry_finished(
                             p.entry,
@@ -11019,11 +11072,10 @@ fn quiesce_freezing_child_in_coop(
             p.entry.world.refund_fuel(&mut p.entry.fuel);
             match p.kind {
                 ParkKind::Futex => {
-                    if revoke_ext
-                        && matches!(p.key, WaitKey::Futex { space, .. } if space != p.entry.world.mem_space)
+                    if p.entry.world.should_spurious_wake_futex_on_freeze(p.key)
+                        || (revoke_ext
+                            && matches!(p.key, WaitKey::Futex { space, .. } if space != p.entry.world.mem_space))
                     {
-                        // Spurious wake on thaw so the child checks region revocation cleanly
-                        // instead of re-executing `memory.wait` on an unmapped page (`#3548`).
                         p.entry.task.exec.deliver_i32(WAIT_OK);
                     } else {
                         p.entry.task.exec.rewind_for_reexec();
@@ -11449,7 +11501,11 @@ pub(crate) fn resume_inline_bytecode(
                                 .contains(temen_kernel::PollFlags::FREEZE))
                             && poll_world.trigger_frame_freeze() =>
                     {
-                        exec.rewind_for_reexec();
+                        if poll_world.should_spurious_wake_futex_on_freeze(key) {
+                            exec.deliver_i32(WAIT_OK);
+                        } else {
+                            exec.rewind_for_reexec();
+                        }
                         return freeze_inline_exec(
                             target_world,
                             fuel_world,
@@ -11479,7 +11535,11 @@ pub(crate) fn resume_inline_bytecode(
                         );
                         if matches!(reason, WakeReason::Freeze) && poll_world.trigger_frame_freeze()
                         {
-                            exec.rewind_for_reexec();
+                            if poll_world.should_spurious_wake_futex_on_freeze(key) {
+                                exec.deliver_i32(WAIT_OK);
+                            } else {
+                                exec.rewind_for_reexec();
+                            }
                             return freeze_inline_exec(
                                 target_world,
                                 fuel_world,

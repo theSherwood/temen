@@ -790,7 +790,12 @@ impl KernelBridge for CraneliftBridge {
         fuel: &mut FuelCell,
     ) -> Result<i32, BridgeErr> {
         if self.world.is_frame_freezing() {
-            return Err(BridgeErr::Freeze);
+            let key = self.world.futex_key(addr);
+            return Err(if self.world.should_spurious_wake_futex_on_freeze(key) {
+                BridgeErr::FreezeCompleted(i64::from(WAIT_OK))
+            } else {
+                BridgeErr::Freeze
+            });
         }
         // Validate alignment, NULL guard, and window bounds via hardware-backed `KernelMemory`.
         if self.kernel_mem().atomic_load(addr, width64).is_none() {
@@ -803,6 +808,13 @@ impl KernelBridge for CraneliftBridge {
         let deadline =
             (timeout_ns > 0).then(|| self.world.runtime.deadline_after(timeout_ns as u64));
         let key = self.world.futex_key(addr);
+        let futex_freeze_err = || {
+            if self.world.should_spurious_wake_futex_on_freeze(key) {
+                BridgeErr::FreezeCompleted(i64::from(WAIT_OK))
+            } else {
+                BridgeErr::Freeze
+            }
+        };
         let (ctx, kind) = current_ctx_and_kind();
         let owner_world = if kind == ContextKind::GuestFiber {
             &self.fuel_world
@@ -818,7 +830,7 @@ impl KernelBridge for CraneliftBridge {
         loop {
             self.world.maybe_activate_pending_freeze();
             if self.world.is_frame_freezing() {
-                return Err(BridgeErr::Freeze);
+                return Err(futex_freeze_err());
             }
             if self.caller_ended() {
                 return Err(Trap::Killed.into());
@@ -844,7 +856,7 @@ impl KernelBridge for CraneliftBridge {
                     if self.world.is_frame_freezing()
                         || (pf.contains(PollFlags::FREEZE) && self.world.trigger_frame_freeze())
                     {
-                        return Err(BridgeErr::Freeze);
+                        return Err(futex_freeze_err());
                     }
                     if pf.contains(PollFlags::PAUSED) {
                         self.wait_pause_gate(fuel)?;
@@ -876,7 +888,7 @@ impl KernelBridge for CraneliftBridge {
                             .ok_or_else(|| BridgeErr::from(Trap::FiberFault))?;
                         self.reacquire_single_after_park();
                         if self.world.is_frame_freezing() {
-                            return Err(BridgeErr::Freeze);
+                            return Err(futex_freeze_err());
                         }
                         let pf = self.world.domain.poll_flags();
                         if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
@@ -906,7 +918,7 @@ impl KernelBridge for CraneliftBridge {
                             .ok_or_else(|| BridgeErr::from(Trap::FiberFault))?;
                         self.reacquire_single_after_park();
                         if self.world.is_frame_freezing() {
-                            return Err(BridgeErr::Freeze);
+                            return Err(futex_freeze_err());
                         }
                         let pf = self.world.domain.poll_flags();
                         if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
@@ -940,7 +952,7 @@ impl KernelBridge for CraneliftBridge {
                             .ok_or_else(|| BridgeErr::from(Trap::FiberFault))?;
                         self.reacquire_single_after_park();
                         if self.world.is_frame_freezing() {
-                            return Err(BridgeErr::Freeze);
+                            return Err(futex_freeze_err());
                         }
                         let pf = self.world.domain.poll_flags();
                         if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
@@ -955,7 +967,7 @@ impl KernelBridge for CraneliftBridge {
                         }
                         if matches!(reason, WakeReason::Freeze) {
                             if self.world.trigger_frame_freeze() {
-                                return Err(BridgeErr::Freeze);
+                                return Err(futex_freeze_err());
                             }
                             return Err(self.terminal_trap(Trap::OutOfFuel).into());
                         }
@@ -2293,6 +2305,11 @@ impl CraneliftBridge {
                         Err(BridgeErr::Freeze) => {
                             return Ok(BridgeCapOutcome::Freeze {
                                 completed_results: None,
+                            });
+                        }
+                        Err(BridgeErr::FreezeCompleted(v)) => {
+                            return Ok(BridgeCapOutcome::Freeze {
+                                completed_results: Some(vec![v]),
                             });
                         }
                         Err(BridgeErr::Trap(t)) => return Err(t),
@@ -5672,6 +5689,10 @@ fn run_cranelift_resumed_exec(
                         Err(BridgeErr::Freeze) => {
                             return capture_or_trap(exec, &base_code, frame_kind);
                         }
+                        Err(BridgeErr::FreezeCompleted(v)) => {
+                            exec.deliver_results(&[v]);
+                            return capture_or_trap(exec, &base_code, frame_kind);
+                        }
                         Err(BridgeErr::Trap(t)) => {
                             return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
                         }
@@ -5714,7 +5735,7 @@ fn run_cranelift_resumed_exec(
                 } else {
                     match bridge.thread_join(handle, fuel) {
                         Ok((status, val)) => exec.deliver_results(&[status, val]),
-                        Err(BridgeErr::Freeze) => {
+                        Err(BridgeErr::Freeze | BridgeErr::FreezeCompleted(_)) => {
                             return capture_or_trap(exec, &base_code, frame_kind);
                         }
                         Err(BridgeErr::Trap(t)) => {
@@ -5730,7 +5751,7 @@ fn run_cranelift_resumed_exec(
             Step::FiberResume { handle, val, block } => {
                 match bridge.fiber_resume(handle, val, block, fuel, tls) {
                     Ok((status, rval)) => exec.deliver_results(&[i64::from(status), rval]),
-                    Err(BridgeErr::Freeze) => {
+                    Err(BridgeErr::Freeze | BridgeErr::FreezeCompleted(_)) => {
                         return capture_or_trap(exec, &base_code, frame_kind);
                     }
                     Err(BridgeErr::Trap(t)) => {
@@ -5928,7 +5949,9 @@ fn run_cranelift_resumed_exec(
             }
             Step::PageFault { addr } => match bridge.demand_page_miss(addr, 1, 0) {
                 Ok(()) => {}
-                Err(BridgeErr::Freeze) => return capture_or_trap(exec, &base_code, frame_kind),
+                Err(BridgeErr::Freeze | BridgeErr::FreezeCompleted(_)) => {
+                    return capture_or_trap(exec, &base_code, frame_kind)
+                }
                 Err(BridgeErr::Trap(t)) => {
                     return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
                 }
