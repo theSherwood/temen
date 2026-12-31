@@ -466,6 +466,20 @@ impl SharedBacking for RuntimeSharedRegion {
 
 // ---- Intra-domain `self.pipe` FIFO -------------------------------------------------------------
 
+struct PipeBudgetRefund {
+    budgets: Weak<BudgetTree>,
+    budget_id: BudgetId,
+    charged_bytes: u64,
+}
+
+impl Drop for PipeBudgetRefund {
+    fn drop(&mut self) {
+        if let Some(tree) = self.budgets.upgrade() {
+            tree.refund_mem(self.budget_id, self.charged_bytes);
+        }
+    }
+}
+
 struct PipeInner {
     buf: VecDeque<u8>,
     cap: usize,
@@ -476,6 +490,10 @@ struct PipeInner {
     bytes_written: u64,
     tap: Vec<u8>,
     tap_truncated: bool,
+    /// RAII `Budget.mem` lease for guest-minted `self.pipe()` FIFOs (`#3567`). Released
+    /// immediately when the final reader/writer end closes (or if `PipeState` drops before any
+    /// end attaches) so `RuntimeObserver` retaining an `Arc<PipeState>` does not pin budget.
+    refund: Option<PipeBudgetRefund>,
 }
 
 /// Bounded in-memory byte FIFO backing `CAP_SELF` op 16 (`pipe(fds_ptr)`).
@@ -513,8 +531,48 @@ impl PipeState {
                 bytes_written: 0,
                 tap: Vec::new(),
                 tap_truncated: false,
+                refund: None,
             }),
         })
+    }
+
+    /// Construct a guest-minted `self.pipe()` FIFO charged to `budgets` (`Budget.mem`, `#3567`).
+    /// Charges `cap.max(1)` bytes up front and refunds when both ends close (or on drop).
+    pub fn try_new_charged(
+        id: u64,
+        cap: usize,
+        readable_waitable: WaitableId,
+        writable_waitable: WaitableId,
+        waits: Arc<WaitIndex>,
+        budgets: &Arc<BudgetTree>,
+        budget_id: BudgetId,
+    ) -> Result<Arc<PipeState>, i64> {
+        let cap = cap.max(1);
+        let charge = cap as u64;
+        if !budgets.charge_mem(budget_id, charge) {
+            return Err(temen_ir::errno::ENOMEM);
+        }
+        Ok(Arc::new(PipeState {
+            id,
+            readable_waitable,
+            writable_waitable,
+            waits,
+            inner: Mutex::new(PipeInner {
+                buf: VecDeque::new(),
+                cap,
+                readers: 0,
+                writers: 0,
+                tap_limit: 0,
+                bytes_written: 0,
+                tap: Vec::new(),
+                tap_truncated: false,
+                refund: Some(PipeBudgetRefund {
+                    budgets: Arc::downgrade(budgets),
+                    budget_id,
+                    charged_bytes: charge,
+                }),
+            }),
+        }))
     }
 
     /// Construct a restored pipe from a snapshot's buffered bytes; caller then attaches each
@@ -541,6 +599,7 @@ impl PipeState {
                 bytes_written: 0,
                 tap: Vec::new(),
                 tap_truncated: false,
+                refund: None,
             }),
         })
     }
@@ -567,16 +626,23 @@ impl PipeState {
     }
 
     fn drop_end(&self, is_write: bool) {
-        let hit_zero = {
+        let (hit_zero, refund) = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if is_write {
+            let hit = if is_write {
                 st.writers = st.writers.saturating_sub(1);
                 st.writers == 0
             } else {
                 st.readers = st.readers.saturating_sub(1);
                 st.readers == 0
-            }
+            };
+            let refund = if st.readers == 0 && st.writers == 0 {
+                st.refund.take()
+            } else {
+                None
+            };
+            (hit, refund)
         };
+        drop(refund);
         if hit_zero {
             let wid = if is_write {
                 self.readable_waitable

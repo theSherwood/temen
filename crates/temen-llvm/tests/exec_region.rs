@@ -39,11 +39,14 @@ long __vm_instantiate_rec(int inst, long rec);
 long __vm_join(int inst, long child, long *status);
 long __vm_region_create(long len);
 long __vm_region_map(int r, long win_off, long region_off, long len, int prot);
+long __vm_region_map_any(int r, long region_off, long len, int prot, int repeat);
+long __vm_region_len(int r);
 long __vm_region_page_size(int r);
 "#;
 
 /// The ONE client binary: speaks the Universal B grouped `exec` interface + `"exec.msg"`.
-/// Never knows whether `"exec"` is backed by `host_exec`, `scripted_exec`, or a guest servicer.
+/// Discovers `"exec.msg"` size dynamically via `__vm_region_len` + `__vm_region_map_any` (`#3570`)
+/// and never knows whether `"exec"` is backed by `host_exec`, `scripted_exec`, or a guest servicer.
 fn c_client() -> String {
     format!(
         r#"{C_PRELUDE}
@@ -54,18 +57,20 @@ long TEMEN_OP(exec, read_err)(long job, long off, long cap);
 long TEMEN_OP(exec, status)(long job);
 long TEMEN_OP(exec, close)(long job);
 
-static char region_buf[1 << 17]; /* 128 KiB so a 64 KiB-aligned 64 KiB slice always fits */
-
-static char *map_msg_region(void) {{
+static char *map_msg_region(long *out_len) {{
   int h = __vm_cap_resolve("exec.msg", 8);
   if (h < 0) return (char *)0;
-  long base = ((long)region_buf + 65535L) & ~65535L;
-  if (__vm_region_map(h, base, 0, 65536, 3) < 0) return (char *)0;
+  long len = __vm_region_len(h);
+  if (len <= 0) return (char *)0;
+  long base = __vm_region_map_any(h, 0, len, 3, 1);
+  if (base < 0) return (char *)0;
+  *out_len = len;
   return (char *)base;
 }}
 
 int main(void) {{
-  char *msg = map_msg_region();
+  long msg_len = 0;
+  char *msg = map_msg_region(&msg_len);
   if (!msg) return -1;
 
   /* 1. echo hi -> "hi\n", exit 0 */
@@ -97,8 +102,8 @@ int main(void) {{
   long j3 = TEMEN_OP(exec, run)(0, 4, 0);
   if (j3 != -1) return -30;
 
-  /* 4. Oversized payload (> 64 KiB region) -> -E2BIG (-7) */
-  long j4 = TEMEN_OP(exec, run)(0, 4, 65536);
+  /* 4. Oversized payload (> region len) -> -E2BIG (-7) */
+  long j4 = TEMEN_OP(exec, run)(0, 4, msg_len);
   if (j4 != -7) return -40;
 
   return {SUCCESS_CODE};
@@ -464,5 +469,285 @@ fn one_clang_client_runs_unchanged_against_host_exec_and_guest_servicer() {
                 "{label} direct root on {backend:?}"
             );
         }
+    }
+}
+
+/// `#3570`: wirer overrides `<slot>.msg` size via `HostCap::with_msg_size(128 * 1024)`; client
+/// discovers the length dynamically via `__vm_region_len` + `__vm_region_map_any` and round-trips
+/// an 80 KiB payload (> 64 KiB default) through `cat`.
+#[test]
+fn wirer_configurable_msg_size_accepts_large_payload() {
+    let dir = work_dir("msg_size");
+    let src = format!(
+        r#"{C_PRELUDE}
+TEMEN_INTERFACE(exec, "{EXEC_IFACE_DESC}");
+long TEMEN_OP(exec, run)(long off, long argv_len, long stdin_len);
+long TEMEN_OP(exec, read_out)(long job, long off, long cap);
+long TEMEN_OP(exec, read_err)(long job, long off, long cap);
+long TEMEN_OP(exec, status)(long job);
+long TEMEN_OP(exec, close)(long job);
+
+int main(void) {{
+  int h = __vm_cap_resolve("exec.msg", 8);
+  if (h < 0) return -1;
+  long len = __vm_region_len(h);
+  if (len != 131072) return -2;
+  long base = __vm_region_map_any(h, 0, len, 3, 1);
+  if (base < 0) return -3;
+  char *msg = (char *)base;
+
+  /* Stage "cat" (3 bytes) + 80 KiB deterministic pattern at [0, 3 + 81920). */
+  const long payload = 81920;
+  msg[0] = 'c'; msg[1] = 'a'; msg[2] = 't';
+  for (long i = 0; i < payload; i++) {{
+    msg[3 + i] = (char)((i * 31 + 7) & 0x7f);
+  }}
+  long job = TEMEN_OP(exec, run)(0, 3, payload);
+  if (job < 0) return (int)job;
+
+  long got = 0;
+  while (got < payload) {{
+    long n = TEMEN_OP(exec, read_out)(job, 0, 16384);
+    if (n <= 0) return -10;
+    for (long i = 0; i < n; i++) {{
+      char want = (char)(((got + i) * 31 + 7) & 0x7f);
+      if (msg[i] != want) return -11;
+    }}
+    got += n;
+  }}
+  if (TEMEN_OP(exec, read_out)(job, 0, 16384) != 0) return -12;
+  if (TEMEN_OP(exec, status)(job) != 0) return -13;
+  if (TEMEN_OP(exec, close)(job) != 0) return -14;
+  return {SUCCESS_CODE};
+}}
+"#
+    );
+    let Some(ll) = clang_ll(&dir, "large_msg", &src) else {
+        return;
+    };
+    let m = translate(&ll, false);
+    let inst = temen_run::instantiate_with_imports(
+        m,
+        Imports::new().provide("exec", host_exec(&["cat"]).with_msg_size(128 * 1024)),
+    )
+    .expect("instantiate");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let r = inst
+            .run(backend, &RunConfig::default())
+            .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        assert_eq!(
+            r.outcome,
+            Outcome::Returned(vec![Value::I32(SUCCESS_CODE)]),
+            "{backend:?}: 128 KiB msg region must accept 80 KiB payload"
+        );
+    }
+}
+
+/// `#3570`: when a parent spawns two §14 children granting ONLY `("exec", h_exec)` without
+/// `"exec.msg"`, each child automatically receives its own isolated `"exec.msg"` `SharedRegion`
+/// and host handler — mutations written to child 1's `"exec.msg"` are invisible to child 2 and
+/// both children run `cat` concurrently without clobbering each other.
+#[test]
+fn isolated_multi_child_regrant_derives_distinct_msg_regions() {
+    let dir = work_dir("multi_child");
+    let child_src = format!(
+        r#"{C_PRELUDE}
+TEMEN_INTERFACE(exec, "{EXEC_IFACE_DESC}");
+long TEMEN_OP(exec, run)(long off, long argv_len, long stdin_len);
+long TEMEN_OP(exec, read_out)(long job, long off, long cap);
+long TEMEN_OP(exec, read_err)(long job, long off, long cap);
+long TEMEN_OP(exec, status)(long job);
+long TEMEN_OP(exec, close)(long job);
+
+int main(void) {{
+  int h = __vm_cap_resolve("exec.msg", 8);
+  if (h < 0) return -1;
+  long len = __vm_region_len(h);
+  if (len <= 0) return -2;
+  long base = __vm_region_map_any(h, 0, len, 3, 1);
+  if (base < 0) return -3;
+  char *msg = (char *)base;
+
+  /* Fresh isolated region must start zeroed (never carrying another child's or parent's sentinel). */
+  if (msg[4096] != 0) return -4;
+  msg[4096] = 'X';
+
+  msg[0] = 'c'; msg[1] = 'a'; msg[2] = 't';
+  msg[3] = 'o'; msg[4] = 'k';
+  long j = TEMEN_OP(exec, run)(0, 3, 2);
+  if (j < 0) return -10;
+  long n = TEMEN_OP(exec, read_out)(j, 64, 16);
+  if (n != 2 || msg[64] != 'o' || msg[65] != 'k') return -11;
+  if (TEMEN_OP(exec, status)(j) != 0) return -12;
+  if (TEMEN_OP(exec, close)(j) != 0) return -13;
+  return {SUCCESS_CODE};
+}}
+"#
+    );
+    let parent_src = format!(
+        r#"{C_PRELUDE}
+static unsigned rec1[16] __attribute__((aligned(8)));
+static unsigned rec2[16] __attribute__((aligned(8)));
+static unsigned grants[4];
+
+int main(void) {{
+  int inst = __vm_cap_resolve("vm", 2);
+  int budget = __vm_cap_resolve("budget", 6);
+  int child = __vm_cap_resolve("child", 5);
+  int ex = __vm_cap_resolve("exec", 4);
+  int pmsg = __vm_cap_resolve("exec.msg", 8);
+  if (inst < 0 || budget < 0 || child < 0 || ex < 0 || pmsg < 0) return -1;
+
+  /* Dirty parent's own exec.msg[4096] so any accidental aliasing is immediately caught. */
+  long plen = __vm_region_len(pmsg);
+  long pbase = __vm_region_map_any(pmsg, 0, plen, 3, 1);
+  if (pbase < 0) return -2;
+  ((char *)pbase)[4096] = 'P';
+
+  /* Grant ONLY ("exec", ex) — omit "exec.msg" so each child gets a fresh isolated region. */
+  grants[0] = (unsigned)(long)"exec";
+  grants[1] = 4;
+  grants[2] = (unsigned)ex;
+  grants[3] = 0;
+
+  unsigned words[16] = {{
+    0, ~0u, (unsigned)child, (unsigned)budget, (unsigned)(long)grants, 0, 1, 0,
+    0, 0, 0, 0, ~0u, 0, 0, 0
+  }};
+  for (int i = 0; i < 16; i++) {{ rec1[i] = words[i]; rec2[i] = words[i]; }}
+
+  long h1 = __vm_instantiate_rec(inst, (long)rec1);
+  long h2 = __vm_instantiate_rec(inst, (long)rec2);
+  if (h1 < 0 || h2 < 0) return -3;
+
+  long st1 = 0, st2 = 0;
+  long r1 = __vm_join(inst, h1, &st1);
+  long r2 = __vm_join(inst, h2, &st2);
+  if (st1 != 0 || st2 != 0) return -4;
+  if (r1 != {SUCCESS_CODE} || r2 != {SUCCESS_CODE}) return -5;
+  if (((char *)pbase)[4096] != 'P') return -6;
+  return {SUCCESS_CODE};
+}}
+"#
+    );
+    let Some(child_ll) = clang_ll(&dir, "iso_child", &child_src) else {
+        return;
+    };
+    let parent_ll = clang_ll(&dir, "iso_parent", &parent_src).expect("clang parent");
+    let child_mod = Arc::new(translate(&child_ll, true));
+    let parent_mod = translate(&parent_ll, false);
+    for drv in DRIVERS {
+        let got = run_parent(
+            &parent_mod,
+            &child_mod,
+            &[("exec", host_exec(&["cat"]))],
+            drv,
+        );
+        assert_eq!(
+            got,
+            Ok(SUCCESS_CODE),
+            "isolated multi-child exec re-grant on {drv:?}"
+        );
+    }
+}
+
+/// `#2970`: `fork()` isolates `<slot>.msg` on the twin: a pointer mapped to `"exec.msg"` BEFORE
+/// `fork()` stays valid in the twin, carries pre-fork staged bytes, is re-aliased to a distinct
+/// `SharedRegion` so twin mutations never alias the parent, and both parent and twin invoke
+/// `exec.run` through their own isolated host handlers across Bytecode and Cranelift JIT.
+#[test]
+fn fork_twin_gets_isolated_msg_region_and_remapped_va() {
+    let dir = work_dir("fork_iso");
+    let src = format!(
+        r#"{C_PRELUDE}
+TEMEN_INTERFACE(exec, "{EXEC_IFACE_DESC}");
+long TEMEN_OP(exec, run)(long off, long argv_len, long stdin_len);
+long TEMEN_OP(exec, read_out)(long job, long off, long cap);
+long TEMEN_OP(exec, read_err)(long job, long off, long cap);
+long TEMEN_OP(exec, status)(long job);
+long TEMEN_OP(exec, close)(long job);
+
+extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
+long __vm_pipe(int *fds);
+long __vm_read(int h, void *buf, long len);
+long __vm_write(int h, const void *buf, long len);
+int __vm_close(int h);
+
+int main(void) {{
+  int px = __vm_cap_resolve("posix", 5);
+  int mh = __vm_cap_resolve("exec.msg", 8);
+  if (px < 0 || mh < 0) return -1;
+  long len = __vm_region_len(mh);
+  if (len <= 0) return -2;
+  long base = __vm_region_map_any(mh, 0, len, 3, 1);
+  if (base < 0) return -3;
+  volatile char *msg = (volatile char *)base;
+
+  /* Stage sentinel bytes BEFORE fork() to verify copy-on-fork preservation. */
+  msg[1024] = 'P'; msg[1025] = 'R'; msg[1026] = 'E';
+
+  int p[2];
+  if (__vm_pipe(p) != 0) return -4;
+
+  long pid = __vm_host_call(px, 51, 0, 0, 0, 0); /* fork */
+  if (pid < 0) return -5;
+
+  if (pid == 0) {{
+    /* Twin: pre-fork sentinel survived, mutate it and run `cat` with "TWIN". */
+    char ok = 'O';
+    if (msg[1024] != 'P' || msg[1025] != 'R' || msg[1026] != 'E') ok = '1';
+    msg[1024] = 'T'; msg[1025] = 'W'; msg[1026] = 'N';
+    msg[0] = 'c'; msg[1] = 'a'; msg[2] = 't';
+    msg[3] = 'T'; msg[4] = 'W'; msg[5] = 'I'; msg[6] = 'N';
+    long j = TEMEN_OP(exec, run)(0, 3, 4);
+    if (j < 0) ok = '2';
+    else {{
+      long n = TEMEN_OP(exec, read_out)(j, 64, 16);
+      if (n != 4 || msg[64] != 'T' || msg[65] != 'W' || msg[66] != 'I' || msg[67] != 'N') ok = '3';
+      if (TEMEN_OP(exec, close)(j) != 0) ok = '4';
+    }}
+    __vm_write(p[1], &ok, 1);
+    __vm_close(p[1]);
+    __vm_host_call(px, 4, 0, 0, 0, 0); /* exit(0) */
+  }}
+
+  /* Parent: wait for twin's byte on pipe, then verify parent's msg was NOT clobbered. */
+  __vm_close(p[1]);
+  char got = 0;
+  if (__vm_read(p[0], &got, 1) != 1 || got != 'O') return -20 - (int)got;
+  __vm_close(p[0]);
+
+  if (msg[1024] != 'P' || msg[1025] != 'R' || msg[1026] != 'E') return -30;
+
+  msg[0] = 'c'; msg[1] = 'a'; msg[2] = 't';
+  msg[3] = 'P'; msg[4] = 'A'; msg[5] = 'R';
+  long j = TEMEN_OP(exec, run)(0, 3, 3);
+  if (j < 0) return -31;
+  long n = TEMEN_OP(exec, read_out)(j, 64, 16);
+  if (n != 3 || msg[64] != 'P' || msg[65] != 'A' || msg[66] != 'R') return -32;
+  if (TEMEN_OP(exec, close)(j) != 0) return -33;
+  return {SUCCESS_CODE};
+}}
+"#
+    );
+    let Some(ll) = clang_ll(&dir, "fork_iso", &src) else {
+        return;
+    };
+    let m = translate(&ll, false);
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let inst = temen_run::instantiate_with_imports(
+            m.clone(),
+            Imports::new().provide("exec", host_exec(&["cat"])),
+        )
+        .expect("instantiate");
+        let (px_cap, _posix) = temen_run::posix::posix_cap(0, 0, Vec::new());
+        let r = inst
+            .run_with_caps(backend, &RunConfig::default(), &[("posix", px_cap)])
+            .unwrap_or_else(|e| panic!("fork isolation on {backend:?}: {e}"));
+        assert_eq!(
+            r.outcome,
+            Outcome::Returned(vec![Value::I32(SUCCESS_CODE)]),
+            "fork twin must isolate <slot>.msg on {backend:?}"
+        );
     }
 }

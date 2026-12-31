@@ -702,41 +702,47 @@ fn wire_host_cap(
             type_id,
             backend: iface_backend,
         } => {
-            let inner = match iface_backend {
-                IfaceNativeBackend::Std(h) => *h,
+            let (op_names, op_sigs): (Vec<String>, Vec<temen_ir::FuncType>) =
+                shape.iter().cloned().unzip();
+            let vtable = Arc::new((op_names, op_sigs));
+            match iface_backend {
+                IfaceNativeBackend::Std(h) => {
+                    cfg.initial_grants.push(InitialGrant {
+                        name: name.to_string(),
+                        kind: GrantKind::HostVtable {
+                            type_id: *type_id,
+                            inner_handle: *h,
+                            vtable,
+                        },
+                    });
+                }
                 IfaceNativeBackend::Handler(make) => {
                     let h = *next_inner_handle;
                     *next_inner_handle += 1;
                     router.route_handle(*type_id, h, (make)());
-                    h
+                    cfg.initial_grants.push(InitialGrant {
+                        name: name.to_string(),
+                        kind: GrantKind::HostVtable {
+                            type_id: *type_id,
+                            inner_handle: h,
+                            vtable,
+                        },
+                    });
                 }
                 IfaceNativeBackend::WithMsgRegion { msg_size, make } => {
-                    let region =
-                        crate::descriptors::new_runtime_shared_region_typed(*msg_size as usize)
-                            .ok()?;
-                    let h = *next_inner_handle;
-                    *next_inner_handle += 1;
-                    let backing: Arc<dyn temen_kernel::SharedBacking> =
-                        Arc::clone(&region) as Arc<dyn temen_kernel::SharedBacking>;
-                    router.route_handle(*type_id, h, (make)(backing));
                     cfg.initial_grants.push(InitialGrant {
-                        name: format!("{name}.msg"),
-                        kind: GrantKind::SharedRegion(region),
+                        name: name.to_string(),
+                        kind: GrantKind::HostVtableWithMsg {
+                            type_id: *type_id,
+                            vtable,
+                            msg_size: *msg_size,
+                            make: Arc::clone(make),
+                        },
                     });
-                    h
                 }
-            };
-            let (op_names, op_sigs): (Vec<String>, Vec<temen_ir::FuncType>) =
-                shape.iter().cloned().unzip();
-            cfg.initial_grants.push(InitialGrant {
-                name: name.to_string(),
-                kind: GrantKind::HostVtable {
-                    type_id: *type_id,
-                    inner_handle: inner,
-                    vtable: Arc::new((op_names, op_sigs)),
-                },
-            });
-            // Grouped HostVtable auto-binds via `Powerbox::bind_imports_with_rules` step 1.
+            }
+            // Grouped HostVtable / HostVtableWithMsg auto-binds via
+            // `Powerbox::bind_imports_with_rules` step 1.
             Some(None)
         }
         RuntimeGrant::CapHandler {

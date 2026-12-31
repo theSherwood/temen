@@ -275,6 +275,7 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
             CapKind::Host {
                 type_id,
                 inner_handle,
+                msg,
                 ..
             } => match *type_id {
                 cap_id::ADDRESS_SPACE
@@ -301,9 +302,14 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
                         OpParks::Never
                     }
                 }
-                _ => caps
-                    .import_parks(*inner_handle, *type_id, &imp.name)
-                    .unwrap_or_else(|| caps.handler_parks(*inner_handle, *type_id)),
+                _ => {
+                    let h: &dyn CapHandler = match msg {
+                        Some(b) => b.handler.as_ref(),
+                        None => caps,
+                    };
+                    h.import_parks(*inner_handle, *type_id, &imp.name)
+                        .unwrap_or_else(|| h.handler_parks(*inner_handle, *type_id))
+                }
             },
             _ => OpParks::Otherwise,
         };
@@ -379,6 +385,7 @@ pub(crate) fn import_sync_flags(
                 CapKind::Host {
                     type_id,
                     inner_handle,
+                    msg,
                     ..
                 } => match *type_id {
                     cap_id::ADDRESS_SPACE
@@ -393,9 +400,13 @@ pub(crate) fn import_sync_flags(
                         .iter()
                         .all(|&op| op <= 2 && !stream_op_parks(pb, caps, op)),
                     _ => {
-                        let p = caps
+                        let h: &dyn CapHandler = match msg {
+                            Some(b) => b.handler.as_ref(),
+                            None => caps,
+                        };
+                        let p = h
                             .import_parks(*inner_handle, *type_id, &imp.name)
-                            .unwrap_or_else(|| caps.handler_parks(*inner_handle, *type_id));
+                            .unwrap_or_else(|| h.handler_parks(*inner_handle, *type_id));
                         p == OpParks::Never
                     }
                 },
