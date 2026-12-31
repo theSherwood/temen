@@ -933,12 +933,6 @@ fn translate_impl(
         reserve_top += EH_REGION_SIZE;
         b
     });
-    // #2961 — the serve stack a served op runs on ([`serve`]).
-    let serve_stack = ifaces.any_served().then(|| {
-        let b = reserve_top.next_multiple_of(16);
-        reserve_top = b + serve::SERVE_STACK_SIZE;
-        b
-    });
     let memcpy = hb.add(need_memcpy, synth_memcpy);
     let utoa = hb.add(need_printf || need_snprintf, synth_utoa);
     // `%s` needs a runtime strlen (synthesized alongside `utoa` for any `printf`); a direct
@@ -1244,61 +1238,12 @@ fn translate_impl(
     if let Some(eb) = eh_base {
         top = top.max(eb + EH_REGION_SIZE);
     }
-    if let Some(sb) = serve_stack {
-        top = top.max(sb + serve::SERVE_STACK_SIZE);
-    }
-    // The durable **shadow arena** (#1534): where a freeze/thaw run of this guest keeps its
-    // per-context shadow regions. Reserved only when the caller asks for one — placement is the
-    let need_window = any_frame
-        || !globals.is_empty()
-        || synth
-        || ctype.any()
-        || eh_base.is_some()
-        || locale_addr.is_some();
-    let memory = need_window.then(|| {
-        let log2 = (64 - (top - 1).leading_zeros()) as u8;
-        temen_ir::Memory { size_log2: log2 }
-    });
-    // Seed `POWERBOX_HEAP_BRK`/`TOP` to the window's mapped boundary when the C heap is linked;
-    // `temen_dlmalloc.c` advances them as `__vm_map_any` grows the high-water mark so snapshot
-    // tooling (`qjs_snapshot`) and DAP heap views observe live heap extent.
-    let heap_base = linked_heap
-        .then(|| memory.map(|mc| 1u64 << mc.size_log2))
-        .flatten();
-
-    // Prepend the synthesized powerbox entry (`_start`) at function 0: it receives the granted
-    // capability handles, stashes them (and seeds the heap), then calls `main(entry_sp)`.
+    // Assemble `funcs` into final index order (placeholder at 0 for `_start`, then defined
+    // functions, synthesized helpers, indirect dispatchers, and trap stubs) so
+    // `serve::any_handler_can_park` walks the exact final function table before sizing the window.
     if synth {
-        let main_idx = name2idx["main"];
-        let main_results = funcs[(main_idx - base) as usize].results.clone();
-        // The C++ global constructors (`@llvm.global_ctors`) `_start` runs before `main` (their
-        // funcrefs resolve through `name2idx`, now built).
-        let ctors = collect_global_ctors(m, &name2idx)?;
-        // Both entries share `StartBuilder`; `synth_start_argv` adds the §3e args-buffer → `argv[]`
-        // parsing for a `main(int, char**)`, `synth_start` is the plain `main(void)` entry. Both honor
-        // §14 child-entry mode (#1011 slice 3c) — the starter param + i64-status return — so a
-        // `main(argc, argv)` phase (e.g. `nifler p <in> <out>`) is `instantiate_module`-able too.
-        let build_start: StartBuilder = if wants_argv {
-            synth_start_argv
-        } else {
-            synth_start
-        };
-        let start = build_start(
-            main_idx,
-            &main_results,
-            entry_sp,
-            heap_base,
-            &ctors,
-            wants_envp,
-            stack_page,
-            tls_layout.root_base,
-            scratch,
-            opts.child_entry,
-        );
-        funcs.insert(0, start);
+        funcs.insert(0, Func::new(Vec::new(), Vec::new()));
     }
-    // Append the synthesized helpers built by `HelperBuilder` above — index and body order are
-    // coupled by construction (#2882).
     debug_assert_eq!(
         funcs.len() as u32 + helper_bodies.len() as u32 + dispatch_plans.len() as u32,
         next_helper,
@@ -1354,6 +1299,77 @@ fn translate_impl(
             });
         }
     }
+    // #2961 / #2964 — reserve either a single static 256 KiB serve stack (when no served op can
+    // park, keeping §10.2 direct handoff active) or a lock-free 64-slot demand-zero stack pool
+    // (when any served op can park, bounded by `ServeQueue`'s `SVC_QUEUE_CAP = 64`).
+    let serve_layout = ifaces.any_served().then(|| {
+        if serve::any_handler_can_park(&ifaces, &name2idx, &funcs) {
+            let mask_addr = reserve_top.next_multiple_of(8);
+            let pool_base = (mask_addr + 8).next_multiple_of(16);
+            reserve_top = pool_base + serve::SERVE_POOL_SIZE;
+            serve::ServeLayout::Pool {
+                mask_addr,
+                pool_base,
+            }
+        } else {
+            let sp = reserve_top.next_multiple_of(16);
+            reserve_top = sp + serve::SERVE_STACK_SIZE;
+            serve::ServeLayout::Single { sp }
+        }
+    });
+    if let Some(layout) = serve_layout {
+        top = top.max(layout.end());
+    }
+    // The durable **shadow arena** (#1534): where a freeze/thaw run of this guest keeps its
+    // per-context shadow regions. Reserved only when the caller asks for one — placement is the
+    let need_window = any_frame
+        || !globals.is_empty()
+        || synth
+        || ctype.any()
+        || eh_base.is_some()
+        || locale_addr.is_some()
+        || serve_layout.is_some();
+    let memory = need_window.then(|| {
+        let log2 = (64 - (top - 1).leading_zeros()) as u8;
+        temen_ir::Memory { size_log2: log2 }
+    });
+    // Seed `POWERBOX_HEAP_BRK`/`TOP` to the window's mapped boundary when the C heap is linked;
+    // `temen_dlmalloc.c` advances them as `__vm_map_any` grows the high-water mark so snapshot
+    // tooling (`qjs_snapshot`) and DAP heap views observe live heap extent.
+    let heap_base = linked_heap
+        .then(|| memory.map(|mc| 1u64 << mc.size_log2))
+        .flatten();
+
+    // Populate the synthesized powerbox entry (`_start`) at function 0: it receives the granted
+    // capability handles, stashes them (and seeds the heap), then calls `main(entry_sp)`.
+    if synth {
+        let main_idx = name2idx["main"];
+        let main_results = funcs[main_idx as usize].results.clone();
+        // The C++ global constructors (`@llvm.global_ctors`) `_start` runs before `main` (their
+        // funcrefs resolve through `name2idx`, now built).
+        let ctors = collect_global_ctors(m, &name2idx)?;
+        // Both entries share `StartBuilder`; `synth_start_argv` adds the §3e args-buffer → `argv[]`
+        // parsing for a `main(int, char**)`, `synth_start` is the plain `main(void)` entry. Both honor
+        // §14 child-entry mode (#1011 slice 3c) — the starter param + i64-status return — so a
+        // `main(argc, argv)` phase (e.g. `nifler p <in> <out>`) is `instantiate_module`-able too.
+        let build_start: StartBuilder = if wants_argv {
+            synth_start_argv
+        } else {
+            synth_start
+        };
+        funcs[0] = build_start(
+            main_idx,
+            &main_results,
+            entry_sp,
+            heap_base,
+            &ctors,
+            wants_envp,
+            stack_page,
+            tls_layout.root_base,
+            scratch,
+            opts.child_entry,
+        );
+    }
     // §3.5: import signatures live in the type section — intern each import's sig (a pure
     // function of its name, `import_sig`) and point its shape reference at the entry. #922: this
     // interns into the same shared `sig_types` accumulator the call sites used, so a `call.import`
@@ -1372,14 +1388,12 @@ fn translate_impl(
             }
         };
     }
-    // #2961 — each served interface: an impl-export whose ops are trampolines onto the serve stack.
-    let impl_exports = serve::impl_exports(
-        &ifaces,
-        &name2idx,
-        serve_stack.unwrap_or(0),
-        &sig_types,
-        &mut funcs,
-    );
+    // #2961 / #2964 — each served interface: an impl-export whose ops are trampolines onto the
+    // single serve stack or the 64-slot lock-free serve stack pool (built directly in canonical
+    // function-flat SSA, so the 0-based-to-flat conversion loop below skips `trampoline_start..`).
+    let trampoline_start = funcs.len();
+    let impl_exports =
+        serve::impl_exports(&ifaces, &name2idx, serve_layout, &sig_types, &mut funcs);
     // A link unit's function-symbol imports follow, each declared with the signature its call sites
     // were interned with (#1746).
     if let Some(link) = &link_ctx {
@@ -1480,7 +1494,7 @@ fn translate_impl(
         let fn_results: Vec<usize> = t.module.funcs.iter().map(|f| f.results.len()).collect();
         let imports = &t.module.imports;
         let types = &t.module.types;
-        for (fi, f) in t.module.funcs.iter_mut().enumerate() {
+        for (fi, f) in t.module.funcs[..trampoline_start].iter_mut().enumerate() {
             let starts = f.block_val_starts(&fn_results, imports, types);
             let fc = func_captures.get(&fi);
             for bi in 0..f.blocks.len() {
@@ -1517,7 +1531,6 @@ fn translate_impl(
     t.module.raise();
     // A constant an integer op reads is the op's immediate (#2585).
     t.module.fold_immediates();
-    serve::check_handlers(&t.module)?;
     Ok(t)
 }
 
