@@ -273,9 +273,9 @@ export function makeRunner({ module, memory, ex }) {
   };
 
   // `ctl` gets what the run's caller feeds it with while it goes (`stdinLater`).
-  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null, picLibs = null, modules = null } = {}, ctl) => {
-    if ((caps.length || stdinLater || onCap || capModule || picLibs?.length || modules) && !onramp && !warm) {
-      throw new Error('`caps`, `onCap`, `capModule`, `stdinLater`, `picLibs` and `modules` need the on-ramp or warm powerbox (`onramp` / `warm`)');
+  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null, picLibs = null, modules = null, budget = null } = {}, ctl) => {
+    if ((caps.length || stdinLater || onCap || capModule || picLibs?.length || modules || budget) && !onramp && !warm) {
+      throw new Error('`caps`, `onCap`, `capModule`, `stdinLater`, `picLibs`, `modules` and `budget` need the on-ramp or warm powerbox (`onramp` / `warm`)');
     }
     if (onCap && capModule) throw new Error('JS capabilities are answered by `onCap` or by `capModule`, not both');
     // A stop asked for a run before this one is withdrawn before this one starts, and what the page
@@ -385,6 +385,9 @@ export function makeRunner({ module, memory, ex }) {
           const rc = ex.temen_onramp_stage_module(np, nb.length, mp, bytes.length);
           if (rc !== 0) throw new Error(`temen_onramp_stage_module(${name}) failed (${rc})`);
         }
+      }
+      if (budget) {
+        ex.temen_onramp_stage_budget(BigInt(budget[0]), BigInt(budget[1]), BigInt(budget[2]));
       }
       const sin = stdin || new Uint8Array(0);
       const sptr = parAlloc(sin.length);

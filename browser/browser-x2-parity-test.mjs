@@ -859,6 +859,7 @@ block 0 () {
       tierup: true,
       picLibs: [picLib],
       modules: { child_a: picProg(10, 6), child_b: picProg(100, 6) },
+      budget: [-1n, -1n, -1n],
     });
     out.x2Pic = {
       rootVal: rRoot.value.toString(),
