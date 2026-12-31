@@ -70,6 +70,8 @@ temen-snapshot = { workspace = true }
 temen-leng = { path = "../temen-leng" }
 # #3020: `child_fiber_stacks.rs` reads the live control-stack count. Test-only.
 temen-fiber.workspace = true
+# #3549: native Cranelift + Bytecode verification of the RV64GC Linux guest asset.
+temen-rv64.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Real `map`/`unmap`/`protect` for the Memory capability (§3e): `mprotect` on the JIT window
@@ -130,3 +132,7 @@ path = "tests/child_records.rs"
 [[test]]
 name = "jit_child_code"
 path = "tests/jit_child_code.rs"
+
+[[test]]
+name = "linux_rv64"
+path = "tests/linux_rv64.rs"

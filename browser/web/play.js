@@ -1720,6 +1720,18 @@ JMP2r
       },
     ],
   },
+  "Linux (RV64GC / VirtIO)": {
+    category: "Systems",
+    kind: "session",
+    editable: false,
+    url: "./assets/linux_rv64.temen",
+    pickFile: "Kernel Image",
+    pickFileName: "Image",
+    mouse: true,
+    jit: true,
+    mode: "io",
+    desc: "Personality-agnostic RV64GC + Sv39 Linux virtual machine (`crates/temen-rv64`) compiled through Temen's LLVM on-ramp into a 186 KiB verified module (`linux_rv64.temen`). Boots S-mode Sv39 with SBI v0.2, FDT v17, Goldfish RTC (virtual running time across freezes), and all 6 VirtIO-MMIO host-I/O seams (`virtio-gpu`, `virtio-input` EV_ABS/EV_KEY, `virtio-9p` 9P2000.L, `virtio-net`, `virtio-rng`, `virtio-blk`). Runs the built-in Sv39 graphical guest immediately, or drop a Buildroot RV64GC Linux 6.x `Image` (built with `crates/temen-run/demos/linux_rv64/buildroot/build_buildroot.sh`), with live wasm-JIT, frame scrubbing, and canonical v66 freeze/thaw.",
+  },
   "GNU Bash 5.2 Terminal": {
     category: "Systems",
     kind: "bash-studio",

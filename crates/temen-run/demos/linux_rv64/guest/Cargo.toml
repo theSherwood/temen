@@ -1,0 +1,18 @@
+[package]
+name = "linux-rv64-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+temen-rv64 = { path = "../../../../temen-rv64" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+overflow-checks = false
+
+[workspace]
