@@ -181,37 +181,43 @@ impl LifecycleHooks for PosixHooks {
         if domain.0 != self.owner_domain.load(Ordering::Acquire) {
             return;
         }
-        let (term_sig, pgid, ppid, dropped_fds, dropped_dirs) = {
+        let (dropped_fds, dropped_dirs) = {
             let mut c = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
             // Only non-root child processes transitioning `Live -> Zombie` drop their open
             // descriptors here (`#2885`, `#2894`); the root process (`pid == 1`) keeps `fds`
             // intact until the embedder drops `Posix` so durable freeze (`Posix::capture_state`)
             // can snapshot open descriptors after `run()` returns.
-            let (fds, dirs) = if self.pid != 1 {
+            if self.pid != 1 {
                 (std::mem::take(&mut c.fds), std::mem::take(&mut c.dirs))
             } else {
                 (Vec::new(), Vec::new())
-            };
-            (c.term_sig, c.pgid, c.ppid, fds, dirs)
+            }
         };
         drop(dropped_fds);
         drop(dropped_dirs);
-        let encoded: i32 = match term_sig {
-            Some(sig) => sig & 0x7f,
-            None => match exit {
-                ContextExit::Exited(code) => (code & 0xff) << 8,
-                ContextExit::Returned(vals) => {
-                    ((vals.first().copied().unwrap_or(0) & 0xff) << 8) as i32
-                }
-                ContextExit::Trapped(KernelTrap::Exit(code)) => (code & 0xff) << 8,
-                ContextExit::Trapped(KernelTrap::Killed) => SIGKILL & 0x7f,
-                ContextExit::Trapped(_) => (128 & 0xff) << 8,
-            },
-        };
         let mut chld_wakes: Vec<(DomainControl, WaitableId)> = Vec::new();
         let mut fn_wakes: Vec<Arc<dyn Fn() + Send + Sync>> = Vec::new();
         {
             let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+            // `#3563`: snapshot `(term_sig, pgid, ppid)` strictly under `World::lock` (matching
+            // the global `World -> Proc` lock order) so concurrent parent exit reparenting
+            // (`cp.ppid = 1`), `setpgid`, or `kill` can never race with `Live -> Zombie`.
+            let (term_sig, pgid, ppid) = {
+                let c = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
+                (c.term_sig, c.pgid, c.ppid)
+            };
+            let encoded: i32 = match term_sig {
+                Some(sig) => sig & 0x7f,
+                None => match exit {
+                    ContextExit::Exited(code) => (code & 0xff) << 8,
+                    ContextExit::Returned(vals) => {
+                        ((vals.first().copied().unwrap_or(0) & 0xff) << 8) as i32
+                    }
+                    ContextExit::Trapped(KernelTrap::Exit(code)) => (code & 0xff) << 8,
+                    ContextExit::Trapped(KernelTrap::Killed) => SIGKILL & 0x7f,
+                    ContextExit::Trapped(_) => (128 & 0xff) << 8,
+                },
+            };
             // `#2891`: only transition `Live -> Zombie` when `w.procs[&self.pid]` still holds
             // *this* process, so a stale/colliding exit hook can never overwrite another entry.
             if self.pid != 1 {
