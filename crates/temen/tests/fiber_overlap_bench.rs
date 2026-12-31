@@ -48,6 +48,10 @@ type InFlightMap = HashMap<ContextId, (WaitableId, Option<i64>)>;
 /// then wakes the parked context via `WaitIndex::notify_all` (replaces retired `Blocking`).
 struct SleepMixCap {
     delay: Duration,
+    /// When `true`, synchronize with the spawned worker so it completes and calls `notify_all`
+    /// *before* `call` returns `CapOutcome::Park` — deterministically forcing `#3429`'s lost-wake
+    /// interleaving unless `CapHandler::still_waiting` is implemented.
+    complete_before_return: bool,
     punts: AtomicU64,
     next_waitable: AtomicU64,
     ctl: Mutex<Option<DomainControl>>,
@@ -56,8 +60,13 @@ struct SleepMixCap {
 
 impl SleepMixCap {
     fn new(delay: Duration) -> Arc<Self> {
+        Self::with_mode(delay, false)
+    }
+
+    fn with_mode(delay: Duration, complete_before_return: bool) -> Arc<Self> {
         Arc::new(Self {
             delay,
+            complete_before_return,
             punts: AtomicU64::new(0),
             next_waitable: AtomicU64::new(0x5000_0001),
             ctl: Mutex::new(None),
@@ -105,7 +114,7 @@ impl CapHandler for SleepMixCap {
         let delay = self.delay;
         let ctl = self.ctl.lock().unwrap().clone();
         let in_flight = Arc::clone(&self.in_flight);
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
@@ -121,11 +130,22 @@ impl CapHandler for SleepMixCap {
                     .notify_all(WaitKey::Object(wid), WakeReason::Ready);
             }
         });
+        if self.complete_before_return {
+            let _ = handle.join();
+        }
         CapOutcome::Park {
             key: WaitKey::Object(wid),
             deadline: None,
             interruptible: false,
         }
+    }
+
+    fn still_waiting(&self, key: WaitKey) -> bool {
+        let WaitKey::Object(wid) = key else {
+            return true;
+        };
+        let map = self.in_flight.lock().unwrap();
+        map.values().any(|&(w, res)| w == wid && res.is_none())
     }
 }
 
@@ -261,7 +281,10 @@ fn want(n: u64) -> i64 {
 }
 
 fn run_blocking(eng: Engine, mode: RunMode) -> (i64, u64) {
-    let cap = SleepMixCap::new(BLOCK);
+    run_blocking_with(eng, mode, SleepMixCap::new(BLOCK))
+}
+
+fn run_blocking_with(eng: Engine, mode: RunMode, cap: Arc<SleepMixCap>) -> (i64, u64) {
     let cap_ctl = Arc::clone(&cap);
     let h = handles::pack(0, 1) as i32 as i64;
     let cfg = RunConfig {
@@ -378,6 +401,38 @@ fn the_fiber_lane_punts_on_every_engine() {
         ),
     ] {
         let (got, punts) = run_blocking(eng, mode);
+        assert_eq!(got, w, "{label}: checksum");
+        assert_eq!(punts, N, "{label}: one punt per fiber");
+    }
+}
+
+/// Regression for `#3429`: when the offload worker finishes and calls `notify_all` *before*
+/// `WaitIndex::register_object_checked` registers the parked fiber, `CapHandler::still_waiting`
+/// must return `false` so the wake is never lost and the fiber never hangs forever.
+#[test]
+fn sleep_mix_cap_fast_completion_before_park_registration_never_loses_wake_3429() {
+    let m = parse(&fiber_lane(N));
+    let w = want(N);
+
+    for (label, eng, mode) in [
+        (
+            "bytecode-coop",
+            compile_bytecode(&m).expect("bytecode"),
+            RunMode::Cooperative,
+        ),
+        (
+            "bytecode-par",
+            compile_bytecode(&m).expect("bytecode"),
+            RunMode::Parallel,
+        ),
+        (
+            "cranelift",
+            compile_cranelift(&m).expect("cranelift"),
+            RunMode::Parallel,
+        ),
+    ] {
+        let cap = SleepMixCap::with_mode(Duration::ZERO, true);
+        let (got, punts) = run_blocking_with(eng, mode, cap);
         assert_eq!(got, w, "{label}: checksum");
         assert_eq!(punts, N, "{label}: one punt per fiber");
     }
