@@ -15,14 +15,22 @@
 
 extern int __vm_cap_resolve(const char *name, long len);
 extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
+extern long __vm_region_len(int r);
+extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
 extern long write(int fd, const void *buf, unsigned long n);
 extern void exit(int code);
+
+const char __temen_iface__fs[] =
+    "fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); close: (i64) -> (i64) }";
+extern long __temen_op__fs__open(long path_off, long path_len, long flags);
+extern long __temen_op__fs__read(long fd, long buf_off, long len);
+extern long __temen_op__fs__close(long fd);
 
 #define ROM_MAX 0xff00
 #define TAL_MAX (1 << 20)
 
 static Uxn u;
-static int disp, kbd, mouse, fs;
+static int disp, kbd, mouse;
 static int asm_failed; /* boot.tal did not assemble: the first tick reports it and exits */
 
 void varvara_console_write(const Uint8 *buf, int len) { write(1, buf, (unsigned long)len); }
@@ -69,31 +77,50 @@ static Uint8 key_of(int code, Uint8 buttons) {
   }
 }
 
+static long fs_read_all(long fd, char *dst, long max_len, char *msg, long msg_cap) {
+  long got = 0;
+  while (got < max_len) {
+    long want = max_len - got;
+    if (want > msg_cap) want = msg_cap;
+    long n = __temen_op__fs__read(fd, 0, want);
+    if (n <= 0) break;
+    for (long i = 0; i < n; i++) dst[got + i] = msg[i];
+    got += n;
+  }
+  return got;
+}
+
 int main(void) {
   disp = __vm_cap_resolve("display", 7);
   kbd = __vm_cap_resolve("keyboard", 8);
   mouse = __vm_cap_resolve("mouse", 5);
-  fs = __vm_cap_resolve("fs", 2);
+  int fs_msg = __vm_cap_resolve("fs.msg", 6);
   u.ram = malloc(UXN_BANKS * 0x10000);
   for (long i = 0; i < UXN_BANKS * 0x10000; i++) u.ram[i] = 0;
   varvara_init(&u);
-  if (fs >= 0) {
-    static const char tal[] = "boot.tal", rom[] = "boot.rom";
-    long fd = __vm_host_call(fs, 0, (long)tal, 8, 0, 0);
-    if (fd >= 0) { /* Uxntal source: read it all, assemble straight into bank 0 */
-      char *src = malloc(TAL_MAX);
-      long got = 0, n;
-      while (got < TAL_MAX && (n = __vm_host_call(fs, 1, fd, (long)(src + got), TAL_MAX - got, 0)) > 0)
-        got += n;
-      __vm_host_call(fs, 4, fd, 0, 0, 0);
-      int rom_len;
-      asm_failed = !uxnasm_assemble(src, (int)got, u.ram, &rom_len);
-      free(src);
-    } else if ((fd = __vm_host_call(fs, 0, (long)rom, 8, 0, 0)) >= 0) {
-      long got = 0, n;
-      while (got < ROM_MAX && (n = __vm_host_call(fs, 1, fd, (long)(u.ram + 0x100 + got), ROM_MAX - got, 0)) > 0)
-        got += n;
-      __vm_host_call(fs, 4, fd, 0, 0, 0);
+  if (fs_msg >= 0) {
+    long cap = __vm_region_len(fs_msg);
+    long base = cap > 0 ? __vm_region_map_any(fs_msg, 0, cap, 3, 1) : -1;
+    if (base >= 0) {
+      char *m = (char *)base;
+      static const char tal[] = "boot.tal", rom[] = "boot.rom";
+      for (int i = 0; i < 8; i++) m[i] = tal[i];
+      long fd = __temen_op__fs__open(0, 8, 1);
+      if (fd >= 0) { /* Uxntal source: read it all, assemble straight into bank 0 */
+        char *src = malloc(TAL_MAX);
+        long got = fs_read_all(fd, src, TAL_MAX, m, cap);
+        __temen_op__fs__close(fd);
+        int rom_len;
+        asm_failed = !uxnasm_assemble(src, (int)got, u.ram, &rom_len);
+        free(src);
+      } else {
+        for (int i = 0; i < 8; i++) m[i] = rom[i];
+        fd = __temen_op__fs__open(0, 8, 1);
+        if (fd >= 0) {
+          fs_read_all(fd, (char *)(u.ram + 0x100), ROM_MAX, m, cap);
+          __temen_op__fs__close(fd);
+        }
+      }
     }
   }
   if (!asm_failed) uxn_eval(&u, 0x100);

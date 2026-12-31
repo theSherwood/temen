@@ -16,11 +16,9 @@ use temen_runtime::{
 const HANDLE_DISPLAY: i32 = 100;
 const HANDLE_KEYBOARD: i32 = 101;
 const HANDLE_MOUSE: i32 = 102;
-const HANDLE_FS: i32 = 103;
 const HANDLE_CLOCK: i32 = 104;
 const TYPE_DISPLAY: u32 = cap_id::GUEST_IMPL_BASE;
 const TYPE_INPUT: u32 = cap_id::GUEST_IMPL_BASE;
-const TYPE_FS: u32 = cap_id::GUEST_IMPL_BASE;
 
 type FrameLog = Arc<Mutex<Vec<(u32, u32, Vec<u8>)>>>;
 
@@ -57,7 +55,7 @@ impl CapHandler for Rv64CapBridge {
                 CapOutcome::Ready(vec![-1])
             }
             HANDLE_CLOCK => CapOutcome::Ready(vec![1_750_000_000_000_000_000]),
-            HANDLE_KEYBOARD | HANDLE_MOUSE | HANDLE_FS => CapOutcome::Ready(vec![-1]),
+            HANDLE_KEYBOARD | HANDLE_MOUSE => CapOutcome::Ready(vec![-1]),
             _ => self.pb.call(domain, ctx, handle, type_id, op, args, mem),
         }
     }
@@ -135,13 +133,7 @@ fn make_cfg(frames: FrameLog) -> (RunConfig, Arc<StdPowerbox>) {
                 inner_handle: HANDLE_MOUSE,
             },
         },
-        InitialGrant {
-            name: "fs".into(),
-            kind: GrantKind::Host {
-                type_id: TYPE_FS,
-                inner_handle: HANDLE_FS,
-            },
-        },
+        temen_fs::MemFsHandle::new(false).initial_grant("fs"),
         InitialGrant {
             name: "memory".into(),
             kind: GrantKind::AddressSpace {

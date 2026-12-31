@@ -238,47 +238,35 @@ block 3 (vi2: i64) {
   }
 }";
 
-/// #1455 — a guest that holds a **host capability**: it opens a scratch file through the `vm_fs` seam
-/// (chibicc's `__vm_fs` builtin shape — a flat `call.sym` with the fs op in arg0) and appends one byte
-/// per iteration, accumulating the bytes written at 16384. Every iteration therefore crosses the
-/// capability boundary, on both sides of every stride boundary.
-///
-/// Before #1455's ladder half this run was **not checkpointable at all**: `Host::checkpoint_safe`
-/// required `host_procs.is_empty()`, so the ladder self-disabled the moment the powerbox granted
-/// `vm_fs` and every `seek`/`step_back` replayed from clock 0. That is the class, not the corner: a
-/// debugged C program that does file I/O is in it, and so is every playground reactor.
+/// #1455 / #3568 — a guest that holds a **host capability**: it opens a scratch file through the
+/// Universal B grouped `fs` interface + `fs.msg` `SharedRegion` and appends one byte per iteration,
+/// accumulating the bytes written at 16384. Every iteration crosses the capability boundary, on
+/// both sides of every stride boundary.
 const FILE_WRITE_LOOP: &str = r#"
 memory 16
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface { open: 0, write: 0 }
+import 0 interface "fs" 1
+data 16420 "fs.msg"
 func (i64) -> (i64) {
 block 0 (vn: i64) {
   vzero = i64.const 0
-  vpath = i64.const 16400
+  vone = i64.const 1
+  vmp = i64.const 16420
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vzero, vrlen, vprot)
   vcf = i32.const 102
-  i32.store8 vpath vcf
-  vnp = i64.const 16420
-  vcv = i32.const 118
-  i32.store8 vnp vcv
-  vn1 = i64.const 16421
-  vcm = i32.const 109
-  i32.store8 vn1 vcm
-  vn2 = i64.const 16422
-  vcu = i32.const 95
-  i32.store8 vn2 vcu
-  vn3 = i64.const 16423
-  vcf2 = i32.const 102
-  i32.store8 vn3 vcf2
-  vn4 = i64.const 16424
-  vcs = i32.const 115
-  i32.store8 vn4 vcs
-  vwbuf = i64.const 16440
+  i32.store8 vbase vcf
+  vw_off = i64.const 32
+  vwbuf = i64.add vbase vw_off
   vbA = i32.const 65
   i32.store8 vwbuf vbA
-  vnl = i64.const 5
-  vh = self.resolve vnp vnl
-  vopen = i64.const 0
-  vplen = i64.const 1
   vflags = i64.const 19
-  vfd = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vopen, vpath, vplen, vflags, vzero)
+  vfd = call.import 0.open (vzero, vone, vflags)
   vacc0 = i64.const 0
   br 1(vn, vacc0, vfd)
 }
@@ -290,14 +278,9 @@ block 2 (vsum: i64) {
   return vsum
 }
 block 3 (vi2: i64, vacc2: i64, vfd2: i64) {
-  vnp2 = i64.const 16420
-  vnl2 = i64.const 5
-  vh2 = self.resolve vnp2 vnl2
-  vwbuf2 = i64.const 16440
+  vw_off2 = i64.const 32
   vone2 = i64.const 1
-  vzero2 = i64.const 0
-  vwrite = i64.const 2
-  vwn = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh2 (vwrite, vfd2, vwbuf2, vone2, vzero2)
+  vwn = call.import 0.write (vfd2, vw_off2, vone2)
   vsum = i64.add vacc2 vwn
   vcell = i64.const 16384
   i64.store vcell vsum
@@ -308,34 +291,29 @@ block 3 (vi2: i64, vacc2: i64, vfd2: i64) {
 }
 "#;
 
-/// The **threaded** twin of [`FILE_WRITE_LOOP`]: the root opens nothing, each of two spawned workers
-/// opens the scratch file through `vm_fs` and appends bytes in a loop, accumulating into the shared
-/// counter at 16384. The scheduled engine's checkpoint consults the *same* `Host::admits_checkpoint`
-/// — over the root host and every child domain's — so admitting a named capability admits it here
-/// too; this pins that rather than assuming it (INVARIANTS #14).
+/// The **threaded** twin of [`FILE_WRITE_LOOP`]: the root maps `fs.msg` and spawns two workers
+/// that each open the scratch file through `fs` and append bytes in a loop, accumulating into the
+/// shared counter at 16384.
 const FILE_WRITE_THREADS: &str = r#"
 memory 16
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface { open: 0, write: 0 }
+import 0 interface "fs" 1
+data 16420 "fs.msg"
 func (i64) -> (i64) {
 block 0 (vn: i64) {
-  vpath = i64.const 16400
+  vzero = i64.const 0
+  vmp = i64.const 16420
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vzero, vrlen, vprot)
   vcf = i32.const 102
-  i32.store8 vpath vcf
-  vnp = i64.const 16420
-  vcv = i32.const 118
-  i32.store8 vnp vcv
-  vn1 = i64.const 16421
-  vcm = i32.const 109
-  i32.store8 vn1 vcm
-  vn2 = i64.const 16422
-  vcu = i32.const 95
-  i32.store8 vn2 vcu
-  vn3 = i64.const 16423
-  vcf2 = i32.const 102
-  i32.store8 vn3 vcf2
-  vn4 = i64.const 16424
-  vcs = i32.const 115
-  i32.store8 vn4 vcs
-  vwbuf = i64.const 16440
+  i32.store8 vbase vcf
+  vw_off = i64.const 32
+  vwbuf = i64.add vbase vw_off
   vbA = i32.const 65
   i32.store8 vwbuf vbA
   vsp = i64.const 0
@@ -350,15 +328,10 @@ block 0 (vn: i64) {
 }
 func (i64, i64) -> (i64) {
 block 0 (vsp: i64, vn: i64) {
-  vnp = i64.const 16420
-  vnl = i64.const 5
-  vh = self.resolve vnp vnl
   vzero = i64.const 0
-  vopen = i64.const 0
-  vpath = i64.const 16400
   vplen = i64.const 1
   vflags = i64.const 19
-  vfd = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vopen, vpath, vplen, vflags, vzero)
+  vfd = call.import 0.open (vzero, vplen, vflags)
   br 1(vn, vfd)
 }
 block 1 (vi: i64, vfd: i64) {
@@ -370,14 +343,9 @@ block 2 () {
   return vr
 }
 block 3 (vi2: i64, vfd2: i64) {
-  vnp2 = i64.const 16420
-  vnl2 = i64.const 5
-  vh2 = self.resolve vnp2 vnl2
-  vwbuf2 = i64.const 16440
+  vw_off2 = i64.const 32
   vone = i64.const 1
-  vzero2 = i64.const 0
-  vwrite = i64.const 2
-  vwn = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh2 (vwrite, vfd2, vwbuf2, vone, vzero2)
+  vwn = call.import 0.write (vfd2, vw_off2, vone)
   vaddr = i64.const 16384
   vc = i64.load vaddr
   vsum = i64.add vc vwn

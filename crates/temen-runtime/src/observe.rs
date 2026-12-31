@@ -705,7 +705,7 @@ fn describe_cap_entry(
                 cap_id::EXIT => "Exit",
                 cap_id::CLOCK => "Clock",
                 cap_id::ADDRESS_SPACE => "AddressSpace",
-                _ if name == "fs" || name == "vm_fs" => "MemFs",
+                _ if name == "fs" => "MemFs",
                 _ if name == "display" => "Display",
                 _ if name == "webgpu" => "WebGPU",
                 _ => "Host",

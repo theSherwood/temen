@@ -729,13 +729,7 @@ fn onramp_probe_grants(m: &temen_ir::Module) -> Vec<temen_runtime::InitialGrant>
             name: "addrspace".to_string(),
             kind: temen_runtime::GrantKind::AddressSpace { base: 0, size: win },
         },
-        temen_runtime::InitialGrant {
-            name: "vm_fs".to_string(),
-            kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
-                inner_handle: ONRAMP_CAP_VM_FS,
-            },
-        },
+        temen_fs::MemFsHandle::new(false).initial_grant("fs"),
     ];
     if m.imports.iter().any(|im| im.name.starts_with("vm_jit_")) {
         grants.push(temen_runtime::InitialGrant {
@@ -820,13 +814,17 @@ impl OnrampCaps {
     /// The cells a reactor's capabilities read and write, with `fs` serving one read-only base file
     /// through `temen-fs` (`#1719`).
     pub(crate) fn new(fs: Option<(String, Vec<u8>)>) -> OnrampCaps {
+        Self::with_fs_handle(fs.map(|(name, data)| {
+            temen_fs::MemFsHandle::with_base_file(name, std::sync::Arc::from(data))
+        }))
+    }
+
+    pub(crate) fn with_fs_handle(fs: Option<temen_fs::MemFsHandle>) -> OnrampCaps {
         OnrampCaps {
             frame: std::sync::Arc::new(std::sync::Mutex::new(None)),
             keys: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             mouse: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-            fs: fs.map(|(name, data)| {
-                temen_fs::MemFsHandle::with_base_file(name, std::sync::Arc::from(data))
-            }),
+            fs,
             #[cfg(target_arch = "wasm32")]
             gpu: webgpu::available(),
         }
@@ -919,16 +917,18 @@ impl OnrampCaps {
                 default_ctl: std::sync::Mutex::new(None),
             });
         for name in Self::NAMES {
+            if name == "fs" {
+                if let Some(fs) = self.fs.as_ref() {
+                    grants.push(fs.initial_grant("fs"));
+                }
+                continue;
+            }
             let (inner_handle, route_handler) = match name {
                 "display" => (ONRAMP_CAP_DISPLAY, std::sync::Arc::clone(&handler)),
                 "keyboard" => (ONRAMP_CAP_KEYBOARD, std::sync::Arc::clone(&handler)),
                 "mouse" => (ONRAMP_CAP_MOUSE, std::sync::Arc::clone(&handler)),
                 #[cfg(target_arch = "wasm32")]
                 "webgpu" if self.gpu => (ONRAMP_CAP_WEBGPU, std::sync::Arc::clone(&handler)),
-                "fs" => match self.fs.as_ref() {
-                    Some(fs) => (ONRAMP_CAP_FS, fs.cap_handler()),
-                    None => continue,
-                },
                 _ => continue,
             };
             router.route_handle(
@@ -952,8 +952,6 @@ const ONRAMP_CAP_KEYBOARD: i32 = 101;
 const ONRAMP_CAP_MOUSE: i32 = 102;
 #[cfg(target_arch = "wasm32")]
 const ONRAMP_CAP_WEBGPU: i32 = 103;
-pub(crate) const ONRAMP_CAP_FS: i32 = 104;
-pub(crate) const ONRAMP_CAP_VM_FS: i32 = 200;
 
 /// Distinct waitable namespace for browser WebGPU `op::WAIT` parking (`#2838`).
 #[cfg(target_arch = "wasm32")]
@@ -1514,9 +1512,8 @@ pub extern "C" fn temen_onramp_set_grant_instantiator(on: i32) {
 /// The on-ramp capabilities a card can be re-granted as a §14 child (#1720), by the names the
 /// powerbox registers them under. The rest stay with the root: `memory`/`addrspace`/`instantiator` are
 /// minted fresh for the child over its own window (a parent's names coordinates the child cannot use).
-const ONRAMP_NESTED_CAPS: [&str; 11] = [
-    "stdout", "stdin", "stderr", "exit", "display", "keyboard", "mouse", "webgpu", "fs", "vm_fs",
-    "jit",
+const ONRAMP_NESTED_CAPS: [&str; 10] = [
+    "stdout", "stdin", "stderr", "exit", "display", "keyboard", "mouse", "webgpu", "fs", "jit",
 ];
 
 const ONRAMP_CAP_DECLARED_BASE: i32 = 1000;
@@ -1526,7 +1523,7 @@ struct OnrampRuntime {
     cfg: temen_runtime::RunConfig,
     pb: std::sync::Arc<temen_runtime::StdPowerbox>,
     caps: OnrampCaps,
-    vm_fs: Option<temen_fs::MemFsHandle>,
+    fs: Option<temen_fs::MemFsHandle>,
 }
 
 /// Root executable shape for [`grant_onramp_caps_runtime_target`] (Invariant 15: one powerbox
@@ -1648,26 +1645,15 @@ fn grant_onramp_caps_runtime_target(
             ),
         });
     }
-    let vm_fs = if imports.iter().any(|im| im.name == "vm_fs") {
-        let memfs = temen_fs::MemFsHandle::new(false);
-        router.route_handle(
-            temen_ir::cap_id::GUEST_IMPL_BASE,
-            ONRAMP_CAP_VM_FS,
-            temen_fs::vm_fs_cap_handler(&memfs),
-        );
-        grants.push(temen_runtime::InitialGrant {
-            name: "vm_fs".to_string(),
-            kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
-                inner_handle: ONRAMP_CAP_VM_FS,
-            },
-        });
-        Some(memfs)
-    } else {
-        None
+    let fs_handle = match fs {
+        Some((name, data)) => Some(temen_fs::MemFsHandle::with_base_file(
+            name,
+            std::sync::Arc::from(data),
+        )),
+        None if imports.iter().any(|im| im.name == "fs") => Some(temen_fs::MemFsHandle::new(false)),
+        None => None,
     };
-
-    let caps = OnrampCaps::new(fs);
+    let caps = OnrampCaps::with_fs_handle(fs_handle.clone());
     caps.grant_runtime(&mut router, &mut grants);
 
     if ONRAMP_GRANT_INSTANTIATOR.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1690,10 +1676,15 @@ fn grant_onramp_caps_runtime_target(
         }
         if spawns_detached {
             if !has_budget {
+                let child_mem = win.saturating_add(if fs_handle.is_some() {
+                    temen_fs::FS_MSG_REGION_SIZE
+                } else {
+                    0
+                });
                 grants.push(temen_runtime::InitialGrant {
                     name: "budget".to_string(),
                     kind: temen_runtime::GrantKind::BudgetLimits(temen_kernel::Limits {
-                        mem: win,
+                        mem: child_mem,
                         ..temen_kernel::Limits::default()
                     }),
                 });
@@ -1800,7 +1791,7 @@ fn grant_onramp_caps_runtime_target(
         cfg,
         pb,
         caps,
-        vm_fs,
+        fs: fs_handle,
     })
 }
 
@@ -2228,7 +2219,7 @@ fn coop_open_fs(c: &'static ProgramCache, image: &[u8], argv: &[&[u8]], shared: 
             install_coop_session(CoopTierupRun {
                 owner: Owner::Own(Some(back)),
                 pb: Some(pb),
-                vm_fs: Some(fs),
+                fs: Some(fs),
                 programs: leaves,
                 shared,
                 ..CoopTierupRun::over(run)
@@ -2600,14 +2591,6 @@ fn pg_runtime_setup(
     let (files, dirs) = temen_fs::decode_image(image).map_err(|_| STATUS_DECODE_ERR)?;
     let fs_handle = temen_fs::MemFsHandle::seeded(&files, &dirs);
     let pb = temen_runtime::StdPowerbox::new(stdin.to_vec());
-    let mut router = temen_runtime::CapRouter::new();
-    router
-        .with_fallback(std::sync::Arc::clone(&pb) as std::sync::Arc<dyn temen_runtime::CapHandler>);
-    router.route_handle(
-        temen_ir::cap_id::GUEST_IMPL_BASE,
-        ONRAMP_CAP_FS,
-        fs_handle.cap_handler(),
-    );
     let mut initial_grants = vec![
         temen_runtime::InitialGrant {
             name: "stdout".to_string(),
@@ -2637,13 +2620,7 @@ fn pg_runtime_setup(
                 size: u64::MAX,
             },
         },
-        temen_runtime::InitialGrant {
-            name: "fs".to_string(),
-            kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
-                inner_handle: ONRAMP_CAP_FS,
-            },
-        },
+        fs_handle.initial_grant("fs"),
     ];
     if m.imports.iter().any(|im| im.name == "stderr") {
         initial_grants.push(temen_runtime::InitialGrant {
@@ -2654,22 +2631,8 @@ fn pg_runtime_setup(
             },
         });
     }
-    if m.imports.iter().any(|im| im.name == "vm_fs") {
-        router.route_handle(
-            temen_ir::cap_id::GUEST_IMPL_BASE,
-            ONRAMP_CAP_VM_FS,
-            temen_fs::vm_fs_cap_handler(&fs_handle),
-        );
-        initial_grants.push(temen_runtime::InitialGrant {
-            name: "vm_fs".to_string(),
-            kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
-                inner_handle: ONRAMP_CAP_VM_FS,
-            },
-        });
-    }
     let mut cfg = temen_runtime::RunConfig {
-        caps: std::sync::Arc::new(router),
+        caps: std::sync::Arc::clone(&pb) as std::sync::Arc<dyn temen_runtime::CapHandler>,
         initial_grants,
         grant_aliases: vec![("addrspace".to_string(), "memory".to_string())],
         reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
@@ -2784,6 +2747,10 @@ pub fn playground_include_files() -> Vec<(String, Vec<u8>)> {
         (
             "include/temen.h",
             include_str!("../../frontend/chibicc/include/temen.h"),
+        ),
+        (
+            "include/temen_msg.h",
+            include_str!("../playground-include/temen_msg.h"),
         ),
         (
             "include/stdio.h",
@@ -3456,8 +3423,8 @@ pub struct OnrampSession {
     /// The stateful host capabilities this session granted — the half of its state that is not the
     /// window (see [`OnrampCaps`]).
     caps: OnrampCaps,
-    /// Optional `vm_fs` handle when the session imports `vm_fs`.
-    vm_fs: Option<temen_fs::MemFsHandle>,
+    /// Optional `fs` handle when the session mounts `fs`.
+    fs: Option<temen_fs::MemFsHandle>,
     /// The `Debug` string of the last frame's trap (diagnostic; `None` until a `tick` traps).
     last_trap: Option<String>,
 }
@@ -3507,7 +3474,7 @@ impl OnrampSession {
             mut cfg,
             pb,
             caps,
-            vm_fs,
+            fs,
         } = grant_onramp_caps_runtime(&module, &eng, &[], fs, None, &take_staged())?;
         let declared = module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
         let page = temen_mem::host_page_size();
@@ -3526,7 +3493,7 @@ impl OnrampSession {
             entry_sp,
             tick,
             caps,
-            vm_fs,
+            fs,
             last_trap: None,
         })
     }
@@ -3582,7 +3549,7 @@ impl OnrampSession {
             mut cfg,
             pb,
             caps,
-            vm_fs,
+            fs,
         } = grant_onramp_caps_runtime(&module, &eng, &[], fs, None, &take_staged())?;
         let declared = module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
         let page = temen_mem::host_page_size();
@@ -3602,7 +3569,7 @@ impl OnrampSession {
             entry_sp,
             tick,
             caps,
-            vm_fs,
+            fs,
             last_trap: None,
         })
     }
@@ -4423,7 +4390,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
                     return Ok(CoopTierupRun {
                         owner: Owner::Warm(s.back.clone()),
                         pb: Some(rt.pb),
-                        vm_fs: rt.vm_fs,
+                        fs: rt.fs,
                         programs: leaves,
                         shared: wc.shared,
                         frame: rt.caps.frame,
@@ -4478,7 +4445,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
         Ok(CoopTierupRun {
             owner: Owner::Warm(s.back.clone()),
             pb: Some(rt.pb),
-            vm_fs: rt.vm_fs,
+            fs: rt.fs,
             programs,
             shared: wc.shared,
             emitted_wasm: std::sync::Arc::clone(&r.wasm),
@@ -6171,7 +6138,7 @@ pub extern "C" fn temen_onramp_frame_begin(jit: i32, shared: i32) -> i32 {
             install_coop_session(CoopTierupRun {
                 owner: Owner::Reactor(session.back.clone()),
                 pb: Some(std::sync::Arc::clone(&session.pb)),
-                vm_fs: session.vm_fs.clone(),
+                fs: session.fs.clone(),
                 programs,
                 shared: shared != 0,
                 frame: session.caps.frame.clone(),
@@ -8053,8 +8020,8 @@ struct CoopTierupRun {
     owner: Owner,
     /// Captured stdout/stderr/exit powerbox (`None` for nimony builds, which use `nim.posix`).
     pb: Option<std::sync::Arc<temen_runtime::StdPowerbox>>,
-    /// Live `vm_fs` handle for [`temen_coop_fs_image`].
-    vm_fs: Option<temen_fs::MemFsHandle>,
+    /// Live `fs` handle for [`temen_coop_fs_image`].
+    fs: Option<temen_fs::MemFsHandle>,
     /// #1896/#1954/#2248 — the programs this run emitted besides its own region emit, by program.
     programs: Programs,
     /// #3515 Slice 2 — Stage 4 PIC linked programs emitted by this run, by program index.
@@ -8254,7 +8221,7 @@ impl CoopTierupRun {
             run,
             owner: Owner::Own(None),
             pb: None,
-            vm_fs: None,
+            fs: None,
             programs: Programs::default(),
             linked_programs: LinkedPrograms::default(),
             pending: None,
@@ -9345,7 +9312,7 @@ pub extern "C" fn temen_coop_open(
                         install_coop_session(CoopTierupRun {
                             owner: Owner::Own(back),
                             pb: Some(rt.pb),
-                            vm_fs: rt.vm_fs,
+                            fs: rt.fs,
                             programs,
                             linked_programs,
                             caps,
@@ -9369,7 +9336,7 @@ pub extern "C" fn temen_coop_open(
                     install_coop_session(CoopTierupRun {
                         owner: Owner::Own(None),
                         pb: Some(rt.pb),
-                        vm_fs: rt.vm_fs,
+                        fs: rt.fs,
                         caps,
                         hub: Some(hub),
                         shared: shared != 0,
@@ -9523,7 +9490,7 @@ pub extern "C" fn temen_coop_open(
                 return install(CoopTierupRun {
                     owner: Owner::Own(Some(back)),
                     pb: Some(rt.pb),
-                    vm_fs: rt.vm_fs,
+                    fs: rt.fs,
                     programs: leaves,
                     linked_programs,
                     caps: caps.clone(),
@@ -9576,7 +9543,7 @@ pub extern "C" fn temen_coop_open(
             Ok(run) => install(CoopTierupRun {
                 owner: Owner::Own(None),
                 pb: Some(rt.pb),
-                vm_fs: rt.vm_fs,
+                fs: rt.fs,
                 programs,
                 linked_programs,
                 caps: caps.clone(),
@@ -9655,7 +9622,7 @@ pub extern "C" fn temen_coop_open(
     install(CoopTierupRun {
         owner: Owner::Own(Some(back)),
         pb: Some(rt.pb),
-        vm_fs: rt.vm_fs,
+        fs: rt.fs,
         programs,
         linked_programs,
         caps: caps.clone(),
@@ -9852,7 +9819,7 @@ fn coop_pump(budget: Option<u64>) -> i32 {
         }
     };
     // The files the run ended with, for an embedder's file view after it closes the session.
-    let fs = s.vm_fs.as_ref().map(|h| h.image()).unwrap_or_default();
+    let fs = s.fs.as_ref().map(|h| h.image()).unwrap_or_default();
     set_last_notes(std::mem::take(&mut run_out.notes));
     // #1896: a nimony build's output is its personality's, and its memfs outlives the run for
     // `temen_nim_file` to read.
@@ -9979,7 +9946,7 @@ pub extern "C" fn temen_coop_fs_image() -> usize {
         if let Some(s) = (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() {
             stash(
                 &mut *core::ptr::addr_of_mut!(FS_IMAGE),
-                s.vm_fs.as_ref().map(|h| h.image()).unwrap_or_default(),
+                s.fs.as_ref().map(|h| h.image()).unwrap_or_default(),
             );
         }
         (*core::ptr::addr_of!(FS_IMAGE)).1

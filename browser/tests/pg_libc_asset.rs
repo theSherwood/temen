@@ -813,7 +813,7 @@ int main(void) {
 }
 "#;
 
-/// Spawns `talker` with what its `printf` needs — its parent's stdout and the libc's `vm_fs` — and the
+/// Spawns `talker` with what its `printf` needs — its parent's stdout and the libc's `fs` — and the
 /// rest of its imports left empty on purpose (`*`), then with nothing, and prints both results.
 const SPAWNS_TALKER: &str = r#"#include <stdio.h>
 #include <temen.h>
@@ -830,8 +830,8 @@ int main(void) {
   vm_grant g[3];
   g[0].name = "stdout";
   g[0].handle = (int)__vm_resolve("stdout", 6);
-  g[1].name = "vm_fs";
-  g[1].handle = (int)__vm_resolve("vm_fs", 5);
+  g[1].name = "fs";
+  g[1].handle = (int)__vm_resolve("fs", 2);
   g[2].name = "*";
   g[2].handle = VM_EMPTY;
   long a = vm_spawn(talker, 0, g, 3, 0, 0, scratch);
@@ -897,7 +897,7 @@ fn a_card_child_links_through_the_exports_and_a_refusal_is_noted() {
         "notes: {notes}"
     );
     assert!(
-        notes.starts_with("refused a child: no grant satisfies its import `vm_fs`"),
+        notes.starts_with("refused a child: no grant satisfies its import `fs`"),
         "{notes}"
     );
     assert_eq!(

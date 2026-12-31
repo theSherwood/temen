@@ -20,33 +20,128 @@ extern long write(int fd, const void *buf, long len);
 extern long read(int fd, void *buf, long len);
 extern unsigned long strlen(const char *s);
 extern int __vm_cap_resolve(const char *name, long len);
-extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
+extern long __vm_region_len(int r);
+extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
 typedef __builtin_va_list va_list;
 extern int vsnprintf(char *buf, unsigned long size, const char *fmt, va_list ap);
 
-enum { FS_OPEN = 0, FS_READ = 1, FS_WRITE = 2, FS_SEEK = 3, FS_CLOSE = 4, FS_REMOVE = 5, FS_RENAME = 6 };
+const char __temen_iface__fs[] =
+    "optional fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); "
+    "write: (i64, i64, i64) -> (i64); seek: (i64, i64, i64) -> (i64); "
+    "close: (i64) -> (i64); remove: (i64, i64) -> (i64); "
+    "rename: (i64, i64, i64, i64) -> (i64) }";
+extern long __temen_op__fs__open(long path_off, long path_len, long flags);
+extern long __temen_op__fs__read(long fd, long buf_off, long len);
+extern long __temen_op__fs__write(long fd, long buf_off, long len);
+extern long __temen_op__fs__seek(long fd, long whence, long off);
+extern long __temen_op__fs__close(long fd);
+extern long __temen_op__fs__remove(long path_off, long path_len);
+extern long __temen_op__fs__rename(long from_off, long from_len, long to_off, long to_len);
+
 enum { O_READ = 1, O_WRITE = 2, O_APPEND = 4, O_TRUNC = 8, O_CREATE = 16 };
 
 /* errno: liolib/loslib read it via <errno.h>'s __errno_location() */
 static int errno_cell;
 int *__errno_location(void) { return &errno_cell; }
 
-static int fs_cap = -2; /* -2 = unresolved; resolved lazily so pure-stdio programs need no fs cap */
-static int fs(void) {
-  if (fs_cap == -2) fs_cap = __vm_cap_resolve("fs", 2);
-  return fs_cap;
-}
-static long hc(int op, long a, long b, long c, long d) {
-  /* No `fs` capability granted (e.g. the playground's Lua editor grants only the powerbox streams):
-   * `self.resolve` returned a negative handle. Fail the op cleanly (fopen -> NULL -> io.open
-   * returns nil) instead of `call.cap`ing a forged handle, which would CapFault-trap the whole run. */
-  if (fs() < 0) {
-    errno_cell = 38; /* ENOSYS */
-    return -1;
+static char *fs_msg;
+static long fs_msg_cap;
+static int fs_msg_inited; /* 0 = unresolved, 1 = resolved */
+
+static int fs_ready(void) {
+  if (!fs_msg_inited) {
+    fs_msg_inited = 1;
+    int r = __vm_cap_resolve("fs.msg", 6);
+    if (r >= 0) {
+      long cap = __vm_region_len(r);
+      long base = cap > 0 ? __vm_region_map_any(r, 0, cap, 3, 1) : -1;
+      if (base >= 0) {
+        fs_msg = (char *)base;
+        fs_msg_cap = cap;
+      }
+    }
   }
-  long r = __vm_host_call(fs(), op, a, b, c, d);
+  if (!fs_msg) {
+    /* No `fs` capability granted (e.g. lua_eval / playground editor): degrade cleanly to ENOSYS. */
+    errno_cell = 38; /* ENOSYS */
+    return 0;
+  }
+  return 1;
+}
+
+static long fs_err(long r) {
   if (r < 0) errno_cell = (int)-r;
   return r;
+}
+
+static long fs_open_path(const char *name, long fl) {
+  if (!fs_ready()) return -1;
+  long plen = (long)strlen(name);
+  if (plen > fs_msg_cap) {
+    errno_cell = 36; /* ENAMETOOLONG */
+    return -1;
+  }
+  for (long i = 0; i < plen; i++) fs_msg[i] = name[i];
+  return fs_err(__temen_op__fs__open(0, plen, fl));
+}
+
+static long fs_close_fd(long fd) {
+  if (!fs_ready()) return -1;
+  return fs_err(__temen_op__fs__close(fd));
+}
+
+static long fs_seek_fd(long fd, long whence, long off) {
+  if (!fs_ready()) return -1;
+  return fs_err(__temen_op__fs__seek(fd, whence, off));
+}
+
+static long fs_remove_path(const char *name) {
+  if (!fs_ready()) return -1;
+  long plen = (long)strlen(name);
+  if (plen > fs_msg_cap) {
+    errno_cell = 36;
+    return -1;
+  }
+  for (long i = 0; i < plen; i++) fs_msg[i] = name[i];
+  return fs_err(__temen_op__fs__remove(0, plen));
+}
+
+static long fs_rename_path(const char *from, const char *to) {
+  if (!fs_ready()) return -1;
+  long fl = (long)strlen(from);
+  long tl = (long)strlen(to);
+  if (fl + tl > fs_msg_cap) {
+    errno_cell = 36;
+    return -1;
+  }
+  for (long i = 0; i < fl; i++) fs_msg[i] = from[i];
+  for (long i = 0; i < tl; i++) fs_msg[fl + i] = to[i];
+  return fs_err(__temen_op__fs__rename(0, fl, fl, tl));
+}
+
+static long fs_read_buf(long fd, char *dst, long n) {
+  if (!fs_ready()) return -1;
+  long want = n > fs_msg_cap ? fs_msg_cap : n;
+  long r = fs_err(__temen_op__fs__read(fd, 0, want));
+  if (r > 0) {
+    for (long i = 0; i < r; i++) dst[i] = fs_msg[i];
+  }
+  return r;
+}
+
+static long fs_write_all(long fd, const char *src, long n) {
+  if (!fs_ready()) return -1;
+  long put = 0;
+  while (put < n) {
+    long chunk = n - put;
+    if (chunk > fs_msg_cap) chunk = fs_msg_cap;
+    for (long i = 0; i < chunk; i++) fs_msg[i] = src[put + i];
+    long r = fs_err(__temen_op__fs__write(fd, 0, chunk));
+    if (r < 0) return put > 0 ? put : r;
+    if (r == 0) break;
+    put += r;
+  }
+  return put;
 }
 
 #define WBUF_CAP 2048
@@ -97,7 +192,7 @@ FILE *fopen(const char *name, const char *mode) {
     errno_cell = 22; /* EINVAL */
     return (FILE *)0;
   }
-  long fd = hc(FS_OPEN, (long)name, (long)strlen(name), fl, 0);
+  long fd = fs_open_path(name, fl);
   if (fd < 0) return (FILE *)0;
   for (int i = 0; i < NFILES; i++) {
     if (!pool[i].used) {
@@ -113,14 +208,14 @@ FILE *fopen(const char *name, const char *mode) {
       return &pool[i];
     }
   }
-  hc(FS_CLOSE, fd, 0, 0, 0);
+  fs_close_fd(fd);
   errno_cell = 24; /* EMFILE */
   return (FILE *)0;
 }
 FILE *fopen64(const char *name, const char *mode) { return fopen(name, mode); }
 
 FILE *freopen(const char *name, const char *mode, FILE *f) {
-  if (!is_std(f)) hc(FS_CLOSE, f->fd, 0, 0, 0);
+  if (!is_std(f)) fs_close_fd(f->fd);
   f->used = 0;
   return fopen(name, mode);
 }
@@ -129,7 +224,7 @@ FILE *freopen64(const char *name, const char *mode, FILE *f) { return freopen(na
 int fclose(FILE *f) {
   if (is_std(f)) return -1; /* EOF: std streams don't close (liolib guards this anyway) */
   wflush(f); /* close flushes — the "full buffer" setvbuf test observes exactly this */
-  long r = hc(FS_CLOSE, f->fd, 0, 0, 0);
+  long r = fs_close_fd(f->fd);
   f->used = 0;
   return r == 0 ? 0 : -1;
 }
@@ -146,7 +241,7 @@ FILE *tmpfile(void) {
   /* POSIX tmpfile is created unlinked: remove the name immediately — the open fd stays valid on
    * both backends (MemFs keeps the data alive for open handles; a Unix host keeps the inode) — so
    * the file is anonymous and vanishes on close, leaving the granted root clean. */
-  if (f) hc(FS_REMOVE, (long)name, (long)strlen(name), 0, 0);
+  if (f) fs_remove_path(name);
   return f;
 }
 FILE *tmpfile64(void) { return tmpfile(); }
@@ -164,10 +259,10 @@ char *tmpnam(char *s) {
 }
 
 int remove(const char *name) {
-  return hc(FS_REMOVE, (long)name, (long)strlen(name), 0, 0) == 0 ? 0 : -1;
+  return fs_remove_path(name) == 0 ? 0 : -1;
 }
 int rename(const char *from, const char *to) {
-  return hc(FS_RENAME, (long)from, (long)strlen(from), (long)to, (long)strlen(to)) == 0 ? 0 : -1;
+  return fs_rename_path(from, to) == 0 ? 0 : -1;
 }
 
 /* Flush the FILE's write buffer to the capability. The visible-file state moves only here (and on
@@ -175,7 +270,7 @@ int rename(const char *from, const char *to) {
  * reader of the same file. */
 static int wflush(FILE *f) {
   if (f->wcount == 0) return 0;
-  long n = hc(FS_WRITE, f->fd, (long)f->wbuf, (long)f->wcount, 0);
+  long n = fs_write_all(f->fd, f->wbuf, (long)f->wcount);
   int ok = n == (long)f->wcount;
   f->wcount = 0;
   if (!ok) f->err = 1;
@@ -198,7 +293,7 @@ unsigned long fread(void *ptr, unsigned long size, unsigned long nmemb, FILE *f)
   }
   while (got < total) {
     long n = is_std(f) ? read(0, p + got, (long)(total - got))
-                       : hc(FS_READ, f->fd, (long)(p + got), (long)(total - got), 0);
+                       : fs_read_buf(f->fd, p + got, (long)(total - got));
     if (n < 0) { f->err = 1; break; }
     if (n == 0) { f->eof = 1; break; }
     got += (unsigned long)n;
@@ -220,7 +315,7 @@ unsigned long fwrite(const void *ptr, unsigned long size, unsigned long nmemb, F
   }
   if (f->vmode == 2 || total > f->wcap) { /* unbuffered, or larger than the buffer: write through */
     if (wflush(f) != 0) return 0;
-    long n = hc(FS_WRITE, f->fd, (long)ptr, (long)total, 0);
+    long n = fs_write_all(f->fd, (const char *)ptr, (long)total);
     if (n < 0 || (unsigned long)n != total) { f->err = 1; return 0; }
     return nmemb;
   }
@@ -287,14 +382,14 @@ int fseek(FILE *f, long off, int whence) {
   if (f->ungot >= 0 && whence == 1) off -= 1;
   f->ungot = -1;
   f->eof = 0;
-  return hc(FS_SEEK, f->fd, whence, off, 0) >= 0 ? 0 : -1;
+  return fs_seek_fd(f->fd, whence, off) >= 0 ? 0 : -1;
 }
 int fseeko(FILE *f, long off, int whence) { return fseek(f, off, whence); }
 int fseeko64(FILE *f, long off, int whence) { return fseek(f, off, whence); }
 
 long ftell(FILE *f) {
   if (is_std(f)) return -1;
-  long p = hc(FS_SEEK, f->fd, 1, 0, 0);
+  long p = fs_seek_fd(f->fd, 1, 0);
   if (p < 0) return -1;
   p += (long)f->wcount; /* logical position includes not-yet-flushed bytes */
   return f->ungot >= 0 ? p - 1 : p;

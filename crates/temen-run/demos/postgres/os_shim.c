@@ -26,21 +26,41 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* §7 host-defined-capability surface (the same ABI SQLite's cap VFS uses). */
+/* Universal B `fs` interface + companion `fs.msg` SharedRegion (`#3568`). */
 extern int __vm_cap_resolve(const char *name, long len);
-extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
+extern long __vm_region_len(int r);
+extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
 /* Direct powerbox-stream access (on-ramp builtins): the fds the sandbox owns — 0 = stdin, 1 = stdout,
  * 2 = stderr — reach the Stream cap, not the fs cap. `write`/`read` below fd-dispatch to these so the
  * shim can serve *file* fds through the capability while stdout/stderr/stdin stay the real streams. */
 extern long __vm_stream_write(long buf, long len);
 extern long __vm_stream_read(long buf, long len);
 
-/* The `fs` op protocol — crates/temen-run/src/fs.rs. */
-enum {
-  FS_OPEN = 0, FS_READ, FS_WRITE, FS_SEEK, FS_CLOSE, FS_REMOVE, FS_RENAME, FS_TRUNCATE,
-  FS_SYNC, FS_MMAP, FS_MSYNC, FS_MUNMAP, FS_CRASH_ARM, FS_MAP_REGION,
-  FS_STAT, FS_MKDIR, FS_RMDIR, FS_OPENDIR, FS_READDIR, FS_CLOSEDIR
-};
+const char __temen_iface__fs[] =
+    "optional fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); "
+    "write: (i64, i64, i64) -> (i64); seek: (i64, i64, i64) -> (i64); "
+    "close: (i64) -> (i64); remove: (i64, i64) -> (i64); "
+    "rename: (i64, i64, i64, i64) -> (i64); truncate: (i64, i64) -> (i64); "
+    "sync: (i64) -> (i64); stat: (i64, i64, i64, i64) -> (i64); "
+    "mkdir: (i64, i64) -> (i64); rmdir: (i64, i64) -> (i64); "
+    "opendir: (i64, i64, i64) -> (i64); readdir: (i64, i64, i64) -> (i64); "
+    "closedir: (i64) -> (i64) }";
+extern long __temen_op__fs__open(long path_off, long path_len, long flags);
+extern long __temen_op__fs__read(long fd, long buf_off, long len);
+extern long __temen_op__fs__write(long fd, long buf_off, long len);
+extern long __temen_op__fs__seek(long fd, long whence, long off);
+extern long __temen_op__fs__close(long fd);
+extern long __temen_op__fs__remove(long path_off, long path_len);
+extern long __temen_op__fs__rename(long from_off, long from_len, long to_off, long to_len);
+extern long __temen_op__fs__truncate(long fd, long len);
+extern long __temen_op__fs__sync(long fd);
+extern long __temen_op__fs__stat(long path_off, long path_len, long stat_off, long stat_cap);
+extern long __temen_op__fs__mkdir(long path_off, long path_len);
+extern long __temen_op__fs__rmdir(long path_off, long path_len);
+extern long __temen_op__fs__opendir(long path_off, long path_len, long flags);
+extern long __temen_op__fs__readdir(long dh, long name_off, long name_cap);
+extern long __temen_op__fs__closedir(long dh);
+
 enum { FS_O_READ = 1, FS_O_WRITE = 2, FS_O_APPEND = 4, FS_O_TRUNC = 8, FS_O_CREATE = 16 };
 #define FS_STATBUF_LEN 72
 
@@ -48,11 +68,24 @@ enum { FS_O_READ = 1, FS_O_WRITE = 2, FS_O_APPEND = 4, FS_O_TRUNC = 8, FS_O_CREA
  * shared, include-guarded header so a driver that pulls in several shims defines them exactly once. */
 #include "shim_errno.h"
 
-/* Resolve the `fs` cap once (lazily), then every call rides the cached handle. */
-static int g_fs = -2; /* -2 = not yet resolved */
-static long fscall(int op, long a, long b, long c, long d) {
-  if (g_fs == -2) g_fs = __vm_cap_resolve("fs", 2);
-  return __vm_host_call(g_fs, op, a, b, c, d);
+/* Map `fs.msg` once (lazily), then every file/dir op marshals paths and buffers through it. */
+static char *g_fs_msg = (char *)0;
+static long g_fs_msg_cap = 0;
+static int g_fs_msg_init = 0;
+static int fs_msg_ensure(void) {
+  if (!g_fs_msg_init) {
+    g_fs_msg_init = 1;
+    int r = __vm_cap_resolve("fs.msg", 6);
+    if (r >= 0) {
+      long cap = __vm_region_len(r);
+      long base = cap > 0 ? __vm_region_map_any(r, 0, cap, 3, 1) : -1;
+      if (base >= 0) {
+        g_fs_msg = (char *)base;
+        g_fs_msg_cap = cap;
+      }
+    }
+  }
+  return g_fs_msg != (char *)0;
 }
 
 /* Every wrapper turns a negative cap return (`-errno`) into the POSIX `-1` + `errno`. */
@@ -104,7 +137,11 @@ static void fill_stat(struct stat *st, const unsigned char *b) {
 
 /* ---- files ----------------------------------------------------------------------------------- */
 int open(const char *path, int flags, ...) {
+  if (!fs_msg_ensure()) return (int)fail(-13); /* EACCES */
   path = norm(path);
+  long plen = (long)strlen(path);
+  if (plen > g_fs_msg_cap) return (int)fail(-36); /* ENAMETOOLONG */
+  memcpy(g_fs_msg, path, (size_t)plen);
   long f = 0;
   int acc = flags & O_ACCMODE;
   if (acc == O_RDONLY || acc == O_RDWR) f |= FS_O_READ;
@@ -112,7 +149,7 @@ int open(const char *path, int flags, ...) {
   if (flags & O_APPEND) f |= FS_O_APPEND;
   if (flags & O_TRUNC) f |= FS_O_TRUNC;
   if (flags & O_CREAT) f |= FS_O_CREATE;
-  long rc = fscall(FS_OPEN, (long)path, (long)strlen(path), f, 0);
+  long rc = __temen_op__fs__open(0, plen, f);
   return rc < 0 ? (int)fail(rc) : (int)rc;
 }
 int openat(int dirfd, const char *path, int flags, ...) {
@@ -122,34 +159,57 @@ int openat(int dirfd, const char *path, int flags, ...) {
 }
 ssize_t read(int fd, void *buf, size_t n) {
   if (fd == 0) return __vm_stream_read((long)buf, (long)n); /* stdin → powerbox Stream */
-  long rc = fscall(FS_READ, fd, (long)buf, (long)n, 0);
-  return rc < 0 ? fail(rc) : rc;
+  if (!fs_msg_ensure()) return fail(-13);
+  char *dst = (char *)buf;
+  size_t done = 0;
+  while (done < n) {
+    long chunk = (long)(n - done);
+    if (chunk > g_fs_msg_cap) chunk = g_fs_msg_cap;
+    long rc = __temen_op__fs__read(fd, 0, chunk);
+    if (rc < 0) return done > 0 ? (ssize_t)done : fail(rc);
+    if (rc == 0) break;
+    memcpy(dst + done, g_fs_msg, (size_t)rc);
+    done += (size_t)rc;
+    if (rc < chunk) break;
+  }
+  return (ssize_t)done;
 }
 ssize_t write(int fd, const void *buf, size_t n) {
   if (fd == 1 || fd == 2) return __vm_stream_write((long)buf, (long)n); /* stdout/stderr → Stream */
-  long rc = fscall(FS_WRITE, fd, (long)buf, (long)n, 0);
-  return rc < 0 ? fail(rc) : rc;
+  if (!fs_msg_ensure()) return fail(-13);
+  const char *src = (const char *)buf;
+  size_t done = 0;
+  while (done < n) {
+    long chunk = (long)(n - done);
+    if (chunk > g_fs_msg_cap) chunk = g_fs_msg_cap;
+    memcpy(g_fs_msg, src + done, (size_t)chunk);
+    long rc = __temen_op__fs__write(fd, 0, chunk);
+    if (rc < 0) return done > 0 ? (ssize_t)done : fail(rc);
+    if (rc == 0) break;
+    done += (size_t)rc;
+  }
+  return (ssize_t)done;
 }
 off_t lseek(int fd, off_t off, int whence) {
-  long rc = fscall(FS_SEEK, fd, whence, (long)off, 0); /* SEEK_SET/CUR/END == 0/1/2 == cap whence */
+  long rc = __temen_op__fs__seek(fd, whence, (long)off); /* SEEK_SET/CUR/END == 0/1/2 == cap whence */
   return rc < 0 ? fail(rc) : rc;
 }
 ssize_t pread(int fd, void *buf, size_t n, off_t off) {
-  long rc = fscall(FS_SEEK, fd, 0, (long)off, 0);
+  long rc = __temen_op__fs__seek(fd, 0, (long)off);
   if (rc < 0) return fail(rc);
   return read(fd, buf, n);
 }
 ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) {
-  long rc = fscall(FS_SEEK, fd, 0, (long)off, 0);
+  long rc = __temen_op__fs__seek(fd, 0, (long)off);
   if (rc < 0) return fail(rc);
   return write(fd, buf, n);
 }
 int close(int fd) {
-  long rc = fscall(FS_CLOSE, fd, 0, 0, 0);
+  long rc = __temen_op__fs__close(fd);
   return rc < 0 ? (int)fail(rc) : 0;
 }
 int fsync(int fd) {
-  long rc = fscall(FS_SYNC, fd, 0, 0, 0);
+  long rc = __temen_op__fs__sync(fd);
   return rc < 0 ? (int)fail(rc) : 0;
 }
 int fdatasync(int fd) { return fsync(fd); }
@@ -163,38 +223,51 @@ int sync_file_range(int fd, off_t offset, off_t nbytes, unsigned int flags) {
   return 0;
 }
 int ftruncate(int fd, off_t len) {
-  long rc = fscall(FS_TRUNCATE, fd, (long)len, 0, 0);
+  long rc = __temen_op__fs__truncate(fd, (long)len);
   return rc < 0 ? (int)fail(rc) : 0;
 }
 int unlink(const char *path) {
+  if (!fs_msg_ensure()) return (int)fail(-13);
   path = norm(path);
-  long rc = fscall(FS_REMOVE, (long)path, (long)strlen(path), 0, 0);
+  long plen = (long)strlen(path);
+  if (plen > g_fs_msg_cap) return (int)fail(-36);
+  memcpy(g_fs_msg, path, (size_t)plen);
+  long rc = __temen_op__fs__remove(0, plen);
   return rc < 0 ? (int)fail(rc) : 0;
 }
 int rename(const char *from, const char *to) {
+  if (!fs_msg_ensure()) return (int)fail(-13);
   from = norm(from);
   to = norm(to);
-  long rc = fscall(FS_RENAME, (long)from, (long)strlen(from), (long)to, (long)strlen(to));
+  long fl = (long)strlen(from);
+  long tl = (long)strlen(to);
+  if (fl + tl > g_fs_msg_cap) return (int)fail(-36);
+  memcpy(g_fs_msg, from, (size_t)fl);
+  memcpy(g_fs_msg + fl, to, (size_t)tl);
+  long rc = __temen_op__fs__rename(0, fl, fl, tl);
   return rc < 0 ? (int)fail(rc) : 0;
 }
 
 /* ---- metadata -------------------------------------------------------------------------------- */
 int stat(const char *path, struct stat *st) {
+  if (!fs_msg_ensure()) return (int)fail(-13);
   path = norm(path);
-  unsigned char b[FS_STATBUF_LEN];
-  long rc = fscall(FS_STAT, (long)path, (long)strlen(path), (long)b, FS_STATBUF_LEN);
+  long plen = (long)strlen(path);
+  if (plen + FS_STATBUF_LEN > g_fs_msg_cap) return (int)fail(-36);
+  memcpy(g_fs_msg, path, (size_t)plen);
+  long rc = __temen_op__fs__stat(0, plen, plen, FS_STATBUF_LEN);
   if (rc < 0) return (int)fail(rc);
-  fill_stat(st, b);
+  fill_stat(st, (const unsigned char *)(g_fs_msg + plen));
   return 0;
 }
 /* The cap's FS_STAT already has lstat semantics (symlinks are not followed). */
 int lstat(const char *path, struct stat *st) { return stat(path, st); }
 int fstat(int fd, struct stat *st) {
   /* No fstat-by-fd op yet: an open fd is a regular file here, and its size is SEEK_END. */
-  long cur = fscall(FS_SEEK, fd, 1, 0, 0);
-  long end = fscall(FS_SEEK, fd, 2, 0, 0);
+  long cur = __temen_op__fs__seek(fd, 1, 0);
+  long end = __temen_op__fs__seek(fd, 2, 0);
   if (end < 0) return (int)fail(end);
-  fscall(FS_SEEK, fd, 0, cur, 0); /* restore the cursor */
+  __temen_op__fs__seek(fd, 0, cur); /* restore the cursor */
   memset(st, 0, sizeof *st);
   st->st_mode = 0100644; /* S_IFREG | 0644 */
   st->st_nlink = 1;
@@ -206,22 +279,33 @@ int fstat(int fd, struct stat *st) {
 int access(const char *path, int mode) {
   /* Existence only; the rooted cap grants R/W/X uniformly, so mode bits don't gate. */
   (void)mode;
+  if (!fs_msg_ensure()) return (int)fail(-13);
   path = norm(path);
-  unsigned char b[FS_STATBUF_LEN];
-  long rc = fscall(FS_STAT, (long)path, (long)strlen(path), (long)b, FS_STATBUF_LEN);
+  long plen = (long)strlen(path);
+  if (plen + FS_STATBUF_LEN > g_fs_msg_cap) return (int)fail(-36);
+  memcpy(g_fs_msg, path, (size_t)plen);
+  long rc = __temen_op__fs__stat(0, plen, plen, FS_STATBUF_LEN);
   return rc < 0 ? (int)fail(rc) : 0;
 }
 
 /* ---- directories ----------------------------------------------------------------------------- */
 int mkdir(const char *path, mode_t mode) {
   (void)mode; /* the granted root's umask governs */
+  if (!fs_msg_ensure()) return (int)fail(-13);
   path = norm(path);
-  long rc = fscall(FS_MKDIR, (long)path, (long)strlen(path), 0, 0);
+  long plen = (long)strlen(path);
+  if (plen > g_fs_msg_cap) return (int)fail(-36);
+  memcpy(g_fs_msg, path, (size_t)plen);
+  long rc = __temen_op__fs__mkdir(0, plen);
   return rc < 0 ? (int)fail(rc) : 0;
 }
 int rmdir(const char *path) {
+  if (!fs_msg_ensure()) return (int)fail(-13);
   path = norm(path);
-  long rc = fscall(FS_RMDIR, (long)path, (long)strlen(path), 0, 0);
+  long plen = (long)strlen(path);
+  if (plen > g_fs_msg_cap) return (int)fail(-36);
+  memcpy(g_fs_msg, path, (size_t)plen);
+  long rc = __temen_op__fs__rmdir(0, plen);
   return rc < 0 ? (int)fail(rc) : 0;
 }
 
@@ -232,8 +316,18 @@ typedef struct {
 } ShimDir;
 
 DIR *opendir(const char *path) {
+  if (!fs_msg_ensure()) {
+    fail(-13);
+    return (DIR *)0;
+  }
   path = norm(path);
-  long dh = fscall(FS_OPENDIR, (long)path, (long)strlen(path), 0, 0);
+  long plen = (long)strlen(path);
+  if (plen > g_fs_msg_cap) {
+    fail(-36);
+    return (DIR *)0;
+  }
+  memcpy(g_fs_msg, path, (size_t)plen);
+  long dh = __temen_op__fs__opendir(0, plen, 0);
   if (dh < 0) {
     fail(dh);
     return (DIR *)0;
@@ -244,9 +338,13 @@ DIR *opendir(const char *path) {
   return (DIR *)d;
 }
 struct dirent *readdir(DIR *dp) {
+  if (!fs_msg_ensure()) return (struct dirent *)0;
   ShimDir *d = (ShimDir *)dp;
-  long n = fscall(FS_READDIR, d->dh, (long)d->de.d_name, (long)sizeof d->de.d_name - 1, 0);
+  long cap = (long)sizeof d->de.d_name - 1;
+  if (cap > g_fs_msg_cap) cap = g_fs_msg_cap;
+  long n = __temen_op__fs__readdir(d->dh, 0, cap);
   if (n <= 0) return (struct dirent *)0; /* 0 = exhausted; the cap omits "." and ".." */
+  memcpy(d->de.d_name, g_fs_msg, (size_t)n);
   d->de.d_name[n] = 0;
   d->de.d_ino = 1;  /* nonzero: some callers treat 0 as a tombstone */
   d->de.d_type = 0; /* DT_UNKNOWN → the caller stats to learn the type */
@@ -254,7 +352,7 @@ struct dirent *readdir(DIR *dp) {
 }
 int closedir(DIR *dp) {
   ShimDir *d = (ShimDir *)dp;
-  long rc = fscall(FS_CLOSEDIR, d->dh, 0, 0, 0);
+  long rc = __temen_op__fs__closedir(d->dh);
   free(d);
   return rc < 0 ? (int)fail(rc) : 0;
 }
@@ -292,9 +390,18 @@ char *realpath(const char *path, char *resolved) {
     shim_errno = 2; /* ENOENT */
     return (char *)0;
   }
-  unsigned char sb[FS_STATBUF_LEN];
+  if (!fs_msg_ensure()) {
+    fail(-13);
+    return (char *)0;
+  }
   const char *np = norm(path); /* existence check over the cap (rooted); the return stays absolute */
-  long rc = fscall(FS_STAT, (long)np, (long)strlen(np), (long)sb, FS_STATBUF_LEN);
+  long plen = (long)strlen(np);
+  if (plen + FS_STATBUF_LEN > g_fs_msg_cap) {
+    fail(-36);
+    return (char *)0;
+  }
+  memcpy(g_fs_msg, np, (size_t)plen);
+  long rc = __temen_op__fs__stat(0, plen, plen, FS_STATBUF_LEN);
   if (rc < 0) {
     fail(rc);
     return (char *)0;

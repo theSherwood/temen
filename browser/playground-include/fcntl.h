@@ -2,7 +2,7 @@
 #define __FCNTL_H
 // <fcntl.h> — the `open` flags for the seeded playground libc, mapped onto the **fs cap's** values.
 //
-// `unistd.h` already declares `open`/`read`/`write`/`close` over the `vm_fs` cap, so the syscall path
+// `unistd.h` already declares `open`/`read`/`write`/`close` over the `fs` cap, so the syscall path
 // was wired; this header is what the flag names were missing from. Without it, a program that does the
 // ordinary thing —
 //

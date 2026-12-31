@@ -76,14 +76,13 @@ const GRANT: (u64, u64, u32, u32) = (64 << 20, 16 << 20, 16, 4096);
 /// The `call.dyn` table a `Jit.install` may fill: 16 slots.
 const TABLE_LOG2: u8 = 4;
 
-/// Inner handles in `CapRouter` for the four `HOST_PROC` capabilities in `CAPS`.
+/// Inner handles in `CapRouter` for the three `HOST_PROC` capabilities in `CAPS`.
 const H_MEMFS: i32 = 100;
-const H_VMFS: i32 = 101;
 const H_POSIX: i32 = 102;
 const H_EXEC: i32 = 103;
 
 /// The powerbox, in the order the entry function takes its handles, with each one's type.
-const CAPS: [u32; 15] = [
+const CAPS: [u32; 14] = [
     cap_id::STREAM,          // 0 stdout
     cap_id::STREAM,          // 1 stderr
     cap_id::STREAM,          // 2 stdin
@@ -94,11 +93,10 @@ const CAPS: [u32; 15] = [
     cap_id::MODULE_LOADER,   // 7
     cap_id::CLOCK,           // 8
     cap_id::SHARED_REGION,   // 9
-    cap_id::GUEST_IMPL_BASE, // 10 memfs
-    cap_id::GUEST_IMPL_BASE, // 11 vm_fs
-    cap_id::GUEST_IMPL_BASE, // 12 the POSIX personality
-    cap_id::GUEST_IMPL_BASE, // 13 a scripted exec
-    cap_id::JIT,             // 14
+    cap_id::GUEST_IMPL_BASE, // 10 memfs (Universal B region-backed)
+    cap_id::GUEST_IMPL_BASE, // 11 the POSIX personality
+    cap_id::GUEST_IMPL_BASE, // 12 a scripted exec
+    cap_id::JIT,             // 13
 ];
 
 /// Types a call may name other than its handle's own: every built-in one, the self/attest
@@ -424,12 +422,13 @@ pub fn guest(data: &[u8]) -> String {
     program(data).0
 }
 
-/// Build a fresh `temen-runtime` `RunConfig` holding the 15-cap powerbox [`CAPS`] lists, plus the
-/// entry's handle arguments (`i64` slots matching `p0..p14`).
+/// Build a fresh `temen-runtime` `RunConfig` holding the 14-cap powerbox [`CAPS`] lists, plus the
+/// entry's handle arguments (`i64` slots matching `p0..p13`).
 fn powerbox_config(m: &temen_ir::Module, mode: RunMode) -> (RunConfig, Vec<i64>) {
     let std_pb = StdPowerbox::new(Vec::new());
     let memfs = temen_run::fs::MemFsHandle::new(false);
-    let vmfs_backing = temen_run::fs::MemFsHandle::new(false);
+    let fs_msg = temen_run::new_runtime_shared_region(temen_run::fs::FS_MSG_REGION_SIZE as usize)
+        .expect("fs msg region");
     let (_, posix) = temen_run::posix::posix_cap(WINDOW as u64 / 2, WINDOW as u64, Vec::new());
     let exec_msg = temen_run::new_runtime_shared_region(1 << 16).expect("exec msg region");
     let exec_handler = temen_run::exec::scripted_exec_cap_handler(
@@ -444,12 +443,7 @@ fn powerbox_config(m: &temen_ir::Module, mode: RunMode) -> (RunConfig, Vec<i64>)
 
     let mut router = CapRouter::new();
     router.with_fallback(Arc::clone(&std_pb) as Arc<dyn CapHandler>);
-    router.route_handle(cap_id::GUEST_IMPL_BASE, H_MEMFS, memfs.cap_handler());
-    router.route_handle(
-        cap_id::GUEST_IMPL_BASE,
-        H_VMFS,
-        temen_run::fs::vm_fs_cap_handler(&vmfs_backing),
-    );
+    router.route_handle(cap_id::GUEST_IMPL_BASE, H_MEMFS, memfs.cap_handler(fs_msg));
     router.route_handle(
         cap_id::GUEST_IMPL_BASE,
         H_POSIX,
@@ -528,13 +522,6 @@ fn powerbox_config(m: &temen_ir::Module, mode: RunMode) -> (RunConfig, Vec<i64>)
             kind: GrantKind::Host {
                 type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: H_MEMFS,
-            },
-        },
-        InitialGrant {
-            name: "vmfs".into(),
-            kind: GrantKind::Host {
-                type_id: cap_id::GUEST_IMPL_BASE,
-                inner_handle: H_VMFS,
             },
         },
         InitialGrant {

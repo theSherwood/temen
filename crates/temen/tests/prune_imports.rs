@@ -91,22 +91,22 @@ fn slots(m: &Module) -> Vec<(usize, u32)> {
 /// **the program**.
 #[test]
 fn rows_nothing_reaches_are_dropped_and_survivors_renumbered() {
-    // Slots 0 `vm_fs`, 2 `exit` are called; 1 `fb_present`, 3 `fb_poll`, 4 `vm_map` are not.
+    // Slots 0 `fs`, 2 `exit` are called; 1 `fb_present`, 3 `fb_poll`, 4 `vm_map` are not.
     let mut m = module(
         vec![calls_imports(&[2, 0]), stub()],
-        &["vm_fs", "fb_present", "exit", "fb_poll", "vm_map"],
+        &["fs", "fb_present", "exit", "fb_poll", "vm_map"],
     );
     let pruned = temen_ir::prune_unused_imports(&mut m);
     assert_eq!(pruned.pruned, 3, "fb_present, fb_poll and vm_map are dead");
     assert_eq!(
         names(&m),
-        vec!["vm_fs", "exit"],
+        vec!["fs", "exit"],
         "survivors keep their relative order"
     );
     assert_eq!(
         slots(&m),
         vec![(0, 1), (0, 0)],
-        "`exit` moved 2 → 1 and `vm_fs` 0 → 0; both references followed their row"
+        "`exit` moved 2 → 1 and `fs` 0 → 0; both references followed their row"
     );
 }
 

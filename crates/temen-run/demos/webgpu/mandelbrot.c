@@ -16,25 +16,44 @@
 #ifdef TEMEN_GUEST
 #include "temen_gpu.h"
 
-/* Minimal `fs` cap file write (the same §7 host-call surface, op protocol from temen-run/src/fs.rs). */
-enum { FS_OPEN = 0, FS_WRITE = 2, FS_CLOSE = 4 };
+/* Minimal Universal B `fs` cap file write (`#3568`). */
+extern long __vm_region_len(int r);
+extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
+const char __temen_iface__fs[] =
+    "fs { open: (i64, i64, i64) -> (i64); write: (i64, i64, i64) -> (i64); close: (i64) -> (i64) }";
+extern long __temen_op__fs__open(long path_off, long path_len, long flags);
+extern long __temen_op__fs__write(long fd, long buf_off, long len);
+extern long __temen_op__fs__close(long fd);
 enum { FS_O_WRITE = 2, FS_O_TRUNC = 8, FS_O_CREATE = 16 };
-static int g_fs = -2;
-static int fs(void) {
-  if (g_fs == -2) g_fs = __vm_cap_resolve("fs", 2);
-  return g_fs;
-}
 static long strlen_c(const char *s) {
   long n = 0;
   while (s[n]) n++;
   return n;
 }
 static int fs_write_file(const char *name, const void *buf, long len) {
-  long fd = __vm_host_call(fs(), FS_OPEN, (long)name, strlen_c(name), FS_O_WRITE | FS_O_CREATE | FS_O_TRUNC, 0);
+  int r = __vm_cap_resolve("fs.msg", 6);
+  if (r < 0) return -1;
+  long cap = __vm_region_len(r);
+  long base = cap > 0 ? __vm_region_map_any(r, 0, cap, 3, 1) : -1;
+  if (base < 0) return -1;
+  char *m = (char *)base;
+  long plen = strlen_c(name);
+  if (plen > cap) return -1;
+  for (long i = 0; i < plen; i++) m[i] = name[i];
+  long fd = __temen_op__fs__open(0, plen, FS_O_WRITE | FS_O_CREATE | FS_O_TRUNC);
   if (fd < 0) return -1;
-  long w = __vm_host_call(fs(), FS_WRITE, fd, (long)buf, len, 0);
-  __vm_host_call(fs(), FS_CLOSE, fd, 0, 0, 0);
-  return w == len ? 0 : -1;
+  const char *src = (const char *)buf;
+  long put = 0;
+  while (put < len) {
+    long chunk = len - put;
+    if (chunk > cap) chunk = cap;
+    for (long i = 0; i < chunk; i++) m[i] = src[put + i];
+    long w = __temen_op__fs__write(fd, 0, chunk);
+    if (w <= 0) break;
+    put += w;
+  }
+  __temen_op__fs__close(fd);
+  return put == len ? 0 : -1;
 }
 #endif
 

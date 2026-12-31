@@ -33,6 +33,7 @@ fn make_browser_dap_server() -> temen_dap::DapServer {
         // memory across `v61` freeze/thaw. Align `initial_grants` to `grant_onramp_caps_runtime`'s
         // canonical slot order so thawed handle numbers match 1:1.
         if !cfg.initial_grants.is_empty() || fs_base.is_some() {
+            let has_fs_base = fs_base.is_some();
             let caps = OnrampCaps::new(fs_base);
             let mut router = temen_runtime::CapRouter::new();
             router.with_fallback(Arc::clone(&cfg.caps));
@@ -42,12 +43,16 @@ fn make_browser_dap_server() -> temen_dap::DapServer {
             let mut prefix = Vec::new();
             let mut tail = Vec::new();
             let mut deferred_stderr = None;
+            let mut dap_fs = None;
             for g in orig {
                 match g.name.as_str() {
                     "stdout" | "stdin" | "exit" | "memory" | "addrspace" => prefix.push(g),
                     "stderr" if has_stderr_import => prefix.push(g),
                     "stderr" => deferred_stderr = Some(g),
-                    "vm_fs" => tail.push(g),
+                    // When `fs_base` is staged, `OnrampCaps` provides the base-layered `fs` grant;
+                    // otherwise keep `temen-dap`'s own `fs` grant so `fsImage`/rewind stay wired.
+                    "fs" if has_fs_base => {}
+                    "fs" => dap_fs = Some(g),
                     _ => tail.push(g),
                 }
             }
@@ -65,17 +70,11 @@ fn make_browser_dap_server() -> temen_dap::DapServer {
                     ),
                 });
             }
-            // Keep `vm_fs` ahead of `OnrampCaps`, matching `grant_onramp_caps_runtime`.
-            let mut rest = Vec::new();
-            for g in tail {
-                if g.name == "vm_fs" {
-                    prefix.push(g);
-                } else {
-                    rest.push(g);
-                }
-            }
             caps.grant_runtime(&mut router, &mut prefix);
-            prefix.extend(rest);
+            if let Some(fs_g) = dap_fs {
+                prefix.push(fs_g);
+            }
+            prefix.extend(tail);
             if let Some(se) = deferred_stderr {
                 prefix.push(se);
             }

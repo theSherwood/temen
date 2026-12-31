@@ -1394,6 +1394,63 @@ pub fn probe_module_imports(m: &temen_ir::Module, cfg: &RunConfig) -> Vec<bool> 
 }
 
 impl DomainWorld {
+    /// Check durability across both the router (`self.caps`) and any per-handle Universal B
+    /// `CapKind::Host { msg: Some(_) }` handlers in `self.powerbox`.
+    pub(crate) fn check_host_caps_durable(&self) -> Result<(), &'static str> {
+        self.caps.check_durable()?;
+        let mut seen = std::collections::HashSet::new();
+        let pb = self.powerbox.lock_read();
+        for (_, entry) in pb.caps.live() {
+            if let crate::powerbox::CapKind::Host { msg: Some(b), .. } = &entry.kind {
+                if seen.insert(Arc::as_ptr(b) as usize) {
+                    b.handler.check_durable()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Snapshot `TAG_HOST_CAPS` state from both `self.caps` and any Universal B `HostMsgBinding`
+    /// handlers in `self.powerbox` (deduplicated by state name).
+    pub(crate) fn snapshot_all_host_caps(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out = self.caps.snapshot_host_caps();
+        let mut seen_bindings = std::collections::HashSet::new();
+        let mut seen_names: std::collections::HashSet<String> =
+            out.iter().map(|(n, _)| n.clone()).collect();
+        let pb = self.powerbox.lock_read();
+        for (_, entry) in pb.caps.live() {
+            if let crate::powerbox::CapKind::Host { msg: Some(b), .. } = &entry.kind {
+                if seen_bindings.insert(Arc::as_ptr(b) as usize) {
+                    for (name, bytes) in b.handler.snapshot_host_caps() {
+                        if seen_names.insert(name.clone()) {
+                            out.push((name, bytes));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Restore `TAG_HOST_CAPS` state onto both `self.caps` and any Universal B `HostMsgBinding`
+    /// handlers in `self.powerbox`.
+    pub(crate) fn restore_all_host_caps(
+        &self,
+        caps: &[(String, Vec<u8>)],
+    ) -> Result<(), &'static str> {
+        self.caps.restore_host_caps(caps)?;
+        let mut seen = std::collections::HashSet::new();
+        let pb = self.powerbox.lock_read();
+        for (_, entry) in pb.caps.live() {
+            if let crate::powerbox::CapKind::Host { msg: Some(b), .. } = &entry.kind {
+                if seen.insert(Arc::as_ptr(b) as usize) {
+                    b.handler.restore_host_caps(caps)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Instantiate a fresh root [`DomainWorld`] for `engine` under `cfg`.
     pub fn new(engine: Engine, cfg: RunConfig) -> Result<Arc<DomainWorld>, Trap> {
         Self::new_with_linked_seed(engine, None, cfg)
@@ -14569,6 +14626,63 @@ fn restore_domain_from_artifact(
                             continue;
                         }
                     }
+                    crate::powerbox::CapKind::SharedRegion {
+                        region: restored_reg,
+                        writable,
+                    } => {
+                        use temen_kernel::SharedBacking as _;
+                        if let Some((slot, _)) = powerbox.caps.get_live(existing_h) {
+                            let old_reg_id = match powerbox.caps.get(slot).map(|e| &e.kind) {
+                                Some(crate::powerbox::CapKind::SharedRegion { region, .. }) => {
+                                    Some(region.region_id())
+                                }
+                                _ => None,
+                            };
+                            if let Some(old_id) = old_reg_id {
+                                if let Some(entry) = powerbox.caps.get_mut(slot) {
+                                    entry.kind = crate::powerbox::CapKind::SharedRegion {
+                                        region: Arc::clone(restored_reg),
+                                        writable: *writable,
+                                    };
+                                }
+                                // Universal B (`#3568`): rebind any `CapKind::Host { msg: Some(b) }`
+                                // whose companion region was `old_id` so the host handler and the
+                                // guest's restored page mappings share `restored_reg`.
+                                let host_slots: Vec<usize> =
+                                    powerbox
+                                        .caps
+                                        .live()
+                                        .filter_map(|(s, e)| match &e.kind {
+                                            crate::powerbox::CapKind::Host {
+                                                msg: Some(b), ..
+                                            } if b.region.region_id() == old_id => Some(s),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                for hs in host_slots {
+                                    if let Some(entry) = powerbox.caps.get_mut(hs) {
+                                        if let crate::powerbox::CapKind::Host {
+                                            msg: Some(b), ..
+                                        } = &mut entry.kind
+                                        {
+                                            let handler = (b.make)(Arc::clone(restored_reg)
+                                                as Arc<dyn temen_kernel::SharedBacking>);
+                                            let _ = handler.bind_pool(temen_kernel::CapPool::new(
+                                                Arc::clone(&cut.runtime.budgets),
+                                                budget_id,
+                                            ));
+                                            *b = Arc::new(crate::powerbox::HostMsgBinding {
+                                                region: Arc::clone(restored_reg),
+                                                make: Arc::clone(&b.make),
+                                                handler,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     _ => continue,
                 }
             }
@@ -14804,8 +14918,7 @@ fn restore_domain_from_artifact(
         // Restore host-capability state blobs (`TAG_HOST_CAPS`) fail-closed before launching any
         // carrier (`#3318`).
         world
-            .caps
-            .restore_host_caps(&art.host_caps)
+            .restore_all_host_caps(&art.host_caps)
             .map_err(RuntimeSnapshotError::Malformed)?;
         world.caps.bind_control(world.domain.id, world.ctl.clone());
         if let Some(ref cb) = cut.on_domain_created {
@@ -15684,8 +15797,7 @@ impl DomainSession {
             ));
         }
         self.world
-            .caps
-            .check_durable()
+            .check_host_caps_durable()
             .map_err(RuntimeSnapshotError::NonDurable)?;
         let mem = capture_world_page_image(&self.world);
         let used_fuel = self.fuel_used();
@@ -15694,7 +15806,7 @@ impl DomainSession {
             .grown_mem_bytes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let host_caps = self.world.caps.snapshot_host_caps();
+        let host_caps = self.world.snapshot_all_host_caps();
 
         let root_rt = Arc::as_ptr(&self.world.runtime) as usize;
         let mut seen_worlds: HashSet<crate::durable::WorldKey> = HashSet::new();
@@ -15715,12 +15827,11 @@ impl DomainSession {
                 if ch.domain.terminal_exit().is_none()
                     && seen_worlds.insert(crate::durable::world_key(&ch))
                 {
-                    ch.caps
-                        .check_durable()
+                    ch.check_host_caps_durable()
                         .map_err(RuntimeSnapshotError::NonDurable)?;
                     let ch_img = capture_world_page_image(&ch);
                     let ch_grown = *ch.grown_mem_bytes.lock().unwrap_or_else(|e| e.into_inner());
-                    let ch_host_caps = ch.caps.snapshot_host_caps();
+                    let ch_host_caps = ch.snapshot_all_host_caps();
                     alive_domain_ids.push(ch.domain.id.0);
                     sub_domains.push(SubDomainCheckpoint {
                         world: Arc::downgrade(&ch),
@@ -15762,15 +15873,14 @@ impl DomainSession {
             for target in discovered_worlds {
                 if seen_worlds.insert(crate::durable::world_key(&target)) {
                     target
-                        .caps
-                        .check_durable()
+                        .check_host_caps_durable()
                         .map_err(RuntimeSnapshotError::NonDurable)?;
                     let t_img = capture_world_page_image(&target);
                     let t_grown = *target
                         .grown_mem_bytes
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    let t_host_caps = target.caps.snapshot_host_caps();
+                    let t_host_caps = target.snapshot_all_host_caps();
                     alive_domain_ids.push(target.domain.id.0);
                     sub_domains.push(SubDomainCheckpoint {
                         world: Arc::downgrade(&target),
@@ -15835,8 +15945,7 @@ impl DomainSession {
             };
             restore_world_page_image(&sub_world, sub.mem.as_ref())?;
             sub_world
-                .caps
-                .restore_host_caps(&sub.host_caps)
+                .restore_all_host_caps(&sub.host_caps)
                 .map_err(RuntimeSnapshotError::Malformed)?;
             *sub_world
                 .grown_mem_bytes
@@ -15867,8 +15976,7 @@ impl DomainSession {
             obs.rewind_to_domains(&cp.alive_domain_ids);
         }
         self.world
-            .caps
-            .restore_host_caps(&cp.host_caps)
+            .restore_all_host_caps(&cp.host_caps)
             .map_err(RuntimeSnapshotError::Malformed)?;
         *self
             .world

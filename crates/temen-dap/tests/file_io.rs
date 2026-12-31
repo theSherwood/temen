@@ -1,8 +1,7 @@
-//! #1323 (c_interpret #16, file I/O) slice 2 — the **debug** on-ramp mounts the same private,
-//! in-memory read-write memfs the browser Run path does, so a debugged program that does file I/O
-//! (chibicc's `__vm_fs` builtin → `call.sym "vm_fs"`, op-in-arg0) can open/write/seek/read a scratch
-//! file under the DAP bytecode powerbox. Without the mount + `vm_fs` binding in `grant_io_powerbox`,
-//! `call.sym "vm_fs"` is an unbound import and the program traps at the first file op.
+//! #1323 / #3568 — the **debug** on-ramp mounts the same private, in-memory read-write memfs the
+//! browser Run path does, over the Universal B grouped `fs` interface + companion `fs.msg`
+//! `SharedRegion`, so a debugged program can open/write/seek/read scratch files under the DAP
+//! bytecode powerbox.
 
 use temen_dap::{DapServer, Json};
 
@@ -10,49 +9,38 @@ use crate::support;
 use support::{req, response};
 
 /// Open "f" (READ|WRITE|CREATE = 1|2|16 = 19, so the one fd both writes and reads) → fd, write the
-/// byte 'A' from mem[16440], seek to 0, read one
-/// byte back into mem[16460], then store the read byte at mem[16392] (cell 8, above the #1094 NULL
-/// guard) so `readMemory` can witness the round-trip. Every file op rides one `call.sym "vm_fs"` with
-/// the fs op in arg0 (FS_OPEN=0, FS_READ=1, FS_WRITE=2, FS_SEEK=3), exactly as the compiled-C libc emits.
+/// byte 'A' from `fs.msg[32]`, seek to 0, read one byte back into `fs.msg[64]`, then store the
+/// read byte at mem[16392] (cell 8, above the #1094 NULL guard) so `readMemory` can witness the
+/// round-trip.
 const FILE_IO: &str = r#"memory 16
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface { open: 0, read: 0, write: 0, seek: 0 }
+import 0 interface "fs" 1
+data 16420 "fs.msg"
 func () -> (i64) {
 block 0 () {
   vzero = i64.const 0
   vone = i64.const 1
-  vpath = i64.const 16400
+  vmp = i64.const 16420
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vzero, vrlen, vprot)
   vcf = i32.const 102
-  i32.store8 vpath vcf
-  vnp = i64.const 16420
-  vcv = i32.const 118
-  i32.store8 vnp vcv
-  vn1 = i64.const 16421
-  vcm = i32.const 109
-  i32.store8 vn1 vcm
-  vn2 = i64.const 16422
-  vcu = i32.const 95
-  i32.store8 vn2 vcu
-  vn3 = i64.const 16423
-  vcf2 = i32.const 102
-  i32.store8 vn3 vcf2
-  vn4 = i64.const 16424
-  vcs = i32.const 115
-  i32.store8 vn4 vcs
-  vwbuf = i64.const 16440
+  i32.store8 vbase vcf
+  vw_off = i64.const 32
+  vwbuf = i64.add vbase vw_off
   vbA = i32.const 65
   i32.store8 vwbuf vbA
-  vnl = i64.const 5
-  vh = self.resolve vnp vnl
-  vopen = i64.const 0
-  vplen = i64.const 1
   vflags = i64.const 19
-  vfd = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vopen, vpath, vplen, vflags, vzero)
-  vwrite = i64.const 2
-  vwn = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vwrite, vfd, vwbuf, vone, vzero)
-  vseek = i64.const 3
-  vsk = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vseek, vfd, vzero, vzero, vzero)
-  vread = i64.const 1
-  vrbuf = i64.const 16460
-  vrn = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vread, vfd, vrbuf, vone, vzero)
+  vfd = call.import 0.open (vzero, vone, vflags)
+  vwn = call.import 0.write (vfd, vw_off, vone)
+  vsk = call.import 0.seek (vfd, vzero, vzero)
+  vr_off = i64.const 64
+  vrn = call.import 0.read (vfd, vr_off, vone)
+  vrbuf = i64.add vbase vr_off
   vbyte = i64.load vrbuf
   vcell = i64.const 16392
   i64.store vcell vbyte
@@ -77,23 +65,21 @@ fn launch(s: &mut DapServer, src: &str) {
     assert_eq!(
         response(&out).get("success"),
         Some(&Json::Bool(true)),
-        "launch ok"
+        "launch ok: {out:?}"
     );
 }
 
-/// A scratch file written then read back through the `vm_fs` cap the debug on-ramp now grants: the
-/// byte 'A' (0x41 = 65) round-trips, landing at mem[16392]. Had `grant_io_powerbox` not mounted the
-/// memfs and bound `vm_fs`, the first `call.sym "vm_fs"` would trap (unbound import) and the run would
-/// terminate without a stored byte.
+/// A scratch file written then read back through the Universal B `fs` cap the debug on-ramp
+/// grants: the byte 'A' (0x41 = 65) round-trips, landing at mem[16392].
 #[test]
-fn debug_onramp_serves_file_io_over_vm_fs() {
+fn debug_onramp_serves_file_io_over_fs() {
     let mut s = DapServer::new();
     launch(&mut s, FILE_IO);
     let out = s.handle(&req(3, "continue", Json::obj(vec![])));
     assert!(
         out.iter()
             .any(|m| m.get("event").and_then(|e| e.as_str()) == Some("terminated")),
-        "the file-I/O program ran to completion (no trap on vm_fs)"
+        "the file-I/O program ran to completion (no trap on fs)"
     );
     let out = s.handle(&req(
         4,
@@ -115,41 +101,31 @@ fn debug_onramp_serves_file_io_over_vm_fs() {
 }
 
 /// #1323 slice 3 — a program reads a file the launch **pre-seeded** into the memfs via `fsImage`.
-/// Open "d" (READ), read one byte into mem[16460], store it at mem[16392]. The seeded byte 'Z'
+/// Open "d" (READ), read one byte into `fs.msg[64]`, store it at mem[16392]. The seeded byte 'Z'
 /// (0x5A = 90) reads back. Without the `fsImage` seed the memfs would be empty, `open` would return
 /// ENOENT, and the stored byte would be 0.
 const READ_SEEDED: &str = r#"memory 16
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface { open: 0, read: 0 }
+import 0 interface "fs" 1
+data 16420 "fs.msg"
 func () -> (i64) {
 block 0 () {
   vzero = i64.const 0
   vone = i64.const 1
-  vpath = i64.const 16400
+  vmp = i64.const 16420
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vzero, vrlen, vprot)
   vcd = i32.const 100
-  i32.store8 vpath vcd
-  vnp = i64.const 16420
-  vcv = i32.const 118
-  i32.store8 vnp vcv
-  vn1 = i64.const 16421
-  vcm = i32.const 109
-  i32.store8 vn1 vcm
-  vn2 = i64.const 16422
-  vcu = i32.const 95
-  i32.store8 vn2 vcu
-  vn3 = i64.const 16423
-  vcf = i32.const 102
-  i32.store8 vn3 vcf
-  vn4 = i64.const 16424
-  vcs = i32.const 115
-  i32.store8 vn4 vcs
-  vnl = i64.const 5
-  vh = self.resolve vnp vnl
-  vopen = i64.const 0
-  vplen = i64.const 1
-  vread_flag = i64.const 1
-  vfd = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vopen, vpath, vplen, vread_flag, vzero)
-  vread = i64.const 1
-  vrbuf = i64.const 16460
-  vrn = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vread, vfd, vrbuf, vone, vzero)
+  i32.store8 vbase vcd
+  vfd = call.import 0.open (vzero, vone, vone)
+  vr_off = i64.const 64
+  vrn = call.import 0.read (vfd, vr_off, vone)
+  vrbuf = i64.add vbase vr_off
   vbyte = i64.load vrbuf
   vcell = i64.const 16392
   i64.store vcell vbyte
@@ -206,7 +182,7 @@ fn debug_onramp_seeds_the_memfs_from_the_launch_fs_image() {
     assert_eq!(
         response(&out).get("success"),
         Some(&Json::Bool(true)),
-        "launch ok"
+        "launch ok: {out:?}"
     );
     let out = s.handle(&req(3, "continue", Json::obj(vec![])));
     assert!(
@@ -237,30 +213,26 @@ fn debug_onramp_seeds_the_memfs_from_the_launch_fs_image() {
 /// turns before the file is opened (so the checkpoint ladder has rungs that predate the write), then
 /// ~2000 between the write and the read (so a seek can stop with the write taped and the read not).
 const FILE_IO_SPREAD: &str = r#"memory 16
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface { open: 0, read: 0, write: 0, seek: 0 }
+import 0 interface "fs" 1
+data 16420 "fs.msg"
 func () -> (i64) {
 block 0 () {
-  vpath = i64.const 16400
+  vz0 = i64.const 0
+  vmp = i64.const 16420
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vz0, vrlen, vprot)
   vcf = i32.const 102
-  i32.store8 vpath vcf
-  vnp = i64.const 16420
-  vcv = i32.const 118
-  i32.store8 vnp vcv
-  vn1 = i64.const 16421
-  vcm = i32.const 109
-  i32.store8 vn1 vcm
-  vn2 = i64.const 16422
-  vcu = i32.const 95
-  i32.store8 vn2 vcu
-  vn3 = i64.const 16423
-  vcf2 = i32.const 102
-  i32.store8 vn3 vcf2
-  vn4 = i64.const 16424
-  vcs = i32.const 115
-  i32.store8 vn4 vcs
-  vwbuf = i64.const 16440
+  i32.store8 vbase vcf
+  vw_off = i64.const 32
+  vwbuf = i64.add vbase vw_off
   vbA = i32.const 65
   i32.store8 vwbuf vbA
-  vz0 = i64.const 0
   br 1(vz0)
 }
 block 1 (vi: i64) {
@@ -273,34 +245,27 @@ block 1 (vi: i64) {
 block 2 () {
   vzero = i64.const 0
   vone2 = i64.const 1
-  vpath2 = i64.const 16400
-  vwbuf2 = i64.const 16440
-  vnp2 = i64.const 16420
-  vnl = i64.const 5
-  vh = self.resolve vnp2 vnl
-  vopen = i64.const 0
-  vplen = i64.const 1
+  vw_off2 = i64.const 32
   vflags = i64.const 19
-  vfd = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vopen, vpath2, vplen, vflags, vzero)
-  vwrite = i64.const 2
-  vwn = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vwrite, vfd, vwbuf2, vone2, vzero)
-  br 3(vh, vfd, vzero)
+  vfd = call.import 0.open (vzero, vone2, vflags)
+  vwn = call.import 0.write (vfd, vw_off2, vone2)
+  br 3(vfd, vzero)
 }
-block 3 (vh3: i32, vfd3: i64, vk: i64) {
+block 3 (vfd3: i64, vk: i64) {
   vlim3 = i64.const 400
   vone3 = i64.const 1
   vk1 = i64.add vk vone3
   vlt3 = i64.lt_u vk1 vlim3
-  br_if vlt3 3(vh3, vfd3, vk1) 4(vh3, vfd3)
+  br_if vlt3 3(vfd3, vk1) 4(vfd3)
 }
-block 4 (vh4: i32, vfd4: i64) {
+block 4 (vfd4: i64) {
   vz4 = i64.const 0
   vone4 = i64.const 1
-  vseek = i64.const 3
-  vsk = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh4 (vseek, vfd4, vz4, vz4, vz4)
-  vread = i64.const 1
-  vrbuf = i64.const 16460
-  vrn = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh4 (vread, vfd4, vrbuf, vone4, vz4)
+  vsk = call.import 0.seek (vfd4, vz4, vz4)
+  vr_off = i64.const 64
+  vrn = call.import 0.read (vfd4, vr_off, vone4)
+  vbase4 = i64.const 131072
+  vrbuf = i64.add vbase4 vr_off
   vbyte = i64.load vrbuf
   vcell = i64.const 16392
   i64.store vcell vbyte

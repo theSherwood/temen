@@ -31,7 +31,7 @@
  * the handle grants nothing: the child's import `name` binds empty and faults if called, a part the
  * parent leaves out on purpose. `name` may also be `*` (every import nothing else satisfies) or a
  * prefix ending in `*`, and only an empty grant may use one (#2219). A child built against the
- * playground libc that uses stdio imports `vm_fs` and `stderr`: grant them, or leave them empty. */
+ * playground libc that uses stdio imports `fs` and `stderr`: grant them, or leave them empty. */
 typedef struct {
   char *name;
   int handle;

@@ -10,7 +10,7 @@ use temen_kernel::Limits;
 use temen_runtime::{
     compile_bytecode, compile_cranelift, exit_values, run,
     std_caps::{StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDOUT},
-    CapRouter, GrantKind, InitialGrant, RunConfig, RunMode,
+    GrantKind, InitialGrant, RunConfig, RunMode,
 };
 
 const FILE_BODY: &str = "jit-multicap";
@@ -18,25 +18,35 @@ const STREAM_BODY: &str = "ok";
 
 const CHILD: &str = r#"
 memory 16
-data 16384 "fs"
+data 16384 "fs.msg"
 data 16392 "stdout"
 data 16400 "out.bin"
 data 16416 "jit-multicap"
 data 16432 "ok"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { open: 0, write: 0, close: 1 }
+import 0 interface "fs" 2
 func (i64) -> (i64) {
 block 0 (vstarter: i64) {
-  vfp = i64.const 16384
-  vfl = i64.const 2
-  vfs = self.resolve vfp vfl
+  vmp = i64.const 16384
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vz = i64.const 0
+  vrlen = call.cap 4 2 () -> (i64) vmsg ()
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vmsg (vz, vrlen, vprot, vrep)
   vpath = i64.const 16400
   vplen = i64.const 7
+  mem.copy vbase vpath vplen
   vflags = i64.const 26
-  vzero = i64.const 0
-  vfd = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags, vzero)
+  vfd = call.import 0.open (vz, vplen, vflags)
   vbuf = i64.const 16416
   vblen = i64.const 12
-  vn = call.cap 268435456 2 (i64, i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen, vzero)
-  vc = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfd, vzero, vzero, vzero)
+  mem.copy vbase vbuf vblen
+  vn = call.import 0.write (vfd, vz, vblen)
+  vc = call.import 0.close (vfd)
   vsp = i64.const 16392
   vsl = i64.const 6
   vs = self.resolve vsp vsl
@@ -66,9 +76,6 @@ fn run_multicap(cranelift: bool, mode: RunMode, label: &str) {
 
     let fs = MemFsHandle::new(false);
     let std_pb = StdPowerbox::new(Vec::new());
-    let mut router = CapRouter::new();
-    router.route_type(cap_id::GUEST_IMPL_BASE, fs.cap_handler());
-    router.with_fallback(std_pb.clone());
 
     let grants = vec![
         InitialGrant {
@@ -109,18 +116,12 @@ fn run_multicap(cranelift: bool, mode: RunMode, label: &str) {
                 inner_handle: STD_HANDLE_STDOUT,
             },
         },
-        InitialGrant {
-            name: "fs".into(),
-            kind: GrantKind::Host {
-                type_id: cap_id::GUEST_IMPL_BASE,
-                inner_handle: 0,
-            },
-        },
+        fs.initial_grant("fs"),
     ];
     let args: [i64; 7] = std::array::from_fn(|i| handles::pack(i as u32, 1) as i32 as i64);
     let cfg = RunConfig {
         mode,
-        caps: std::sync::Arc::new(router),
+        caps: std_pb.clone(),
         initial_grants: grants,
         ..RunConfig::default()
     };

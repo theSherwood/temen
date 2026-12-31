@@ -624,7 +624,7 @@ pub struct RuntimeArtifact {
     pub handles: Vec<DurableHandleSnap>,
     pub jit_table_log2: u8,
     pub jit_tables: Vec<JitTableSnap>,
-    /// Optional named host-capability state blobs (e.g., reactor `keyboard`/`mouse`/`fs`/`vm_fs`).
+    /// Optional named host-capability state blobs (e.g., reactor `keyboard`/`mouse`/`fs`).
     pub host_caps: Vec<(String, Vec<u8>)>,
     /// Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`).
     pub context_frames: Vec<ContextFramesSnap>,

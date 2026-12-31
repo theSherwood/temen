@@ -31,9 +31,8 @@ use temen_runtime::{
 
 use crate::json::Json;
 
-/// Custom host capability type IDs used internally by [`BytecodeBackend`] for `vm_fs` and DAP
-/// declared `hostCaps` (`#1323`, `#1366`).
-const TYPE_ID_VM_FS: u32 = 0x1000;
+/// Custom host capability type ID used internally by [`BytecodeBackend`] for DAP declared
+/// `hostCaps` (`#1366`).
 const TYPE_ID_DECLARED_CAP: u32 = 0x1001;
 
 /// The op-clock stride between time-travel checkpoints (DEBUGGING.md W1). Shared with host-side
@@ -285,7 +284,7 @@ pub struct BytecodeBackend {
     powerbox: bool,
     block_stdin: bool,
     pb: Option<Arc<StdPowerbox>>,
-    vm_fs: Option<MemFsHandle>,
+    fs: Option<MemFsHandle>,
     hub: Arc<DeclaredCapHub>,
     mem_watch_ids: Vec<(WatchId, u32)>,
     value_watch_ids: Vec<(WatchId, u32)>,
@@ -462,7 +461,7 @@ impl BytecodeBackend {
 
         let hub = DeclaredCapHub::new();
         let mut pb_opt: Option<Arc<StdPowerbox>> = None;
-        let mut vm_fs_opt: Option<MemFsHandle> = None;
+        let mut fs_opt: Option<MemFsHandle> = None;
 
         if powerbox {
             let pb = StdPowerbox::new(stdin);
@@ -473,21 +472,13 @@ impl BytecodeBackend {
             let mut extra_router = CapRouter::new();
             let mut has_extra_routes = false;
 
-            if module.imports.iter().any(|im| im.name == "vm_fs") {
+            if module.imports.iter().any(|im| im.name == "fs") || fs_seed.is_some() {
                 let fs = match &fs_seed {
                     Some(s) => MemFsHandle::seeded(&s.0, &s.1),
                     None => MemFsHandle::new(false),
                 };
-                extra_router.route_type(TYPE_ID_VM_FS, temen_fs::vm_fs_cap_handler(&fs));
-                cfg.initial_grants.push(InitialGrant {
-                    name: "vm_fs".to_string(),
-                    kind: GrantKind::Host {
-                        type_id: TYPE_ID_VM_FS,
-                        inner_handle: 0,
-                    },
-                });
-                vm_fs_opt = Some(fs);
-                has_extra_routes = true;
+                cfg.initial_grants.push(fs.initial_grant("fs"));
+                fs_opt = Some(fs);
             }
 
             for (idx, name) in host_caps.iter().enumerate() {
@@ -604,7 +595,7 @@ impl BytecodeBackend {
                 move |snap| pb_res.restore_streams(snap),
             );
         }
-        if let Some(ref fs) = vm_fs_opt {
+        if let Some(ref fs) = fs_opt {
             let fs_cap = fs.clone();
             let fs_res = fs.clone();
             sess.add_extra_state_hook(
@@ -636,7 +627,7 @@ impl BytecodeBackend {
             powerbox,
             block_stdin,
             pb: pb_opt,
-            vm_fs: vm_fs_opt,
+            fs: fs_opt,
             hub,
             mem_watch_ids: Vec::new(),
             value_watch_ids: Vec::new(),
@@ -1455,7 +1446,7 @@ impl Debuggee for BytecodeBackend {
     }
 
     fn fs_image(&self) -> Vec<u8> {
-        match &self.vm_fs {
+        match &self.fs {
             Some(fs) => fs.image(),
             None => temen_fs::encode_image(&[], &[]),
         }

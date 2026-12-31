@@ -1229,32 +1229,6 @@ static int gen_builtin_stream_raw(Node *node, const char *name) {
   return r; // i64 byte count
 }
 
-// The emit-object **filesystem** seam (SELFHOST_C.md §7, 2c). `--emit-object` doesn't lower the on-ramp's
-// `__vm_cap_resolve`/`__vm_host_call` (so an os shim can't reach an fs cap the on-ramp way), and its
-// generic host-cap lowering (`gen_builtin_import`) is off — so file I/O needs a recognized builtin. This
-// is it: `__vm_fs(op, a, b, c, d)` lowers to `call.sym "vm_fs"` with the **op selected by arg0** (mirroring
-// `__vm_host_call(handle, op, …)` but as a single named import), so the whole fs op protocol
-// (open/read/write/seek/close/stat — `crates/temen-run/src/fs.rs`) rides one manifest slot the host binds to
-// a seeded memfs. Args are simple expressions (like the other `__vm_*` builtins); no branching args.
-static int gen_builtin_fs(Node *node) {
-  int argc = 0;
-  for (Node *p = node->args; p; p = p->next)
-    argc++;
-  if (argc != 5)
-    error_tok(node->tok, "codegen_ir: __vm_fs expects (op, a, b, c, d)");
-  Node *a = node->args;
-  int op = widen_i64(gen_expr(a), a->ty);
-  int a1 = widen_i64(gen_expr(a->next), a->next->ty);
-  int a2 = widen_i64(gen_expr(a->next->next), a->next->next->ty);
-  int a3 = widen_i64(gen_expr(a->next->next->next), a->next->next->next->ty);
-  int a4 = widen_i64(gen_expr(a->next->next->next->next), a->next->next->next->next->ty);
-  int h = dummy_handle();
-  int r = nv++;
-  cg("  v%d = call.sym \"vm_fs\" (i64, i64, i64, i64, i64) -> (i64) v%d (v%d, v%d, v%d, v%d, v%d)\n",
-          r, h, op, a1, a2, a3, a4);
-  return r; // i64 result (fd / bytes / 0 / negative errno)
-}
-
 // `__vm_blocking_handle()` returns the Blocking capability handle (an `i32`) so the guest can
 // name it in a direct `Blocking.work` call.cap (the §12 parking exerciser). This is a real
 // *handle value* (not a dispatch), so resolve it by its canonical name (`self.resolve` — the
@@ -2711,8 +2685,6 @@ static int gen_expr(Node *node) {
           return gen_builtin_stream_handle(node, 0, "__vm_read");
         if (!strcmp(fname, "__vm_write"))
           return gen_builtin_stream_handle(node, 1, "__vm_write");
-        if (!strcmp(fname, "__vm_fs"))
-          return gen_builtin_fs(node);
         if (!strcmp(fname, "__vm_fiber_new"))
           return gen_builtin_fiber_new(node);
         if (!strcmp(fname, "__vm_fiber_resume"))

@@ -94,6 +94,8 @@ pub(crate) struct Iface {
     pub storage: Vec<FuncType>,
     /// Whether this module serves it (defines its ops) rather than importing it.
     pub served: bool,
+    /// Whether an imported interface is optional (`optional name { ... }`).
+    pub optional: bool,
 }
 
 /// Every interface a module names, sorted by descriptor symbol, so a served interface's export index (the
@@ -139,7 +141,11 @@ pub(crate) fn collect(
         let text = std::str::from_utf8(&bytes[..end]).map_err(|_| {
             Error::Unsupported(format!("interface descriptor `{sym}` is not UTF-8"))
         })?;
-        let (name, ops) = parse_descriptor(text)
+        let ParsedDescriptor {
+            optional,
+            name,
+            ops,
+        } = parse_descriptor(text)
             .map_err(|e| Error::Unsupported(format!("interface descriptor `{sym}`: {e}")))?;
         if list.iter().any(|i: &Iface| i.name == name) {
             return unsup(format!("interface `{name}` has two descriptors"));
@@ -153,6 +159,11 @@ pub(crate) fn collect(
                 "interface `{name}`: {defs} of its {} ops are defined here; a module serves an \
                  interface (defines every op) or imports it (defines none)",
                 ops.len()
+            ));
+        }
+        if defs != 0 && optional {
+            return unsup(format!(
+                "interface `{name}`: a served interface cannot be `optional`"
             ));
         }
         let mut storage = Vec::with_capacity(ops.len());
@@ -180,6 +191,7 @@ pub(crate) fn collect(
             ops,
             storage,
             served: defs != 0,
+            optional,
         });
     }
     // An op symbol with no descriptor is a typo or a missing header: refused, never a plain call.
@@ -573,12 +585,23 @@ fn is_ident(s: &str) -> bool {
         && !s.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Parse `name { op: (t, …) -> (t, …); … }`: the interface's name, and its ops in order.
-pub(crate) fn parse_descriptor(text: &str) -> Result<(String, Vec<(String, FuncType)>), String> {
-    let (name, rest) = text
+pub(crate) struct ParsedDescriptor {
+    pub optional: bool,
+    pub name: String,
+    pub ops: Vec<(String, FuncType)>,
+}
+
+/// Parse `[optional] name { op: (t, …) -> (t, …); … }`: whether optional, the interface's name,
+/// and its ops in order.
+pub(crate) fn parse_descriptor(text: &str) -> Result<ParsedDescriptor, String> {
+    let (head, rest) = text
         .split_once('{')
         .ok_or("expected `name { op: type; … }`")?;
-    let name = name.trim();
+    let head = head.trim();
+    let (optional, name) = match head.strip_prefix("optional") {
+        Some(after) if after.starts_with(char::is_whitespace) => (true, after.trim()),
+        _ => (false, head),
+    };
     let body = rest
         .trim_end()
         .strip_suffix('}')
@@ -612,7 +635,11 @@ pub(crate) fn parse_descriptor(text: &str) -> Result<(String, Vec<(String, FuncT
     if ops.is_empty() {
         return Err("an interface has at least one op".into());
     }
-    Ok((name.to_string(), ops))
+    Ok(ParsedDescriptor {
+        optional,
+        name: name.to_string(),
+        ops,
+    })
 }
 
 #[cfg(test)]
@@ -621,16 +648,25 @@ mod tests {
 
     #[test]
     fn a_descriptor_parses_its_name_and_its_ops_in_order() {
-        let (name, ops) = parse_descriptor(
+        let ParsedDescriptor {
+            optional,
+            name,
+            ops,
+        } = parse_descriptor(
             " exec.host { run: (i64, i64) -> (i64); pass: (cap)->(cap) ;ping: () -> () } ",
         )
         .unwrap();
+        assert!(!optional);
         assert_eq!(name, "exec.host");
         let names: Vec<&str> = ops.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["run", "pass", "ping"]);
         assert_eq!(ops[1].1.params, [ValType::Cap]);
         assert_eq!(ops[1].1.results, [ValType::Cap]);
         assert!(ops[2].1.results.is_empty());
+
+        let opt = parse_descriptor("optional fs { close: (i64) -> (i64) }").unwrap();
+        assert!(opt.optional);
+        assert_eq!(opt.name, "fs");
     }
 
     #[test]

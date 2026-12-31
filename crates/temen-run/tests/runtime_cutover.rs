@@ -639,41 +639,53 @@ block 0 () {
         "HostCap::cap_handler must never touch ExternalProcAdapter"
     );
 
-    // 2. `mem_fs`, `mem_fs_shared_cap`, and `host_fs`: open, write, seek, read, close.
+    // 2. `mem_fs`, `mem_fs_shared_cap`, and `host_fs`: open, write, seek, read, close via Universal B `fs` + `fs.msg`.
     let m_fs = parse_module(
         r#"
 memory 16
-data 32768 "fs"
+data 32768 "fs.msg"
 data 32784 "stdout"
 data 32800 "note.txt"
 data 32816 "hello"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { open: 0, read: 0, write: 0, seek: 0, close: 1 }
+import 0 interface "fs" 2
 func () -> (i64) {
 block 0 () {
   vh_self = i32.const 0
-  vp_fs = i64.const 32768
-  vn_fs = i64.const 2
-  vh_fs64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_fs, vn_fs)
-  vh_fs = i32.wrap_i64 vh_fs64
+  vp_msg = i64.const 32768
+  vn_msg = i64.const 6
+  vh_msg64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_msg, vn_msg)
+  vh_msg = i32.wrap_i64 vh_msg64
+  vz = i64.const 0
+  vrlen = call.cap 4 2 () -> (i64) vh_msg ()
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vh_msg (vz, vrlen, vprot, vrep)
   vp_out = i64.const 32784
   vn_out = i64.const 6
   vh_out64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_out, vn_out)
   vh_out = i32.wrap_i64 vh_out64
   vp_path = i64.const 32800
   vn_path = i64.const 8
+  mem.copy vbase vp_path vn_path
   vflags = i64.const 19
-  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vh_fs (vp_path, vn_path, vflags)
+  vfd = call.import 0.open (vz, vn_path, vflags)
   vp_data = i64.const 32816
   vn_data = i64.const 5
-  vw = call.cap 268435456 2 (i64, i64, i64) -> (i64) vh_fs (vfd, vp_data, vn_data)
-  vz = i64.const 0
-  vs = call.cap 268435456 3 (i64, i64, i64) -> (i64) vh_fs (vfd, vz, vz)
-  vp_buf = i64.const 33000
-  vr = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh_fs (vfd, vp_buf, vn_data)
-  vc = call.cap 268435456 4 (i64) -> (i64) vh_fs (vfd)
-  vo = call.cap 0 1 (i64, i64) -> (i64) vh_out (vp_buf, vr)
+  mem.copy vbase vp_data vn_data
+  vw = call.import 0.write (vfd, vz, vn_data)
+  vs = call.import 0.seek (vfd, vz, vz)
+  vo64 = i64.const 64
+  vr = call.import 0.read (vfd, vo64, vn_data)
+  vc = call.import 0.close (vfd)
+  vout = i64.add vbase vo64
+  vo = call.cap 0 1 (i64, i64) -> (i64) vh_out (vout, vr)
   return vo
 }
 }
+export 0 func "_start" 0
 "#,
     )
     .expect("parse fs");
@@ -1437,23 +1449,30 @@ fn stage3b6_host_fs_mmap_coop_session_and_limits_maps_execute_on_temen_runtime()
         let m_mmap = parse_module(
             r#"
 memory 18
-data 16384 "fs"
+data 16384 "fs.msg"
 data 16400 "data.bin"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface { open: 0, map_region: 0 }
+import 0 interface "fs" 1
 func () -> (i64) {
 block 0 () {
-  vp_fs = i64.const 16384
-  vl_fs = i64.const 2
-  vh_fs = self.resolve vp_fs vl_fs
+  vp_msg = i64.const 16384
+  vl_msg = i64.const 6
+  vh_msg = self.resolve vp_msg vl_msg
+  vz = i64.const 0
+  vrlen = call.cap 4 2 () -> (i64) vh_msg ()
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vh_msg (vz, vrlen, vprot, vrep)
   vp_p = i64.const 16400
   vl_p = i64.const 8
+  mem.copy vbase vp_p vl_p
   vflags = i64.const 3
-  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vh_fs (vp_p, vl_p, vflags)
-  vz = i64.const 0
+  vfd = call.import 0.open (vz, vl_p, vflags)
   vlen = i64.const 65536
-  vrh64 = call.cap 268435456 13 (i64, i64, i64) -> (i64) vh_fs (vfd, vz, vlen)
+  vrh64 = call.import 0.map_region (vfd, vz, vlen)
   vrh = i32.wrap_i64 vrh64
   vaddr = i64.const 65536
-  vprot = i32.const 3
   _m = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vrh (vaddr, vz, vlen, vprot)
   vcur = i64.load vaddr
   vone = i64.const 1
@@ -1462,6 +1481,7 @@ block 0 () {
   return vcur
 }
 }
+export 0 func "_start" 0
 "#,
         )
         .expect("parse mmap module");

@@ -837,7 +837,11 @@ fn translate_impl(
                 name: iface.name.clone(),
                 // Interned with the type section at module build, below.
                 shape: temen_ir::ImportShape::Interface(u32::MAX),
-                mode: temen_ir::ImportMode::Required,
+                mode: if iface.optional {
+                    temen_ir::ImportMode::Rebindable
+                } else {
+                    temen_ir::ImportMode::Required
+                },
             });
         }
     }
@@ -16204,8 +16208,10 @@ fn lower_float_intrinsic(
             | "llvm.roundeven"
             | "llvm.minnum"
             | "llvm.minimum"
+            | "llvm.minimumnum"
             | "llvm.maxnum"
             | "llvm.maximum"
+            | "llvm.maximumnum"
             | "llvm.copysign"
             | "llvm.fmuladd"
             | "llvm.fma"
@@ -16305,9 +16311,10 @@ fn lower_float_intrinsic(
                     .collect();
                 (oc, ot)
             }
-            "llvm.minnum" | "llvm.minimum" | "llvm.maxnum" | "llvm.maximum" => {
+            "llvm.minnum" | "llvm.minimum" | "llvm.minimumnum" | "llvm.maxnum" | "llvm.maximum"
+            | "llvm.maximumnum" => {
                 let (vop, sop) = match base {
-                    "llvm.minnum" | "llvm.minimum" => (VB::Min, FBinOp::Min),
+                    "llvm.minnum" | "llvm.minimum" | "llvm.minimumnum" => (VB::Min, FBinOp::Min),
                     _ => (VB::Max, FBinOp::Max),
                 };
                 let (_, cb, tb) = vec_chunk_parts(ctx, args[1], types)?;
@@ -16437,8 +16444,8 @@ fn lower_float_intrinsic(
             let x = ctx.operand(args[0])?;
             emit_scalar_round(ctx, ty, x)
         }
-        "llvm.minnum" | "llvm.minimum" => bin2(ctx, FBinOp::Min)?,
-        "llvm.maxnum" | "llvm.maximum" => bin2(ctx, FBinOp::Max)?,
+        "llvm.minnum" | "llvm.minimum" | "llvm.minimumnum" => bin2(ctx, FBinOp::Min)?,
+        "llvm.maxnum" | "llvm.maximum" | "llvm.maximumnum" => bin2(ctx, FBinOp::Max)?,
         "llvm.copysign" => bin2(ctx, FBinOp::Copysign)?,
         "llvm.fma" => {
             let a = ctx.operand(args[0])?;

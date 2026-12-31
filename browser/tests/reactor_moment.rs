@@ -433,9 +433,17 @@ fn packed(s: &str) -> i64 {
 /// `i64`.
 fn regrant_reactor(cap: &str, child_body: &str) -> temen_ir::Module {
     let len = cap.len();
+    let fs_decls = if cap == "fs" {
+        "type 0 func (i64, i64, i64) -> (i64)\n\
+         type 1 interface { open: 0, read: 0 }\n\
+         import 0 interface \"fs\" 1\n\
+         data 16528 \"fs.msg\"\n"
+    } else {
+        ""
+    };
     let src = format!(
         r#"memory 20
-data 16384 "instantiator"
+{fs_decls}data 16384 "instantiator"
 data 16400 "{cap}"
 data 16416 "stdout"
 data 16496 "budget"
@@ -542,19 +550,28 @@ const POLL_CHILD: &str = "  vm = i64.const 65535
   vk = i64.and ve vm
   return vk";
 
-/// The `fs` child: opens `data.bin`, reads its first byte into a zeroed slot, and answers it.
+/// The `fs` child: maps `fs.msg`, opens `data.bin` through grouped `fs`, reads its first byte, and
+/// answers it.
 fn read_child() -> String {
     format!(
-        "  vnp = i64.const 16448
+        "  vz0 = i64.const 0
+  vmp = i64.const 16528
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vmsg (vz0, vrlen, vprot, vrep)
   vname2 = i64.const {}
-  i64.store vnp vname2
+  i64.store vbase vname2
   vnl = i64.const 8
-  vfl = i64.const 0
-  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vh2 (vnp, vnl, vfl)
-  vbuf = i64.const 16464
+  vfl = i64.const 1
+  vfd = call.import 0.open (vz0, vnl, vfl)
+  vroff = i64.const 32
   vone = i64.const 1
-  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh2 (vfd, vbuf, vone)
-  vb = i64.load vbuf
+  vn = call.import 0.read (vfd, vroff, vone)
+  vbuf = i64.add vbase vroff
+  vb = i64.load8_u vbuf
   return vb",
         packed("data.bin")
     )
@@ -1011,33 +1028,40 @@ fn the_split_form_records_and_seeks_like_the_self_driving_one() {
     );
 }
 
-/// A session over `vm_fs` (#1697): `_start` writes "hi" to a scratch file and rewinds it; each
-/// `tick` reads one byte and writes it to stdout.
-fn vm_fs_reactor() -> temen_ir::Module {
+/// A session over Universal B `fs` (#1697 / #3568): `_start` maps `fs.msg`, writes "hi" to a
+/// scratch file and rewinds it; each `tick` reads one byte and writes it to stdout.
+fn fs_reactor() -> temen_ir::Module {
     let stdout = temen_ir::handles::pack(0, 1);
     let src = format!(
         r#"memory 16
-import 0 "vm_fs" (i64, i64, i64, i64, i64) -> (i64)
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface {{ open: 0, read: 0, write: 0, seek: 0 }}
+import 0 interface "fs" 1
+data 40960 "fs.msg"
 func () -> (i64) {{
 block 0 () {{
-  path = i64.const 40960
+  z = i64.const 0
+  mp = i64.const 40960
+  ml = i64.const 6
+  msg = self.resolve mp ml
+  base = i64.const 131072
+  rlen = i64.const 65536
+  prot = i32.const 3
+  mr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) msg (base, z, rlen, prot)
   f = i64.const 102
-  i64.store path f
-  buf = i64.const 40968
+  i64.store base f
+  woff = i64.const 32
+  wbuf = i64.add base woff
   hi = i64.const 26984
-  i64.store buf hi
-  op_open = i64.const 0
+  i64.store wbuf hi
   one = i64.const 1
   flags = i64.const 19
-  z = i64.const 0
-  fd = call.import 0 (op_open, path, one, flags, z)
+  fd = call.import 0.open (z, one, flags)
   slot = i64.const 40976
   i64.store slot fd
-  op_write = i64.const 2
   two = i64.const 2
-  w = call.import 0 (op_write, fd, buf, two, z)
-  op_seek = i64.const 3
-  s = call.import 0 (op_seek, fd, z, z, z)
+  w = call.import 0.write (fd, woff, two)
+  s = call.import 0.seek (fd, z, z)
   return z
   }}
 }}
@@ -1045,11 +1069,15 @@ func (i64) -> (i64) {{
 block 0 (sp: i64) {{
   slot = i64.const 40976
   fd = i64.load slot
-  op_read = i64.const 1
-  out = i64.const 40984
+  roff = i64.const 64
   one = i64.const 1
   z = i64.const 0
-  n = call.import 0 (op_read, fd, out, one, z)
+  n = call.import 0.read (fd, roff, one)
+  base = i64.const 131072
+  rbuf = i64.add base roff
+  out = i64.const 40984
+  b = i32.load8_u rbuf
+  i32.store8 out b
   h = i32.const {stdout}
   w = call.cap 0 1 (i64, i64) -> (i64) h (out, one)
   return z
@@ -1059,21 +1087,21 @@ export 0 func "_start" 0
 export 1 func "tick" 1
 "#
     );
-    temen_text::parse_module(&src).expect("parse the vm_fs session")
+    temen_text::parse_module(&src).expect("parse the fs session")
 }
 
-/// The scratch file a guest wrote through `vm_fs` rides the artifact, cursor and all, and the on-ramp
-/// thaw re-grants `vm_fs` from it: the thawed guest reads on from where it left off (#1697).
+/// The scratch file a guest wrote through `fs` rides the artifact, cursor and all, and the on-ramp
+/// thaw re-grants `fs` from it: the thawed guest reads on from where it left off (#1697).
 #[test]
-fn a_thawed_reactor_reads_on_from_its_vm_fs_file() {
-    let m = vm_fs_reactor();
-    let mut live = OnrampSession::open(&m).expect("open the vm_fs session");
+fn a_thawed_reactor_reads_on_from_its_fs_file() {
+    let m = fs_reactor();
+    let mut live = OnrampSession::open(&m).expect("open the fs session");
     assert_eq!(live.frame(), (STATUS_OK, b"h".to_vec()));
 
-    let artifact = live.freeze(&m).expect("freeze a vm_fs session");
+    let artifact = live.freeze(&m).expect("freeze an fs session");
     assert_eq!(live.frame(), (STATUS_OK, b"i".to_vec()));
 
-    let mut thawed = OnrampSession::thaw(&artifact, &m, None).expect("thaw re-grants vm_fs");
+    let mut thawed = OnrampSession::thaw(&artifact, &m, None).expect("thaw re-grants fs");
     assert_eq!(
         thawed.frame(),
         (STATUS_OK, b"i".to_vec()),

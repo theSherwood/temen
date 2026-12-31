@@ -25,10 +25,10 @@ use std::sync::Arc;
 
 use temen_ir::{cap_id, handles, SpawnRec};
 use temen_kernel::{ContextExit, Limits};
-use temen_run::fs::{vm_fs_cap_handler, MemFsHandle};
+use temen_run::fs::MemFsHandle;
 use temen_runtime::{
-    compile_bytecode, run as rt_run, CapHandler, CapRouter, GrantKind, InitialGrant, RunConfig,
-    RunMode, StdPowerbox, STD_HANDLE_STDOUT,
+    compile_bytecode, run as rt_run, GrantKind, InitialGrant, RunConfig, RunMode, StdPowerbox,
+    STD_HANDLE_STDOUT,
 };
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
@@ -44,7 +44,7 @@ use crate::rec;
 struct ForkHost {
     pb: Arc<StdPowerbox>,
     grants: Vec<InitialGrant>,
-    memfs: Option<Arc<dyn CapHandler>>,
+    next_slot: u32,
     budget_slot: u32,
     last_budget_used_mem: u64,
 }
@@ -55,7 +55,7 @@ impl ForkHost {
         let mut h = Self {
             pb,
             grants: Vec::new(),
-            memfs: None,
+            next_slot: 0,
             budget_slot: 0,
             last_budget_used_mem: 0,
         };
@@ -67,7 +67,7 @@ impl ForkHost {
             },
         );
         let inst = h.push_grant("instantiator", GrantKind::Instantiator);
-        h.budget_slot = h.grants.len() as u32;
+        h.budget_slot = h.next_slot;
         let budget = h.push_grant(
             "budget",
             GrantKind::BudgetLimits(Limits {
@@ -79,7 +79,11 @@ impl ForkHost {
     }
 
     fn push_grant(&mut self, name: impl Into<String>, kind: GrantKind) -> i32 {
-        let slot = self.grants.len() as u32;
+        let slot = self.next_slot;
+        self.next_slot += match &kind {
+            GrantKind::HostVtableWithMsg { .. } => 2,
+            _ => 1,
+        };
         self.grants.push(InitialGrant {
             name: name.into(),
             kind,
@@ -99,14 +103,8 @@ impl ForkHost {
         dirs: Vec<String>,
     ) -> (i32, MemFsHandle) {
         let memfs = MemFsHandle::seeded(&files, &dirs);
-        self.memfs = Some(vm_fs_cap_handler(&memfs));
-        let h = self.push_grant(
-            "vm_fs",
-            GrantKind::Host {
-                type_id: cap_id::GUEST_IMPL_BASE,
-                inner_handle: 0,
-            },
-        );
+        let grant = memfs.initial_grant("fs");
+        let h = self.push_grant(grant.name, grant.kind);
         (h, memfs)
     }
 
@@ -120,15 +118,6 @@ impl ForkHost {
 
     fn run(&mut self, manager: &temen_ir::Module, args: &[i64], fuel: u64) -> Vec<i64> {
         let eng = compile_bytecode(manager).expect("compile manager");
-        let caps: Arc<dyn CapHandler> = match &self.memfs {
-            Some(fs) => {
-                let mut router = CapRouter::new();
-                router.route_type(cap_id::GUEST_IMPL_BASE, Arc::clone(fs));
-                router.with_fallback(self.pb.clone());
-                Arc::new(router)
-            }
-            None => self.pb.clone(),
-        };
         let out = rt_run(
             eng,
             0,
@@ -140,7 +129,7 @@ impl ForkHost {
                     ..Limits::default()
                 },
                 initial_grants: self.grants.clone(),
-                caps,
+                caps: self.pb.clone(),
                 ..RunConfig::default()
             },
         );
@@ -1460,12 +1449,50 @@ int main(int argc, char **argv) {
 }
 "#;
 
-/// The redirect shell (links `FORK_SHIM`): fork `cmd` with its stdout on the pipe write end, drop both of
-/// the shell's own pipe ends, `FS_OPEN` the target (`O_CREATE|O_WRITE`), pump pipe → file until EOF, then
-/// close + reap. Returns the byte count pumped. `__vm_fs(op,a,b,c,d)` is the flat `call.sym "vm_fs"` the
-/// manifest binds to the granted memfs; `read_fd`/`__vm_read` is the handle-specific blocking pipe read.
+/// Minimal Universal B `fs` + `fs.msg` helper shim for `c_fork` test guests.
+const FS_SHIM: &str = r#"
+long __vm_resolve(const char *name, long len);
+long __vm_region_map_any(int h, long off, long len, int prot, int repeat);
+static const char __temen_iface__fs[] =
+  "fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); write: (i64, i64, i64) -> (i64); close: (i64) -> (i64) }";
+long __temen_op__fs__open(long p_off, long p_len, long flags);
+long __temen_op__fs__read(long fd, long b_off, long len);
+long __temen_op__fs__write(long fd, long b_off, long len);
+long __temen_op__fs__close(long fd);
+static char *__fs_base;
+static char *__fs_map(void) {
+  if (!__fs_base) {
+    int h = (int)__vm_resolve("fs.msg", 6);
+    if (h >= 0) __fs_base = (char *)__vm_region_map_any(h, 0, 65536, 3, 1);
+  }
+  return __fs_base;
+}
+static long fs_open(const char *p, long len, long flags) {
+  char *b = __fs_map();
+  if (!b) return -1;
+  for (long i = 0; i < len; i++) b[i] = p[i];
+  return __temen_op__fs__open(0, len, flags);
+}
+static long fs_write(long fd, const char *src, long len) {
+  char *b = __fs_map();
+  if (!b) return -1;
+  for (long i = 0; i < len; i++) b[i] = src[i];
+  return __temen_op__fs__write(fd, 0, len);
+}
+static long fs_read(long fd, char *dst, long len) {
+  char *b = __fs_map();
+  if (!b) return -1;
+  long n = __temen_op__fs__read(fd, 0, len);
+  for (long i = 0; i < n; i++) dst[i] = b[i];
+  return n;
+}
+static long fs_close(long fd) { return __temen_op__fs__close(fd); }
+"#;
+
+/// The redirect shell (links `FORK_SHIM` + `FS_SHIM`): fork `cmd` with its stdout on the pipe write end,
+/// drop both of the shell's own pipe ends, `fs_open` the target (`O_CREATE|O_WRITE`), pump pipe → file
+/// until EOF, then close + reap. Returns the byte count pumped.
 const REDIRECT_SHELL_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
 static char *a_cmd[] = { "cmd", 0 };
 static char outpath[] = "out.txt";
 static char buf[64];
@@ -1476,15 +1503,15 @@ int main(int argc, char **argv) {
   while (p < 0) p = fork();
   if (p == 0) { exec_io("cmd", a_cmd, fds[1], 0); return 127; }
   close(fds[1]);                              /* the shell drops its write end: `cmd` is the sole writer */
-  long wfd = __vm_fs(0, (long)outpath, 7, 18, 0);  /* FS_OPEN(out.txt, len=7, O_CREATE|O_WRITE = 16|2) */
+  long wfd = fs_open(outpath, 7, 18);         /* FS_OPEN(out.txt, len=7, O_CREATE|O_WRITE = 16|2) */
   if (wfd < 0) return -1;
   long total = 0, n;
   while ((n = read_fd(fds[0], buf, 64)) > 0) {
-    __vm_fs(2, wfd, (long)buf, n, 0);         /* FS_WRITE(wfd, buf, n) */
+    fs_write(wfd, buf, n);                    /* FS_WRITE(wfd, buf, n) */
     total = total + n;
   }
   close(fds[0]);
-  __vm_fs(4, wfd, 0, 0, 0);                   /* FS_CLOSE(wfd) */
+  fs_close(wfd);                              /* FS_CLOSE(wfd) */
   wait_pid(p);
   return total;
 }
@@ -1494,7 +1521,7 @@ int main(int argc, char **argv) {
 fn a_shell_redirects_a_command_output_to_a_file() {
     let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
     verify_module(&manager).expect("verify fs-fork manager");
-    let shell_src = format!("{FORK_SHIM}\n{REDIRECT_SHELL_SRC}");
+    let shell_src = format!("{FORK_SHIM}\n{FS_SHIM}\n{REDIRECT_SHELL_SRC}");
     let guest = parse_module_raw(&c_to_ir(&shell_src)).expect("parse redirect shell");
     verify_module(&guest).expect("verify redirect shell");
     let cmd = parse_module_raw(&c_to_ir(REDIRECT_CMD_SRC)).expect("parse redirect command");
@@ -1549,7 +1576,6 @@ fn a_shell_redirects_a_command_output_to_a_file() {
 /// rather than truncating. Reuses `REDIRECT_CMD_SRC` (writes `"redirected!"`); the memfs is seeded with a
 /// `log.txt` already holding `"existing\n"`, so the result is the concatenation.
 const APPEND_SHELL_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
 static char *a_cmd[] = { "cmd", 0 };
 static char logpath[] = "log.txt";
 static char buf[64];
@@ -1560,15 +1586,15 @@ int main(int argc, char **argv) {
   while (p < 0) p = fork();
   if (p == 0) { exec_io("cmd", a_cmd, fds[1], 0); return 127; }
   close(fds[1]);
-  long wfd = __vm_fs(0, (long)logpath, 7, 22, 0);  /* FS_OPEN(log.txt, len=7, O_CREATE|O_WRITE|O_APPEND) */
+  long wfd = fs_open(logpath, 7, 22);         /* FS_OPEN(log.txt, len=7, O_CREATE|O_WRITE|O_APPEND) */
   if (wfd < 0) return -1;
   long total = 0, n;
   while ((n = read_fd(fds[0], buf, 64)) > 0) {
-    __vm_fs(2, wfd, (long)buf, n, 0);
+    fs_write(wfd, buf, n);
     total = total + n;
   }
   close(fds[0]);
-  __vm_fs(4, wfd, 0, 0, 0);
+  fs_close(wfd);
   wait_pid(p);
   return total;
 }
@@ -1578,7 +1604,7 @@ int main(int argc, char **argv) {
 fn a_shell_appends_a_command_output_to_a_file() {
     let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
     verify_module(&manager).expect("verify fs-fork manager");
-    let shell_src = format!("{FORK_SHIM}\n{APPEND_SHELL_SRC}");
+    let shell_src = format!("{FORK_SHIM}\n{FS_SHIM}\n{APPEND_SHELL_SRC}");
     let guest = parse_module_raw(&c_to_ir(&shell_src)).expect("parse append shell");
     verify_module(&guest).expect("verify append shell");
     let cmd = parse_module_raw(&c_to_ir(REDIRECT_CMD_SRC)).expect("parse append command");
@@ -1637,10 +1663,9 @@ int main(int argc, char **argv) {
 }
 "#;
 
-/// The input-redirect shell (links `FORK_SHIM`): mint a pipe, fork `cmd` with the pipe **read** end as
+/// The input-redirect shell (links `FORK_SHIM` + `FS_SHIM`): mint a pipe, fork `cmd` with the pipe **read** end as
 /// its `stdin`, then pump `in.txt` → pipe **write** end until the file EOFs, close it, and reap.
 const INPUT_SHELL_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
 static char *a_cmd[] = { "cmd", 0 };
 static char inpath[] = "in.txt";
 static char buf[64];
@@ -1652,12 +1677,12 @@ int main(int argc, char **argv) {
   while (p < 0) p = fork();
   if (p == 0) { exec_io("cmd", a_cmd, shell_out, fds[0]); return 127; }
   close(fds[0]);                              /* the shell drops the read end: `cmd` is the sole reader */
-  long rfd = __vm_fs(0, (long)inpath, 6, 1, 0);  /* FS_OPEN(in.txt, len=6, O_READ) */
+  long rfd = fs_open(inpath, 6, 1);           /* FS_OPEN(in.txt, len=6, O_READ) */
   if (rfd < 0) return -1;
   long n;
-  while ((n = __vm_fs(1, rfd, (long)buf, 64, 0)) > 0)  /* FS_READ the file... */
-    write_fd(fds[1], buf, n);                          /* ...and pump it into the command's stdin pipe */
-  __vm_fs(4, rfd, 0, 0, 0);
+  while ((n = fs_read(rfd, buf, 64)) > 0)     /* FS_READ the file... */
+    write_fd(fds[1], buf, n);                 /* ...and pump it into the command's stdin pipe */
+  fs_close(rfd);
   close(fds[1]);                              /* EOF for the command's stdin read */
   return wait_pid(p);
 }
@@ -1667,7 +1692,7 @@ int main(int argc, char **argv) {
 fn a_shell_redirects_a_file_into_a_command_stdin() {
     let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
     verify_module(&manager).expect("verify fs-fork manager");
-    let shell_src = format!("{FORK_SHIM}\n{INPUT_SHELL_SRC}");
+    let shell_src = format!("{FORK_SHIM}\n{FS_SHIM}\n{INPUT_SHELL_SRC}");
     let guest = parse_module_raw(&c_to_ir(&shell_src)).expect("parse input shell");
     verify_module(&guest).expect("verify input shell");
     let cmd = parse_module_raw(&c_to_ir(INPUT_CMD_SRC)).expect("parse input command");
@@ -1723,10 +1748,9 @@ int main(int argc, char **argv) {
 }
 "#;
 
-/// The stderr-redirect shell (links `FORK_SHIM`): fork `cmd` with its `stdout` on the shell's stdout and
+/// The stderr-redirect shell (links `FORK_SHIM` + `FS_SHIM`): fork `cmd` with its `stdout` on the shell's stdout and
 /// its `stderr` on a pipe write end (`exec_io3`), then pump the stderr pipe → `err.txt` and reap.
 const STDERR_SHELL_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
 static char *a_cmd[] = { "cmd", 0 };
 static char errpath[] = "err.txt";
 static char buf[64];
@@ -1738,15 +1762,15 @@ int main(int argc, char **argv) {
   while (p < 0) p = fork();
   if (p == 0) { exec_io3("cmd", a_cmd, shell_out, 0, fds[1]); return 127; }  /* stderr -> pipe write end */
   close(fds[1]);
-  long wfd = __vm_fs(0, (long)errpath, 7, 18, 0);  /* FS_OPEN(err.txt, len=7, O_CREATE|O_WRITE) */
+  long wfd = fs_open(errpath, 7, 18);         /* FS_OPEN(err.txt, len=7, O_CREATE|O_WRITE) */
   if (wfd < 0) return -1;
   long total = 0, n;
   while ((n = read_fd(fds[0], buf, 64)) > 0) {
-    __vm_fs(2, wfd, (long)buf, n, 0);
+    fs_write(wfd, buf, n);
     total = total + n;
   }
   close(fds[0]);
-  __vm_fs(4, wfd, 0, 0, 0);
+  fs_close(wfd);
   wait_pid(p);
   return total;
 }
@@ -1756,7 +1780,7 @@ int main(int argc, char **argv) {
 fn a_shell_redirects_a_command_stderr_to_a_file() {
     let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
     verify_module(&manager).expect("verify fs-fork manager");
-    let shell_src = format!("{FORK_SHIM}\n{STDERR_SHELL_SRC}");
+    let shell_src = format!("{FORK_SHIM}\n{FS_SHIM}\n{STDERR_SHELL_SRC}");
     let guest = parse_module_raw(&c_to_ir(&shell_src)).expect("parse stderr shell");
     verify_module(&guest).expect("verify stderr shell");
     let cmd = parse_module_raw(&c_to_ir(STDERR_CMD_SRC)).expect("parse stderr command");
@@ -1989,21 +2013,20 @@ fn a_nested_compiled_c_guest_execs_a_separate_command() {
 /// `greeting = "HELLO"` host-side; the command reads it back through the cap and echoes it.
 const FS_CAT_CMD_SRC: &str = r#"
 long write(long fd, void *buf, long n);
-long __vm_fs(long op, long a, long b, long c, long d);
 static char path[] = "greeting";
 static char buf[128];
 int main(int argc, char **argv) {
-  long fd = __vm_fs(0, (long)path, 8, 1, 0);   /* FS_OPEN(path, len=8, O_READ) */
+  long fd = fs_open(path, 8, 1);   /* FS_OPEN(path, len=8, O_READ) */
   if (fd < 0) return 1;
-  long n = __vm_fs(1, fd, (long)buf, 128, 0);  /* FS_READ(fd, buf, cap) */
+  long n = fs_read(fd, buf, 128);  /* FS_READ(fd, buf, cap) */
   if (n > 0) write(1, buf, n);
-  __vm_fs(4, fd, 0, 0, 0);                     /* FS_CLOSE(fd) */
+  fs_close(fd);                    /* FS_CLOSE(fd) */
   return (int)n;
 }
 "#;
 
 /// The nested guest (no fork/wait): resolve the three re-granted caps by name, build a **2-entry** exec
-/// grant list `{"stdout" → stream, "vm_fs" → memfs}` (the command inherits both), and `execve` into the
+/// grant list `{"stdout" → stream, "fs" → memfs}` (the command inherits both), and `execve` into the
 /// `"cmd"` command. Mirrors `NEXEC_GUEST_SRC` but carries the fs cap forward to the exec'd image.
 const FS_GUEST_SRC: &str = r#"
 long __vm_resolve(const char *name, long len);
@@ -2012,16 +2035,16 @@ struct grant { int name_off; int name_len; int handle; int pad; };
 static struct grant grecs[2];
 static char stdout_name[] = "stdout";
 static char cmd_name[] = "cmd";
-static char fs_name[] = "vm_fs";
+static char fs_name[] = "fs";
 int main(int argc, char **argv) {
   long cmd = __vm_resolve(cmd_name, 3);
   long soh = __vm_resolve(stdout_name, 6);
-  long fsh = __vm_resolve(fs_name, 5);
+  long fsh = __vm_resolve(fs_name, 2);
   grecs[0].name_off = (int)(long)stdout_name;
   grecs[0].name_len = 6;
   grecs[0].handle = (int)soh;
   grecs[1].name_off = (int)(long)fs_name;
-  grecs[1].name_len = 5;
+  grecs[1].name_len = 2;
   grecs[1].handle = (int)fsh;
   __vm_exec_module(cmd, (long)grecs, 2, 0, 17);
   return -1;
@@ -2029,14 +2052,12 @@ int main(int argc, char **argv) {
 "#;
 
 /// The manager: `main(inst, stream, guestmod, cmdmod, fscap, budget)` spawns the guest with a
-/// **3-entry** grant list `{"stdout" → stream, "cmd" → cmdmod, "vm_fs" → fscap}` (the fs `HostProc`
-/// re-granted by name — `regrant_into_child` re-mints its forkable closure over the shared store), then
-/// joins the guest. Like `NEXEC_MANAGER` with the fs cap added as a third entry.
+/// **3-entry** grant list `{"stdout" → stream, "cmd" → cmdmod, "fs" → fscap}`, then joins the guest.
 const FS_MANAGER: &str = r#"
 memory 19
 data 16694 "stdout"
 data 16714 "cmd"
-data 16724 "vm_fs"
+data 16724 "fs"
 func (i32, i32, i64, i64, i32, i32) -> (i64) {
 block 0 (v0: i32, vstream: i32, vgmod: i64, vcmod: i64, vfs: i32, vbud: i32) {
   vcmod32 = i32.wrap_i64 vcmod
@@ -2060,8 +2081,8 @@ block 0 (v0: i32, vstream: i32, vgmod: i64, vcmod: i64, vfs: i32, vbud: i32) {
   vnp2 = i32.const 16724
   i32.store va6 vnp2
   va7 = i64.const 16676
-  vfive = i32.const 5
-  i32.store va7 vfive
+  vtwo = i32.const 2
+  i32.store va7 vtwo
   va8 = i64.const 16680
   i32.store va8 vfs
   vgm = i32.wrap_i64 vgmod
@@ -2086,7 +2107,8 @@ fn a_nested_compiled_c_command_reads_a_file_through_a_granted_fs_cap() {
     verify_module(&manager).expect("verify fs manager");
     let guest = parse_module_raw(&c_to_ir(FS_GUEST_SRC)).expect("parse fs guest");
     verify_module(&guest).expect("verify fs guest");
-    let cmd = parse_module_raw(&c_to_ir(FS_CAT_CMD_SRC)).expect("parse fs command");
+    let cmd_src = format!("{FS_SHIM}\n{FS_CAT_CMD_SRC}");
+    let cmd = parse_module_raw(&c_to_ir(&cmd_src)).expect("parse fs command");
     verify_module(&cmd).expect("verify fs command");
 
     let (mut host, [stream, inst, budget]) = ForkHost::new();
@@ -2338,7 +2360,7 @@ struct grant { int name_off; int name_len; int handle; int pad; };
 static struct grant grecs[2];
 static char stdout_name[] = "stdout";
 static char cmd_name[] = "cmd";
-static char fs_name[] = "vm_fs";
+static char fs_name[] = "fs";
 static long pid;
 static long status;
 int main(int argc, char **argv) {
@@ -2346,12 +2368,12 @@ int main(int argc, char **argv) {
   if (pid == 0) {
     long cmd = __vm_resolve(cmd_name, 3);
     long soh = __vm_resolve(stdout_name, 6);
-    long fsh = __vm_resolve(fs_name, 5);
+    long fsh = __vm_resolve(fs_name, 2);
     grecs[0].name_off = (int)(long)stdout_name;
     grecs[0].name_len = 6;
     grecs[0].handle = (int)soh;
     grecs[1].name_off = (int)(long)fs_name;
-    grecs[1].name_len = 5;
+    grecs[1].name_len = 2;
     grecs[1].handle = (int)fsh;
     __vm_exec_module(cmd, (long)grecs, 2, 0, 17);
     return -1;
@@ -2362,8 +2384,8 @@ int main(int argc, char **argv) {
 "#;
 
 /// The manager: like `EXECVE_MANAGER` but `main(inst, stream, guestmod, cmdmod, fscap, budget)` re-grants a
-/// **5th** entry `{"vm_fs" → fscap}` (the memfs `HostProc`) so the forked child can carry it into its
-/// execve grant list. Grant list: `{stdout, __fork, __wait, cmd, vm_fs}`.
+/// **5th** entry `{"fs" → fscap}` (Universal B `HostVtableWithMsg`, which auto-mints an isolated
+/// child `"fs.msg"`) so the forked child can carry it into its execve grant list.
 const FS_FORK_MANAGER: &str = r#"
 memory 19
 type 0 func (i64) -> (i64)
@@ -2374,7 +2396,7 @@ data 16784 "__fork"
 data 16794 "stdout"
 data 16804 "__wait"
 data 16814 "cmd"
-data 16824 "vm_fs"
+data 16824 "fs"
 func (i32, i32, i64, i64, i32, i32, i32) -> (i64) {
 block 0 (v0: i32, vstream: i32, vgmod: i64, vcmod: i64, vfs: i32, vbud: i32, vsrv: i32) {
   q0m = i64.const 17544
@@ -2422,8 +2444,8 @@ block 0 (v0: i32, vstream: i32, vgmod: i64, vcmod: i64, vfs: i32, vbud: i32, vsr
   vnp4 = i32.const 16824
   i32.store va12 vnp4
   va13 = i64.const 16708
-  vfive = i32.const 5
-  i32.store va13 vfive
+  vtwo = i32.const 2
+  i32.store va13 vtwo
   va14 = i64.const 16712
   i32.store va14 vfs
   vgm = i32.wrap_i64 vgmod
@@ -2473,7 +2495,8 @@ fn a_compiled_c_program_forks_execs_a_real_command_that_reads_a_file_and_waits()
     verify_module(&manager).expect("verify fs-fork manager");
     let guest = parse_module_raw(&c_to_ir(FS_FORK_GUEST_SRC)).expect("parse fs-fork guest");
     verify_module(&guest).expect("verify fs-fork guest");
-    let cmd = parse_module_raw(&c_to_ir(FS_CAT_CMD_SRC)).expect("parse fs-fork command");
+    let cmd = parse_module_raw(&c_to_ir(&format!("{FS_SHIM}{FS_CAT_CMD_SRC}")))
+        .expect("parse fs-fork command");
     verify_module(&cmd).expect("verify fs-fork command");
 
     let (mut host, [stream, inst, budget, server]) = fork_host(&manager);

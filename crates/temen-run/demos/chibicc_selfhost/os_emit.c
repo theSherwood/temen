@@ -1,32 +1,58 @@
-/* Emit-object os bottom edge (SELFHOST_C.md §7, task #21 increment 2c) — the file-descriptor syscalls
- * chibicc's stdio (`chibicc_extra.c`) and `cc1_main.c` (`file_exists` → `stat`) call, for the path where
- * *chibicc itself* compiles the libc. The twin of the on-ramp's `os_shim.c`, but without its temen-llvm
- * intrinsics: emit-object reaches the powerbox through the recognized `__vm_*` builtins the frontend
- * lowers to `call.sym` (`codegen_ir.c`), which the host binds to caps at load. Two edges:
+/* Emit-object os bottom edge (SELFHOST_C.md §7, #3568) — the file-descriptor syscalls chibicc's
+ * stdio (`chibicc_extra.c`) and `cc1_main.c` (`file_exists` → `stat`) call, for the path where
+ * *chibicc itself* compiles the libc.
  *
- *   * **Stream** (fd 0/1/2) — `__vm_stream_write`/`__vm_stream_read` → the powerbox `Stream` cap
- *     (stdout/stderr/stdin). Distinct names from the `write`/`read` *builtins*, because this file
- *     *defines* `write`/`read` (to fd-dispatch), which shadows those builtins — so the shim reaches the
- *     raw stream through `__vm_stream_*` without recursing into its own definition.
- *   * **Filesystem** (fd≥3) — `__vm_fs(op, …)` → one manifest slot carrying the whole fs op protocol
- *     (`crates/temen-run/src/fs.rs`), op selected by arg0, the host binds it to a seeded memfs. This is
- *     what lets the linked compiler `fopen` and read a real source / `#include` header in the sandbox.
- *
- * `write`/`read` here fd-dispatch (0/1/2 → Stream, ≥3 → fs), exactly like `os_shim.c` does for the
- * on-ramp; `open`/`close`/`lseek`/`stat` are the fs cap. */
+ *   * **Stream** (fd 0/1/2) — `__vm_stream_write`/`__vm_stream_read` → the powerbox `Stream` cap.
+ *   * **Filesystem** (fd≥3) — Universal B grouped `fs` interface + companion `fs.msg` `SharedRegion`.
+ */
 
 #include <sys/stat.h>
 
-/* Powerbox edges — recognized `__vm_*` builtins (declared, intercepted by the frontend; never real
- * calls). The op protocol constants mirror `crates/temen-run/src/fs.rs`. */
 extern long __vm_stream_write(const void *buf, unsigned long n); /* → Stream op1 (stdout/stderr) */
 extern long __vm_stream_read(void *buf, unsigned long n);        /* → Stream op0 (stdin) */
-extern long __vm_fs(long op, long a, long b, long c, long d);    /* fs cap; op in arg0 */
+extern long __vm_resolve(const char *name, long len);
+extern long __vm_region_len(int r);
+extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
 
-enum { FS_OPEN = 0, FS_READ, FS_WRITE, FS_SEEK, FS_CLOSE, FS_STAT_OP = 14 };
+const char __temen_iface__fs[] =
+    "fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); "
+    "write: (i64, i64, i64) -> (i64); seek: (i64, i64, i64) -> (i64); "
+    "close: (i64) -> (i64); stat: (i64, i64, i64, i64) -> (i64) }";
+extern long __temen_op__fs__open(long path_off, long path_len, long flags);
+extern long __temen_op__fs__read(long fd, long buf_off, long len);
+extern long __temen_op__fs__write(long fd, long buf_off, long len);
+extern long __temen_op__fs__seek(long fd, long whence, long off);
+extern long __temen_op__fs__close(long fd);
+extern long __temen_op__fs__stat(long path_off, long path_len, long stat_off, long stat_cap);
+
 enum { FS_O_READ = 1, FS_O_WRITE = 2, FS_O_APPEND = 4, FS_O_TRUNC = 8, FS_O_CREATE = 16 };
 
 extern unsigned long strlen(const char *); /* mem_shim.c (same unity TU) */
+
+static char *g_fs_msg;
+static unsigned long g_fs_msg_cap;
+
+static int fs_msg_ensure(void) {
+  if (g_fs_msg)
+    return 1;
+  int r = (int)__vm_resolve("fs.msg", 6);
+  if (r < 0)
+    return 0;
+  long cap = __vm_region_len(r);
+  if (cap <= 0)
+    return 0;
+  long base = __vm_region_map_any(r, 0, cap, 3, 1);
+  if (base < 0)
+    return 0;
+  g_fs_msg = (char *)base;
+  g_fs_msg_cap = (unsigned long)cap;
+  return 1;
+}
+
+static void fs_copy_bytes(char *dst, const char *src, unsigned long n) {
+  for (unsigned long i = 0; i < n; i++)
+    dst[i] = src[i];
+}
 
 /* The fs cap is rooted (it rejects absolute paths and `..` — the confinement seam in fs.rs), but chibicc
  * opens guest-absolute paths (`/in.c`, `/include/foo.h`). Strip leading slashes so "/" *is* the cap root;
@@ -44,19 +70,58 @@ static const char *fs_norm(const char *path) {
 long write(int fd, const void *buf, unsigned long n) {
   if (fd == 1 || fd == 2)
     return __vm_stream_write(buf, n);
-  return __vm_fs(FS_WRITE, fd, (long)buf, (long)n, 0);
+  if (!fs_msg_ensure())
+    return -38;
+  const char *src = (const char *)buf;
+  unsigned long done = 0;
+  while (done < n) {
+    unsigned long chunk = n - done;
+    if (chunk > g_fs_msg_cap)
+      chunk = g_fs_msg_cap;
+    fs_copy_bytes(g_fs_msg, src + done, chunk);
+    long rc = __temen_op__fs__write(fd, 0, (long)chunk);
+    if (rc < 0)
+      return done ? (long)done : rc;
+    done += (unsigned long)rc;
+    if ((unsigned long)rc < chunk)
+      break;
+  }
+  return (long)done;
 }
+
 long read(int fd, void *buf, unsigned long n) {
   if (fd == 0)
     return __vm_stream_read(buf, n);
-  return __vm_fs(FS_READ, fd, (long)buf, (long)n, 0);
+  if (!fs_msg_ensure())
+    return -38;
+  char *dst = (char *)buf;
+  unsigned long done = 0;
+  while (done < n) {
+    unsigned long chunk = n - done;
+    if (chunk > g_fs_msg_cap)
+      chunk = g_fs_msg_cap;
+    long rc = __temen_op__fs__read(fd, 0, (long)chunk);
+    if (rc < 0)
+      return done ? (long)done : rc;
+    if (rc == 0)
+      break;
+    fs_copy_bytes(dst + done, g_fs_msg, (unsigned long)rc);
+    done += (unsigned long)rc;
+    if ((unsigned long)rc < chunk)
+      break;
+  }
+  return (long)done;
 }
 
 /* ---- files ---------------------------------------------------------------------------------- */
-/* `open` receives system `O_*` octal flags (chibicc_extra.c's `mode_flags` builds them: 0=RDONLY,
- * 01=WRONLY, 0100=CREAT, 01000=TRUNC, 02000=APPEND). Map to the fs cap's `FS_O_*` bitset. */
 int open(const char *path, int flags, ...) {
+  if (!fs_msg_ensure())
+    return -38;
   const char *p = fs_norm(path);
+  unsigned long plen = strlen(p);
+  if (plen > g_fs_msg_cap)
+    return -36; /* ENAMETOOLONG */
+  fs_copy_bytes(g_fs_msg, p, plen);
   long f = 0;
   int acc = flags & 03; /* O_ACCMODE */
   if (acc == 0 || acc == 02)
@@ -69,26 +134,29 @@ int open(const char *path, int flags, ...) {
     f |= FS_O_TRUNC;
   if (flags & 0100)
     f |= FS_O_CREATE;
-  long rc = __vm_fs(FS_OPEN, (long)p, (long)strlen(p), f, 0);
-  return (int)rc; /* fd ≥ 0, or negative errno the caller treats as failure (< 0) */
+  long rc = __temen_op__fs__open(0, (long)plen, f);
+  return (int)rc;
 }
 
-int close(int fd) { return (int)__vm_fs(FS_CLOSE, fd, 0, 0, 0); }
+int close(int fd) { return (int)__temen_op__fs__close(fd); }
 
 long lseek(int fd, long off, int whence) {
-  /* SEEK_SET/CUR/END == 0/1/2 == the cap's whence. */
-  return __vm_fs(FS_SEEK, fd, whence, off, 0);
+  return __temen_op__fs__seek(fd, whence, off);
 }
 
-/* `stat` fills the fs cap's fixed 72-byte little-endian StatBuf (fs.rs::stat_bytes: 0:mode 8:size
- * 16:mtime_s …). cc1's `file_exists` only checks the return code; `__TIMESTAMP__` reads `st_mtime`
- * (stubbed to the 1970 epoch by the cap). Copy the fields the frontend can observe. */
 int stat(const char *path, struct stat *st) {
+  if (!fs_msg_ensure())
+    return -1;
   const char *p = fs_norm(path);
-  unsigned char b[72];
-  long rc = __vm_fs(FS_STAT_OP, (long)p, (long)strlen(p), (long)b, 72);
+  unsigned long plen = strlen(p);
+  unsigned long stat_off = (plen + 7UL) & ~7UL;
+  if (stat_off + 72UL > g_fs_msg_cap)
+    return -1;
+  fs_copy_bytes(g_fs_msg, p, plen);
+  long rc = __temen_op__fs__stat(0, (long)plen, (long)stat_off, 72);
   if (rc != 0)
     return -1;
+  const unsigned char *b = (const unsigned char *)(g_fs_msg + stat_off);
   for (unsigned i = 0; i < sizeof *st; i++)
     ((char *)st)[i] = 0;
   unsigned mode = (unsigned)b[0] | (unsigned)b[1] << 8 | (unsigned)b[2] << 16 | (unsigned)b[3] << 24;

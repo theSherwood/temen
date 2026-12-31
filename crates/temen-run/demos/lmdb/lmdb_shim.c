@@ -31,31 +31,56 @@ extern int fputs(const char *, FILE *);
 /* ---- the fs capability ------------------------------------------------------------------------ */
 
 extern int __vm_cap_resolve(const char *name, long len);
-extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
-/* SharedRegion (§13) call bridge — same shape as __vm_host_call but the §13 interface id, so it can
- * be invoked on the region handle FS_MAP_REGION returns (map = op 0, unmap = op 1). */
-extern long __vm_region_call(int h, int op, long a, long b, long c, long d);
+extern long __vm_region_len(int r);
+extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
+extern long __vm_region_map(int r, long win_off, long region_off, long len, int prot);
+extern long __vm_region_unmap(int r, long win_off, long len);
+extern long __vm_region_page_size(int r);
+extern long __vm_region_close(int r);
 
-enum {
-  FS_OPEN = 0, FS_READ, FS_WRITE, FS_SEEK, FS_CLOSE, FS_REMOVE, FS_RENAME,
-  FS_TRUNCATE, FS_SYNC, FS_MMAP, FS_MSYNC, FS_MUNMAP, FS_CRASH_ARM, FS_MAP_REGION
-};
+const char __temen_iface__fs[] =
+    "fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); "
+    "write: (i64, i64, i64) -> (i64); seek: (i64, i64, i64) -> (i64); "
+    "close: (i64) -> (i64); truncate: (i64, i64) -> (i64); "
+    "sync: (i64) -> (i64); crash_arm: (i64) -> (i64); "
+    "map_region: (i64, i64, i64) -> (i64) }";
+extern long __temen_op__fs__open(long path_off, long path_len, long flags);
+extern long __temen_op__fs__read(long fd, long buf_off, long len);
+extern long __temen_op__fs__write(long fd, long buf_off, long len);
+extern long __temen_op__fs__seek(long fd, long whence, long off);
+extern long __temen_op__fs__close(long fd);
+extern long __temen_op__fs__truncate(long fd, long len);
+extern long __temen_op__fs__sync(long fd);
+extern long __temen_op__fs__crash_arm(long n);
+extern long __temen_op__fs__map_region(long fd, long off, long len);
+
 enum { CAP_O_READ = 1, CAP_O_WRITE = 2, CAP_O_APPEND = 4, CAP_O_TRUNC = 8, CAP_O_CREATE = 16 };
-/* SharedRegion ops (called on the region handle FS_MAP_REGION returns, not on the fs handle). */
-enum { SR_MAP = 0, SR_UNMAP = 1, SR_PAGE_SIZE = 3, SR_CLOSE = 5 };
-/* Capability prot bits (map_region in temen-run): read = 1, write = 2. */
+/* Capability prot bits (SharedRegion.map): read = 1, write = 2. */
 enum { CAP_PROT_READ = 1, CAP_PROT_WRITE = 2 };
 
-static int g_fs = -2; /* -2 = unresolved, -1 = unavailable, ≥0 = handle */
-static int fs(void) {
-  if (g_fs == -2) g_fs = __vm_cap_resolve("fs", 2);
-  return g_fs;
+static char *g_fs_msg = 0;
+static long g_fs_msg_cap = 0;
+static int g_fs_msg_init = 0;
+
+static int fs_msg_ensure(void) {
+  if (!g_fs_msg_init) {
+    g_fs_msg_init = 1;
+    int r = __vm_cap_resolve("fs.msg", 6);
+    if (r >= 0) {
+      long cap = __vm_region_len(r);
+      long base = cap > 0 ? __vm_region_map_any(r, 0, cap, 3, 1) : -1;
+      if (base >= 0) {
+        g_fs_msg = (char *)base;
+        g_fs_msg_cap = cap;
+      }
+    }
+  }
+  return g_fs_msg != 0;
 }
-static long hc(int op, long a, long b, long c, long d) { return __vm_host_call(fs(), op, a, b, c, d); }
 
 /* Test-only: arm a simulated power loss on the fs capability (see `FS_CRASH_ARM` in fs.rs). A no-op
  * on grants that lack the crash controller (returns -EINVAL, ignored). Guest-only symbol. */
-void temen_fs_crash_arm(long n) { (void)hc(FS_CRASH_ARM, n, 0, 0, 0); }
+void temen_fs_crash_arm(long n) { (void)__temen_op__fs__crash_arm(n); }
 
 static long cstrlen(const char *s) {
   long n = 0;
@@ -63,9 +88,46 @@ static long cstrlen(const char *s) {
   return n;
 }
 
+static ssize_t fs_read_all(int fd, void *buf, size_t n) {
+  if (!fs_msg_ensure()) return -1;
+  char *dst = (char *)buf;
+  size_t done = 0;
+  while (done < n) {
+    long chunk = (long)(n - done);
+    if (chunk > g_fs_msg_cap) chunk = g_fs_msg_cap;
+    long r = __temen_op__fs__read(fd, 0, chunk);
+    if (r < 0) return done > 0 ? (ssize_t)done : (ssize_t)r;
+    if (r == 0) break;
+    memcpy(dst + done, g_fs_msg, (unsigned long)r);
+    done += (size_t)r;
+    if (r < chunk) break;
+  }
+  return (ssize_t)done;
+}
+
+static ssize_t fs_write_all(int fd, const void *buf, size_t n) {
+  if (!fs_msg_ensure()) return -1;
+  const char *src = (const char *)buf;
+  size_t done = 0;
+  while (done < n) {
+    long chunk = (long)(n - done);
+    if (chunk > g_fs_msg_cap) chunk = g_fs_msg_cap;
+    memcpy(g_fs_msg, src + done, (unsigned long)chunk);
+    long r = __temen_op__fs__write(fd, 0, chunk);
+    if (r < 0) return done > 0 ? (ssize_t)done : (ssize_t)r;
+    if (r == 0) break;
+    done += (size_t)r;
+  }
+  return (ssize_t)done;
+}
+
 /* ---- file ops → fs capability ----------------------------------------------------------------- */
 
 int open(const char *path, int flags, ...) {
+  if (!fs_msg_ensure()) return -1;
+  long plen = cstrlen(path);
+  if (plen > g_fs_msg_cap) return -1;
+  memcpy(g_fs_msg, path, (unsigned long)plen);
   long cf = 0;
   int acc = flags & O_ACCMODE;
   if (acc == O_RDONLY) cf |= CAP_O_READ;
@@ -74,25 +136,24 @@ int open(const char *path, int flags, ...) {
   if (flags & O_CREAT) cf |= CAP_O_CREATE;
   if (flags & O_TRUNC) cf |= CAP_O_TRUNC;
   if (flags & O_APPEND) cf |= CAP_O_APPEND;
-  long r = hc(FS_OPEN, (long)path, cstrlen(path), cf, 0);
-  return (int)r;
+  return (int)__temen_op__fs__open(0, plen, cf);
 }
 
-int close(int fd) { return (int)hc(FS_CLOSE, fd, 0, 0, 0); }
+int close(int fd) { return (int)__temen_op__fs__close(fd); }
 
-off_t lseek(int fd, off_t off, int whence) { return (off_t)hc(FS_SEEK, fd, whence, off, 0); }
+off_t lseek(int fd, off_t off, int whence) { return (off_t)__temen_op__fs__seek(fd, whence, off); }
 
 ssize_t pread(int fd, void *buf, size_t n, off_t off) {
-  if (hc(FS_SEEK, fd, SEEK_SET, off, 0) < 0) return -1;
-  return (ssize_t)hc(FS_READ, fd, (long)buf, (long)n, 0);
+  if (__temen_op__fs__seek(fd, SEEK_SET, off) < 0) return -1;
+  return fs_read_all(fd, buf, n);
 }
 
 ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) {
-  if (hc(FS_SEEK, fd, SEEK_SET, off, 0) < 0) return -1;
-  return (ssize_t)hc(FS_WRITE, fd, (long)buf, (long)n, 0);
+  if (__temen_op__fs__seek(fd, SEEK_SET, off) < 0) return -1;
+  return fs_write_all(fd, buf, n);
 }
 
-ssize_t write(int fd, const void *buf, size_t n) { return (ssize_t)hc(FS_WRITE, fd, (long)buf, (long)n, 0); }
+ssize_t write(int fd, const void *buf, size_t n) { return fs_write_all(fd, buf, n); }
 
 ssize_t pwritev(int fd, const struct iovec *iov, int cnt, off_t off) {
   ssize_t total = 0;
@@ -114,17 +175,17 @@ ssize_t writev(int fd, const struct iovec *iov, int cnt) {
   return total;
 }
 
-int ftruncate(int fd, off_t len) { return (int)hc(FS_TRUNCATE, fd, len, 0, 0); }
-int fsync(int fd) { return (int)hc(FS_SYNC, fd, 0, 0, 0); }
-int fdatasync(int fd) { return (int)hc(FS_SYNC, fd, 0, 0, 0); }
+int ftruncate(int fd, off_t len) { return (int)__temen_op__fs__truncate(fd, len); }
+int fsync(int fd) { return (int)__temen_op__fs__sync(fd); }
+int fdatasync(int fd) { return (int)__temen_op__fs__sync(fd); }
 
 int fstat(int fd, struct stat *st) {
   /* LMDB reads only st_size (fresh-file detection + geometry). Get it via seek-to-end, restoring
    * the cursor so a subsequent pread is unaffected. */
-  long cur = hc(FS_SEEK, fd, SEEK_CUR, 0, 0);
+  long cur = __temen_op__fs__seek(fd, SEEK_CUR, 0);
   if (cur < 0) return -1;
-  long end = hc(FS_SEEK, fd, SEEK_END, 0, 0);
-  hc(FS_SEEK, fd, SEEK_SET, cur, 0);
+  long end = __temen_op__fs__seek(fd, SEEK_END, 0);
+  __temen_op__fs__seek(fd, SEEK_SET, cur);
   if (end < 0) return -1;
   __builtin_memset(st, 0, sizeof *st);
   st->st_size = end;
@@ -136,10 +197,12 @@ int fstat(int fd, struct stat *st) {
 /* ---- mmap → fs capability --------------------------------------------------------------------- */
 
 /* Two mmap backends behind one shim (MMAP_CAPABILITY.md §4b):
- *   - zero-copy region path (host_fs_mmap): FS_MAP_REGION mints a file-backed SharedRegion whose
- *     handle we `SharedRegion.map` (SR_MAP) over a page-aligned window buffer — the real file is
- *     aliased into the window, loads/stores hit its pages directly.
- *   - copy-in emulation (plain host_fs / mem_fs): FS_MMAP copies the file into a buffer.
+ *   - zero-copy region path (host_fs_mmap): `fs.map_region` mints a file-backed SharedRegion whose
+ *     handle we `SharedRegion.map` over a page-aligned window buffer — the real file is aliased
+ *     into the window, loads/stores hit its pages directly.
+ *   - guest-side copy-in emulation (plain host_fs / mem_fs): allocate a guest buffer and populate
+ *     it with `fs.seek` + `fs.read`; `msync` writes the dirty sub-range back with `fs.seek` +
+ *     `fs.write` and calls `fs.sync`.
  * A small table remembers which each mapping is, so munmap/msync route correctly. `region < 0`
  * marks an emulation mapping; `base` is the allocation to free (the region path over-allocates to
  * page-align `addr`). */
@@ -149,7 +212,9 @@ static struct maprec {
   void *addr;         /* the page-aligned pointer handed to LMDB */
   void *base;         /* the underlying malloc to free */
   unsigned long len;
+  off_t off;
   int fd;
+  int writable;
   long region;        /* SharedRegion handle, or -1 for an emulation mapping */
 } g_maps[SHIM_MAXMAPS];
 
@@ -172,50 +237,59 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
   (void)flags;
   struct maprec *m = map_alloc();
   if (!m) return MAP_FAILED;
-  long cprot = CAP_PROT_READ | ((prot & PROT_WRITE) ? CAP_PROT_WRITE : 0);
+  int cprot = CAP_PROT_READ | ((prot & PROT_WRITE) ? CAP_PROT_WRITE : 0);
 
   /* Zero-copy path: mint a file-backed region and alias it over a page-aligned buffer. v1 maps the
    * whole file from offset 0 (what LMDB does); a non-zero offset or an unsupporting grant returns
-   * < 0 and we fall through to the copy-in emulation. */
+   * < 0 and we fall through to the guest-side copy-in emulation. */
   if (off == 0) {
-    long region = hc(FS_MAP_REGION, fd, 0, (long)len, 0);
+    long region = __temen_op__fs__map_region(fd, 0, (long)len);
     if (region >= 0) {
-      /* Align the window buffer to the region's map granularity (`SR_PAGE_SIZE`, op 3 — the host
-       * page: 16 KiB on Apple Silicon, 64 KiB on Windows), not a hardcoded 4 KiB. The runtime rejects
-       * a `SharedRegion.map` whose window offset isn't a multiple of that page, so a fixed 4 KiB
-       * alignment `EINVAL`s on any coarser-page host and silently drops us to the copy-in emulation
-       * below (#737 family). `SHIM_PAGE` stays the defensive floor if the query is unavailable. */
-      long gp = __vm_region_call((int)region, SR_PAGE_SIZE, 0, 0, 0, 0);
+      /* Align the window buffer to the region's map granularity (`SharedRegion.page_size` — the
+       * host page: 16 KiB on Apple Silicon, 64 KiB on Windows), not a hardcoded 4 KiB. */
+      long gp = __vm_region_page_size((int)region);
       unsigned long g = gp > 0 ? (unsigned long)gp : SHIM_PAGE;
       void *base = __builtin_malloc(len + g);
       if (base) {
         void *aligned = (void *)(((unsigned long)base + g - 1) & ~(g - 1));
-        if (__vm_region_call((int)region, SR_MAP, (long)aligned, 0, (long)len, cprot) == 0) {
+        if (__vm_region_map((int)region, (long)aligned, 0, (long)len, cprot) == 0) {
           m->addr = aligned;
           m->base = base;
           m->len = len;
+          m->off = off;
           m->fd = fd;
+          m->writable = (prot & PROT_WRITE) != 0;
           m->region = region;
           return aligned;
         }
         __builtin_free(base);
       }
       /* region minted but the map failed → give it up, and fall back. */
-      __vm_region_call((int)region, SR_CLOSE, 0, 0, 0, 0);
+      __vm_region_close((int)region);
     }
   }
 
-  /* Copy-in emulation. */
+  /* Guest-side copy-in emulation (over Universal B `fs.seek` + `fs.read`). */
   void *buf = __builtin_malloc(len);
   if (!buf) return MAP_FAILED;
-  if (hc(FS_MMAP, fd, off, (long)len, (long)buf) != 0) {
+  __builtin_memset(buf, 0, len);
+  long cur = __temen_op__fs__seek(fd, SEEK_CUR, 0);
+  if (__temen_op__fs__seek(fd, SEEK_SET, off) < 0) {
+    __builtin_free(buf);
+    return MAP_FAILED;
+  }
+  ssize_t got = fs_read_all(fd, buf, len);
+  if (cur >= 0) __temen_op__fs__seek(fd, SEEK_SET, cur);
+  if (got < 0) {
     __builtin_free(buf);
     return MAP_FAILED;
   }
   m->addr = buf;
   m->base = buf;
   m->len = len;
+  m->off = off;
   m->fd = fd;
+  m->writable = (prot & PROT_WRITE) != 0;
   m->region = -1;
   return buf;
 }
@@ -226,10 +300,14 @@ int munmap(void *addr, size_t len) {
   if (!m) return 0;
   if (m->region >= 0) {
     /* Unmap, then give the region up: the file's backing goes with its last holder (#2358). */
-    __vm_region_call((int)m->region, SR_UNMAP, (long)m->addr, (long)m->len, 0, 0);
-    __vm_region_call((int)m->region, SR_CLOSE, 0, 0, 0, 0);
-  } else {
-    hc(FS_MUNMAP, (long)m->addr, 0, 0, 0);
+    __vm_region_unmap((int)m->region, (long)m->addr, (long)m->len);
+    __vm_region_close((int)m->region);
+  } else if (m->writable) {
+    long cur = __temen_op__fs__seek(m->fd, SEEK_CUR, 0);
+    if (__temen_op__fs__seek(m->fd, SEEK_SET, m->off) >= 0) {
+      (void)fs_write_all(m->fd, m->addr, m->len);
+    }
+    if (cur >= 0) __temen_op__fs__seek(m->fd, SEEK_SET, cur);
   }
   __builtin_free(m->base);
   m->addr = 0;
@@ -241,13 +319,22 @@ int munmap(void *addr, size_t len) {
 int msync(void *addr, size_t len, int flags) {
   (void)flags;
   struct maprec *m = map_containing(addr);
-  if (m && m->region >= 0) {
+  if (!m) return -1;
+  if (m->region >= 0) {
     /* Region-mapped: writes are already in the file's shared page cache, so the durability barrier
      * is an fsync of the fd (msync-range granularity collapses to whole-file — correct, coarser). */
-    return (int)hc(FS_SYNC, m->fd, 0, 0, 0);
+    return (int)__temen_op__fs__sync(m->fd);
   }
-  /* Emulation mapping: flush the sub-range back to the file. */
-  return (int)hc(FS_MSYNC, (long)addr, (long)len, 0, 0);
+  /* Emulation mapping: flush the sub-range back to the file and hit the durability barrier. */
+  unsigned long sub_off = (unsigned long)addr - (unsigned long)m->addr;
+  unsigned long avail = m->len - sub_off;
+  unsigned long n = len < avail ? len : avail;
+  long cur = __temen_op__fs__seek(m->fd, SEEK_CUR, 0);
+  if (__temen_op__fs__seek(m->fd, SEEK_SET, m->off + (off_t)sub_off) < 0) return -1;
+  ssize_t put = fs_write_all(m->fd, addr, n);
+  if (cur >= 0) __temen_op__fs__seek(m->fd, SEEK_SET, cur);
+  if (put < 0) return -1;
+  return (int)__temen_op__fs__sync(m->fd);
 }
 
 int madvise(void *addr, size_t len, int advice) {

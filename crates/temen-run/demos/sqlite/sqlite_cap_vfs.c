@@ -39,17 +39,28 @@
 /* ---- the capability VFS ---------------------------------------------------------------------- */
 
 extern int __vm_cap_resolve(const char *name, long len);
-extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
+extern long __vm_region_len(int r);
+extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
 
-/* temen-run fs op protocol (crates/temen-run/src/fs.rs). */
-enum { FS_OPEN = 0, FS_READ, FS_WRITE, FS_SEEK, FS_CLOSE, FS_REMOVE, FS_RENAME, FS_TRUNCATE, FS_SYNC };
+const char __temen_iface__fs[] =
+    "fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); "
+    "write: (i64, i64, i64) -> (i64); seek: (i64, i64, i64) -> (i64); "
+    "close: (i64) -> (i64); remove: (i64, i64) -> (i64); "
+    "truncate: (i64, i64) -> (i64); sync: (i64) -> (i64) }";
+extern long __temen_op__fs__open(long path_off, long path_len, long flags);
+extern long __temen_op__fs__read(long fd, long buf_off, long len);
+extern long __temen_op__fs__write(long fd, long buf_off, long len);
+extern long __temen_op__fs__seek(long fd, long whence, long off);
+extern long __temen_op__fs__close(long fd);
+extern long __temen_op__fs__remove(long path_off, long path_len);
+extern long __temen_op__fs__truncate(long fd, long len);
+extern long __temen_op__fs__sync(long fd);
+
 enum { FS_O_READ = 1, FS_O_WRITE = 2, FS_O_APPEND = 4, FS_O_TRUNC = 8, FS_O_CREATE = 16 };
 #define FS_ENOENT 2
 
-static int g_fs = -1;
-static long fscall(int op, long a, long b, long c, long d) {
-  return __vm_host_call(g_fs, op, a, b, c, d);
-}
+static char *g_fs_msg = 0;
+static long g_fs_msg_cap = 0;
 
 static long cstrlen(const char *s) {
   long n = 0;
@@ -64,23 +75,26 @@ typedef struct CapFile {
 
 static int capClose(sqlite3_file *f) {
   CapFile *c = (CapFile *)f;
-  return fscall(FS_CLOSE, c->fd, 0, 0, 0) == 0 ? SQLITE_OK : SQLITE_IOERR_CLOSE;
+  return __temen_op__fs__close(c->fd) == 0 ? SQLITE_OK : SQLITE_IOERR_CLOSE;
 }
 
 static int capRead(sqlite3_file *f, void *buf, int amt, sqlite3_int64 ofst) {
   CapFile *c = (CapFile *)f;
-  if (fscall(FS_SEEK, c->fd, 0, (long)ofst, 0) != (long)ofst) return SQLITE_IOERR_READ;
+  if (__temen_op__fs__seek(c->fd, 0, (long)ofst) != (long)ofst) return SQLITE_IOERR_READ;
   long got = 0;
+  char *dst = (char *)buf;
   while (got < amt) {
-    long n = fscall(FS_READ, c->fd, (long)buf + got, amt - got, 0);
+    long want = amt - got;
+    if (want > g_fs_msg_cap) want = g_fs_msg_cap;
+    long n = __temen_op__fs__read(c->fd, 0, want);
     if (n < 0) return SQLITE_IOERR_READ;
     if (n == 0) break; /* EOF */
+    for (long i = 0; i < n; i++) dst[got + i] = g_fs_msg[i];
     got += n;
   }
   if (got < amt) {
     /* SQLite requires the unread tail zero-filled on a short read. */
-    char *p = (char *)buf;
-    for (long i = got; i < amt; i++) p[i] = 0;
+    for (long i = got; i < amt; i++) dst[i] = 0;
     return SQLITE_IOERR_SHORT_READ;
   }
   return SQLITE_OK;
@@ -88,10 +102,14 @@ static int capRead(sqlite3_file *f, void *buf, int amt, sqlite3_int64 ofst) {
 
 static int capWrite(sqlite3_file *f, const void *buf, int amt, sqlite3_int64 ofst) {
   CapFile *c = (CapFile *)f;
-  if (fscall(FS_SEEK, c->fd, 0, (long)ofst, 0) != (long)ofst) return SQLITE_IOERR_WRITE;
+  if (__temen_op__fs__seek(c->fd, 0, (long)ofst) != (long)ofst) return SQLITE_IOERR_WRITE;
   long put = 0;
+  const char *src = (const char *)buf;
   while (put < amt) {
-    long n = fscall(FS_WRITE, c->fd, (long)buf + put, amt - put, 0);
+    long chunk = amt - put;
+    if (chunk > g_fs_msg_cap) chunk = g_fs_msg_cap;
+    for (long i = 0; i < chunk; i++) g_fs_msg[i] = src[put + i];
+    long n = __temen_op__fs__write(c->fd, 0, chunk);
     if (n <= 0) return SQLITE_IOERR_WRITE;
     put += n;
   }
@@ -100,18 +118,18 @@ static int capWrite(sqlite3_file *f, const void *buf, int amt, sqlite3_int64 ofs
 
 static int capTruncate(sqlite3_file *f, sqlite3_int64 size) {
   CapFile *c = (CapFile *)f;
-  return fscall(FS_TRUNCATE, c->fd, (long)size, 0, 0) == 0 ? SQLITE_OK : SQLITE_IOERR_TRUNCATE;
+  return __temen_op__fs__truncate(c->fd, (long)size) == 0 ? SQLITE_OK : SQLITE_IOERR_TRUNCATE;
 }
 
 static int capSync(sqlite3_file *f, int flags) {
   CapFile *c = (CapFile *)f;
   (void)flags;
-  return fscall(FS_SYNC, c->fd, 0, 0, 0) == 0 ? SQLITE_OK : SQLITE_IOERR_FSYNC;
+  return __temen_op__fs__sync(c->fd) == 0 ? SQLITE_OK : SQLITE_IOERR_FSYNC;
 }
 
 static int capFileSize(sqlite3_file *f, sqlite3_int64 *pSize) {
   CapFile *c = (CapFile *)f;
-  long end = fscall(FS_SEEK, c->fd, 2, 0, 0);
+  long end = __temen_op__fs__seek(c->fd, 2, 0);
   if (end < 0) return SQLITE_IOERR_FSTAT;
   *pSize = end; /* xRead/xWrite always re-seek, so the moved cursor is harmless */
   return SQLITE_OK;
@@ -170,10 +188,13 @@ static int capOpen(sqlite3_vfs *v, const char *zName, sqlite3_file *f, int flags
   CapFile *c = (CapFile *)f;
   c->base.pMethods = 0;
   if (!zName) return SQLITE_CANTOPEN; /* anonymous temp files can't exist (TEMP_STORE=3) */
+  long plen = cstrlen(zName);
+  if (plen > g_fs_msg_cap) return SQLITE_CANTOPEN;
+  for (long i = 0; i < plen; i++) g_fs_msg[i] = zName[i];
   long fl = FS_O_READ;
   if (flags & SQLITE_OPEN_READWRITE) fl |= FS_O_WRITE;
   if (flags & SQLITE_OPEN_CREATE) fl |= FS_O_CREATE;
-  long fd = fscall(FS_OPEN, (long)zName, cstrlen(zName), fl, 0);
+  long fd = __temen_op__fs__open(0, plen, fl);
   if (fd < 0) return SQLITE_CANTOPEN;
   c->fd = fd;
   c->base.pMethods = &cap_io;
@@ -184,7 +205,10 @@ static int capOpen(sqlite3_vfs *v, const char *zName, sqlite3_file *f, int flags
 static int capDelete(sqlite3_vfs *v, const char *zName, int syncDir) {
   (void)v;
   (void)syncDir;
-  long rc = fscall(FS_REMOVE, (long)zName, cstrlen(zName), 0, 0);
+  long plen = cstrlen(zName);
+  if (plen > g_fs_msg_cap) return SQLITE_IOERR_DELETE;
+  for (long i = 0; i < plen; i++) g_fs_msg[i] = zName[i];
+  long rc = __temen_op__fs__remove(0, plen);
   if (rc == 0) return SQLITE_OK;
   return rc == -FS_ENOENT ? SQLITE_IOERR_DELETE_NOENT : SQLITE_IOERR_DELETE;
 }
@@ -192,10 +216,16 @@ static int capDelete(sqlite3_vfs *v, const char *zName, int syncDir) {
 static int capAccess(sqlite3_vfs *v, const char *zName, int flags, int *pResOut) {
   (void)v;
   (void)flags;
-  /* Existence == openable-for-read; the capability has no separate stat surface. */
-  long fd = fscall(FS_OPEN, (long)zName, cstrlen(zName), FS_O_READ, 0);
+  /* Existence == openable-for-read. */
+  long plen = cstrlen(zName);
+  if (plen > g_fs_msg_cap) {
+    *pResOut = 0;
+    return SQLITE_OK;
+  }
+  for (long i = 0; i < plen; i++) g_fs_msg[i] = zName[i];
+  long fd = __temen_op__fs__open(0, plen, FS_O_READ);
   if (fd >= 0) {
-    fscall(FS_CLOSE, fd, 0, 0, 0);
+    __temen_op__fs__close(fd);
     *pResOut = 1;
   } else {
     *pResOut = 0;
@@ -267,8 +297,13 @@ SQLITE_API int sqlite3_os_init(void) {
       capCurrentTimeInt64,
       0, 0, 0,
   };
-  g_fs = __vm_cap_resolve("fs", 2);
-  if (g_fs < 0) return SQLITE_ERROR; /* no capability granted → no filesystem, period */
+  int r = __vm_cap_resolve("fs.msg", 6);
+  if (r < 0) return SQLITE_ERROR; /* no capability granted → no filesystem, period */
+  long cap = __vm_region_len(r);
+  long base = cap > 0 ? __vm_region_map_any(r, 0, cap, 3, 1) : -1;
+  if (base < 0) return SQLITE_ERROR;
+  g_fs_msg = (char *)base;
+  g_fs_msg_cap = cap;
   return sqlite3_vfs_register(&capVfs, 1);
 }
 

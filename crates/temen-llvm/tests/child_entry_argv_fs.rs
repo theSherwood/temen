@@ -24,17 +24,17 @@
 
 #![cfg(target_os = "linux")]
 
-use temen_ir::{cap_id, handles};
+use temen_ir::handles;
 use temen_kernel::{ContextExit, Limits};
 use temen_runtime::{
     compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
 };
 
-// A child-entry `main(argc, argv)` mini-nifler: resolve `"fs"`, open `argv[1]` (O_READ), read up to 256
-// bytes, open `argv[2]` (O_WRITE|O_CREATE|O_TRUNC = 26), write them back, close both, return the byte
-// count. Reaches the memfs through the raw `__vm_cap_resolve`/`__vm_host_call` seam (op must be a
-// constant), stripping a leading `/` (the memfs is relative-only). `main(argc, argv)` forces
-// `synth_start_argv` as func 0 — the argv-parsing child entry.
+// A child-entry `main(argc, argv)` mini-nifler: map `"fs.msg"`, open `argv[1]` (O_READ), read up to
+// 256 bytes, open `argv[2]` (O_WRITE|O_CREATE|O_TRUNC = 26), write them back, close both, return
+// the byte count. Uses Universal B grouped `"fs"` + `"fs.msg"`, stripping a leading `/` (the memfs
+// is relative-only). `main(argc, argv)` forces `synth_start_argv` as func 0 — the argv-parsing
+// child entry.
 const GUEST: &str = r##"
 #![no_std]
 #![allow(internal_features)]
@@ -42,9 +42,17 @@ const GUEST: &str = r##"
 fn ph(_: &core::panic::PanicInfo) -> ! { loop {} }
 #[no_mangle]
 pub extern "C" fn rust_eh_personality() {}
+#[no_mangle]
+pub static __temen_iface__fs: [u8; 126] =
+    *b"fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); write: (i64, i64, i64) -> (i64); close: (i64) -> (i64) }\0";
 extern "C" {
     fn __vm_cap_resolve(name: *const u8, len: i64) -> i32;
-    fn __vm_host_call(h: i32, op: i32, a: i64, b: i64, c: i64, d: i64) -> i64;
+    fn __vm_region_len(r: i32) -> i64;
+    fn __vm_region_map_any(r: i32, off: i64, len: i64, prot: i32, repeat: i32) -> i64;
+    fn __temen_op__fs__open(path_off: i64, path_len: i64, flags: i64) -> i64;
+    fn __temen_op__fs__read(fd: i64, buf_off: i64, len: i64) -> i64;
+    fn __temen_op__fs__write(fd: i64, buf_off: i64, len: i64) -> i64;
+    fn __temen_op__fs__close(fd: i64) -> i64;
     fn snprintf(buf: *mut u8, n: usize, fmt: *const u8, ...) -> i32;
 }
 unsafe fn strip(p: *const u8) -> *const u8 { if *p == b'/' { p.add(1) } else { p } }
@@ -55,28 +63,31 @@ unsafe fn clen(p: *const u8) -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
-    // Force a synthesized powerbox `_start` (so `--child-entry` has an entry to shape): `snprintf`
-    // writes the format scratch the powerbox layout reserves. A guest that reaches its caps only through
-    // raw `__vm_*` intrinsics needs no powerbox, so the on-ramp would otherwise synthesize no `_start`
-    // at all — exactly what real `nifler` (a full libc program) never hits. The `& 0` keeps the call
-    // live without perturbing the result.
     let mut fb = [0u8; 8];
     unsafe { snprintf(fb.as_mut_ptr(), 8, b"%d\0".as_ptr(), argc); }
     let keep = (unsafe { core::ptr::read_volatile(fb.as_ptr()) } as i32) & 0;
     if argc < 3 { return -1; }
     unsafe {
-        let fs = __vm_cap_resolve(b"fs".as_ptr(), 2);
+        let r = __vm_cap_resolve(b"fs.msg".as_ptr(), 6);
+        if r < 0 { return -2; }
+        let cap = __vm_region_len(r);
+        let base = __vm_region_map_any(r, 0, cap, 3, 1);
+        if base < 0 { return -3; }
+        let msg = base as *mut u8;
         let inp = strip(*argv.add(1));
-        let outp = strip(*argv.add(2));
-        let fin = __vm_host_call(fs, 0, inp as i64, clen(inp), 1, 0);
+        let inl = clen(inp);
+        core::ptr::copy_nonoverlapping(inp, msg, inl as usize);
+        let fin = __temen_op__fs__open(0, inl, 1);
         if fin < 0 { return fin as i32; }
-        let mut buf = [0u8; 256];
-        let n = __vm_host_call(fs, 1, fin, buf.as_mut_ptr() as i64, 256, 0);
-        let fout = __vm_host_call(fs, 0, outp as i64, clen(outp), 26, 0);
+        let n = __temen_op__fs__read(fin, 64, 256);
+        let outp = strip(*argv.add(2));
+        let outl = clen(outp);
+        core::ptr::copy_nonoverlapping(outp, msg, outl as usize);
+        let fout = __temen_op__fs__open(0, outl, 26);
         if fout < 0 { return fout as i32; }
-        __vm_host_call(fs, 2, fout, buf.as_mut_ptr() as i64, n, 0);
-        __vm_host_call(fs, 4, fin, 0, 0, 0);
-        __vm_host_call(fs, 4, fout, 0, 0, 0);
+        __temen_op__fs__write(fout, 64, n);
+        __temen_op__fs__close(fin);
+        __temen_op__fs__close(fout);
         (n as i32) + keep
     }
 }
@@ -161,7 +172,6 @@ fn on_ramp_child_reads_argv_paths_and_copies_a_file_over_a_regranted_memfs() {
             } else {
                 RunMode::Cooperative
             },
-            caps: handle.cap_handler(),
             initial_grants: vec![
                 InitialGrant {
                     name: "instantiator".into(),
@@ -180,13 +190,7 @@ fn on_ramp_child_reads_argv_paths_and_copies_a_file_over_a_regranted_memfs() {
                         lanes: u32::MAX,
                     }),
                 },
-                InitialGrant {
-                    name: "fs".into(),
-                    kind: GrantKind::Host {
-                        type_id: cap_id::GUEST_IMPL_BASE,
-                        inner_handle: 0,
-                    },
-                },
+                handle.initial_grant("fs"),
             ],
             ..RunConfig::default()
         };

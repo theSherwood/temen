@@ -7,7 +7,7 @@
 #![cfg(unix)]
 
 use std::sync::Arc;
-use temen_fs::{FS_MAP_REGION, FS_OPEN, O_READ, O_WRITE};
+use temen_fs::{O_READ, O_WRITE};
 use temen_ir::errno::EMFILE;
 use temen_ir::{handles, Value};
 use temen_run::{instantiate, Backend, Outcome, RunConfig as RunCfg};
@@ -31,40 +31,47 @@ block 0 (vas: i32) {
 }
 "#;
 
-/// Resolve `"fs"` by name, open `"data"`, and attempt `FS_MAP_REGION` on it.
+/// Map `"fs.msg"`, open `"data"`, and attempt `fs.map_region` on it.
 /// Returns `open_res` if `open_res < 0`, else `map_res`.
 fn fs_open_and_map_guest() -> temen_ir::Module {
     let src = format!(
         r#"memory 16
-data 16384 "fs"
+data 16384 "fs.msg"
 data 16392 "data"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface {{ open: 0, map_region: 0 }}
+import 0 interface "fs" 1
 func () -> (i64) {{
 block 0 () {{
-  vfp = i64.const 16384
-  vfl = i64.const 2
-  vfs = self.resolve vfp vfl
+  vmp = i64.const 16384
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vz = i64.const 0
+  vrlen = call.cap 4 2 () -> (i64) vmsg ()
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vmsg (vz, vrlen, vprot, vrep)
   vp = i64.const 16392
   vpl = i64.const 4
+  mem.copy vbase vp vpl
   vflags = i64.const {flags}
-  vz = i64.const 0
-  vfd = call.cap 268435456 {open} (i64, i64, i64, i64) -> (i64) vfs (vp, vpl, vflags, vz)
+  vfd = call.import 0.open (vz, vpl, vflags)
   vneg = i64.lt_s vfd vz
-  br_if vneg 1(vfd) 2(vfs, vfd)
+  br_if vneg 1(vfd) 2(vfd)
 }}
 block 1 (verr: i64) {{
   return verr
 }}
-block 2 (vfs2: i32, vfd2: i64) {{
+block 2 (vfd2: i64) {{
   voff = i64.const 0
   vlen = i64.const 4096
-  vm = call.cap 268435456 {map} (i64, i64, i64) -> (i64) vfs2 (vfd2, voff, vlen)
+  vm = call.import 0.map_region (vfd2, voff, vlen)
   return vm
   }}
 }}
+export 0 func "_start" 0
 "#,
         flags = O_READ | O_WRITE,
-        open = FS_OPEN,
-        map = FS_MAP_REGION,
     );
     let m = temen_text::parse_module(&src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
@@ -142,8 +149,8 @@ fn a_descriptor_the_pool_cannot_hold_is_refused_with_emfile() {
         assert_eq!(mint(jit), EMFILE, "a guest's mint is refused (JIT: {jit})");
     }
 
-    // The host-directory grant: its first path op opens its root (1 fd), `FS_OPEN` takes 1 more,
-    // and `FS_MAP_REGION` takes 1 more (3 total). With 0, 1, or 2 free descriptors, the guest's
+    // The host-directory grant: its first path op opens its root (1 fd), `fs.open` takes 1 more,
+    // and `fs.map_region` takes 1 more (3 total). With 0, 1, or 2 free descriptors, the guest's
     // open+map sequence fails with -EMFILE; with 3 free, all three succeed and return a handle >= 0.
     let fs_mod = fs_open_and_map_guest();
     let run_fs = || -> i64 {

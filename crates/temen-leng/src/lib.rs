@@ -1573,8 +1573,8 @@ fn importc_leaves_of(units: &[Parsed]) -> Result<Vec<(String, String)>, LengErro
 /// Stubs for the guest libc's **file layer and heap**. The prebuilt libc is one translation unit, so
 /// linking it for `snprintf`/`strtod` also pulls in its file layer (`fopen`, …): dead for a nim
 /// program, which has its own I/O, but its imports would still have to be bound at instantiation or
-/// the run refuses to start. They resolve here to fail-closed stubs instead: `vm_fs` fails (`-1`), and
-/// the heap (`malloc`/`realloc`, for its streams and `strdup`) returns NULL. Nothing in
+/// the run refuses to start. They resolve here to fail-closed stubs instead: `fs` interface ops fail
+/// (`-1`), and the heap (`malloc`/`realloc`, for its streams and `strdup`) returns NULL. Nothing in
 /// [`LIBC_SERVED`] allocates, and the heap is the playground's heap unit (#2172), which a nim program
 /// does not link, since its own allocator owns the window's heap. A nim program never reaches these;
 /// if one ever did, it would see a clean failure, never a silent wrong answer. Func order is fixed:
@@ -1589,7 +1589,6 @@ fn importc_leaves_of(units: &[Parsed]) -> Result<Vec<(String, String)>, LengErro
 /// a program linked with the libc grew its heap onto pages that were never there. The core's memory
 /// ops (`vm_map`, `vm_page_size`) are never stubbed, for the same reason.
 const LIBC_CAP_STUBS: &str = "\
-func (i64, i64, i64, i64, i64) -> (i64) { block 0 (v0: i64, v1: i64, v2: i64, v3: i64, v4: i64) { v5 = i64.const -1 return v5 } }
 func (i64, i64) -> (i64) { block 0 (v0: i64, v1: i64) { v2 = i64.const 0 return v2 } }
 func (i64, i64, i64) -> (i64) { block 0 (v0: i64, v1: i64, v2: i64) { v3 = i64.const 0 return v3 } }";
 
@@ -1601,7 +1600,40 @@ func (i64, i64, i64) -> (i64) { block 0 (v0: i64, v1: i64, v2: i64) { v3 = i64.c
 /// `libc_cap_edge_is_fully_served` pins the libc's imports to these and the four the edges serve,
 /// because the nim end-to-end tests that would catch a drift need the real nimony toolchain and skip
 /// without one.
-const LIBC_CAP_STUB_NAMES: &[&str] = &["vm_fs", "malloc", "realloc"];
+const LIBC_CAP_STUB_NAMES: &[&str] = &["malloc", "realloc"];
+
+/// Fail-closed stub for a grouped `(…) -> (i64)` interface import on the prebuilt guest libc unit
+/// (specifically `"fs"`, which `pg_libc`'s unused file layer imports under Universal B `#3568`):
+/// replaces every `CallImport` targeting `name` with `ConstI64(-1)` and drops the import so Nim
+/// programs linking `pg_libc` for `snprintf`/`strtod` do not pull `"fs"` into their manifest.
+fn stub_iface_import(module: &mut Module, name: &str) {
+    let Some(pos) = module
+        .imports
+        .iter()
+        .position(|im| im.name == name && matches!(im.shape, temen_ir::ImportShape::Interface(_)))
+    else {
+        return;
+    };
+    let idx = pos as u32;
+    module.imports.remove(pos);
+    for func in &mut module.funcs {
+        for inst in &mut func.insts {
+            match inst {
+                temen_ir::Inst::CallImport { import, .. } if *import == idx => {
+                    *inst = temen_ir::Inst::ConstI64(-1);
+                }
+                temen_ir::Inst::CallImport { import, .. }
+                | temen_ir::Inst::CallSym { import, .. }
+                | temen_ir::Inst::ImportAttach { import, .. }
+                    if *import > idx =>
+                {
+                    *import -= 1;
+                }
+                _ => {}
+            }
+        }
+    }
+}
 
 /// Build the **prebuilt guest-libc link units** for a nim program: the libc itself (its functions
 /// exported under the *nim* leaf symbols that import them, so the linker resolves them directly) plus
@@ -1617,11 +1649,9 @@ pub fn nim_libc_units(
 
 /// [`nim_libc_units`] for parsed units.
 fn libc_units(libc: &[u8], units: &[Parsed]) -> Result<Vec<temen_ir::LinkUnit>, LengError> {
-    let libc_unit = library_unit(
-        decode_library(libc)?,
-        &importc_leaves_of(units)?,
-        libc_serves,
-    );
+    let mut libc_mod = decode_library(libc)?;
+    stub_iface_import(&mut libc_mod, "fs");
+    let libc_unit = library_unit(libc_mod, &importc_leaves_of(units)?, libc_serves);
     let stubs = temen_text::parse_module(LIBC_CAP_STUBS)
         .map_err(|e| LengError::Malformed(format!("libc cap stubs parse: {e:?}")))?;
     let stub_unit = temen_ir::LinkUnit {

@@ -75,26 +75,25 @@ fn a_listing_is_charged_until_it_is_closed() {
         std::fs::write(dir.join("d").join(format!("f{i:02}")), b"").expect("a file");
     }
     let (tree, p) = pool(16 << 10);
-    let fs = temen_run::fs::host_fs_cap_handler(dir.clone());
+    let region = temen_run::new_runtime_shared_region(64 * 1024).expect("msg region");
+    let fs = temen_run::fs::host_fs_cap_handler(dir.clone(), Arc::clone(&region));
     fs.bind_pool(p).expect("bind pool");
-    let mut buf = vec![0u8; 64];
-    buf[0] = b'd';
-    let mem = SliceGuestMem::from_vec(buf);
-    let dh = call_cap(&fs, FS_OPENDIR, &[0, 1], Some(&mem));
+    region.write_from(0, b"d");
+    let dh = call_cap(&fs, FS_OPENDIR, &[0, 1], None);
     assert!(dh >= 0, "64 names fit: {dh}");
     let held = tree.used_mem(BudgetId::ROOT);
     assert!(held >= 65 * TABLE_ENTRY, "an entry each: {held}");
-    assert!(call_cap(&fs, FS_READDIR, &[dh, 32, 32], Some(&mem)) > 0);
+    assert!(call_cap(&fs, FS_READDIR, &[dh, 32, 32], None) > 0);
     assert!(
         tree.used_mem(BudgetId::ROOT) < held,
         "a name read is handed back"
     );
     assert_eq!(
-        call_cap(&fs, FS_OPENDIR, &[0, 1], Some(&mem)),
+        call_cap(&fs, FS_OPENDIR, &[0, 1], None),
         ENOSPC,
         "no room for a second listing"
     );
-    assert_eq!(call_cap(&fs, FS_CLOSEDIR, &[dh], Some(&mem)), 0);
+    assert_eq!(call_cap(&fs, FS_CLOSEDIR, &[dh], None), 0);
     assert_eq!(
         tree.used_mem(BudgetId::ROOT),
         0,
