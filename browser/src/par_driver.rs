@@ -1962,12 +1962,36 @@ pub extern "C" fn temen_x2_open(
     let win_log2 = declared_log2
         .max(warm_min_log2)
         .max(win_size.next_power_of_two().trailing_zeros() as u8);
+    let staged_mem_log2 = match recipe.as_deref().map(|r| &r.kind) {
+        Some(ParRecipeKind::Io(io_cfg)) => io_cfg
+            .cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|c| c.memory_size_log2),
+        Some(ParRecipeKind::Warm(w)) => {
+            w.io.cfg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|c| c.memory_size_log2)
+        }
+        _ => None,
+    };
+    // When `memory_size_log2` widens the root window beyond its declared memory (e.g. a sparse
+    // high-address supervisor root that maps `SharedRegion`s far above its declared heap), keep
+    // the root on the interpreter over lazy `Region::Sparse` instead of emitting it into a
+    // SoftMMU `live_pagestate()` table that would eagerly back every RW page in `0..1<<win_log2`
+    // (matching `temen_coop_open`'s `COOP_NO_REGIONS` zero-eager-allocation guarantee). Child vats
+    // (`module >= 1`) and Stage 4 PIC libraries still tier up to emitted wasm normally.
+    let root_sparse_widened = staged_mem_log2.is_some_and(|l| l > declared_log2);
     // #2589: With `tierup`, outline cap calls once (`prog.outlined()`) so leaf and region tiers
     // share the same function numbering, but defer region wasm emission to `TierUpConfig::root_fallback`
     // so a root accepted as a whole leaf never pays for a region emit it will not use.
     // POSIX roots (nimony, bash, shell) skip `root_fallback` (matching `nim_open`): leaf-eligible
     // roots like nimony run whole as a leaf, while non-leaf roots interpret and tier up their children.
     let can_emit_root = !is_posix
+        && !root_sparse_widened
         && tierup != 0
         && prog_opt
             .as_ref()
@@ -2132,6 +2156,9 @@ pub extern "C" fn temen_x2_open(
         }
     };
     let win_log2 = win_log2.max(cfg.memory_size_log2.unwrap_or(0));
+    let root_sparse_widened =
+        root_sparse_widened || cfg.memory_size_log2.is_some_and(|l| l > declared_log2);
+    let emit_root = can_emit_root && !root_sparse_widened;
     cfg.module_digest = Some(digest);
     if cfg.reserved_size_log2.is_none() {
         cfg.reserved_size_log2 = Some(temen_ir::default_reserved_log2().max(win_log2));
@@ -2155,7 +2182,7 @@ pub extern "C" fn temen_x2_open(
     // With `tierup`, a detached child tiers up through its granted module's emit, over its own
     // memory, whether or not the run's own program has regions (#1414 ED-2).
     if tierup != 0 || codegen {
-        if cfg.external_region.is_none() {
+        if cfg.external_region.is_none() && !root_sparse_widened {
             let page = temen_mem::host_page_size();
             let reserved = (1u64
                 << cfg
@@ -2171,7 +2198,7 @@ pub extern "C" fn temen_x2_open(
             cfg.external_region = Some(std::sync::Arc::new(pool));
         }
         let table_log2 = match &root {
-            X2Root::Engine { m, .. } if can_emit_root && shimmable => {
+            X2Root::Engine { m, .. } if emit_root && shimmable => {
                 let t = tierup_table_log2(m.funcs.len());
                 if t <= temen_ir::MAX_TABLE_LOG2 {
                     t
@@ -2218,11 +2245,11 @@ pub extern "C" fn temen_x2_open(
         *X2_LINKED.lock().unwrap_or_else(|e| e.into_inner()) = linked_programs.clone();
         // #2589: Emit root regions lazily only if the leaf emitter declines the root.
         let root_fallback: Option<temen_runtime::ModuleEmitter> =
-            if let (true, Some(prog)) = (can_emit_root, prog_opt.as_ref()) {
+            if let (true, Some(prog)) = (emit_root, prog_opt.as_ref()) {
                 let prog = std::sync::Arc::clone(prog);
                 Some(
                     std::sync::Arc::new(move |_: &temen_runtime::ModuleOffer<'_>| {
-                        let e = coop_emit_for_cached(&prog, true, win_log2, true).ok()?;
+                        let e = coop_emit_for_cached(&prog, true, win_log2, true, false).ok()?;
                         *X2_WASM.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(std::sync::Arc::clone(&e.wasm));
                         Some(e.program_emit())
@@ -2231,18 +2258,44 @@ pub extern "C" fn temen_x2_open(
             } else {
                 None
             };
+        let leaf = leaves.map(|p| {
+            let inner = leaf_emitter(p, true, true);
+            if root_sparse_widened {
+                std::sync::Arc::new(move |o: &temen_runtime::LeafOffer| {
+                    if o.module == 0 {
+                        return false;
+                    }
+                    inner(o)
+                }) as temen_runtime::LeafEmitter
+            } else {
+                inner
+            }
+        });
+        let linked = linked_programs.map(|p| {
+            let inner = linked_emitter(p, true, true);
+            if root_sparse_widened {
+                std::sync::Arc::new(move |o: &temen_runtime::LinkedOffer<'_>| {
+                    if o.module == 0 {
+                        return None;
+                    }
+                    inner(o)
+                }) as temen_runtime::LinkedEmitter
+            } else {
+                inner
+            }
+        });
         cfg.parallel_tier = Some(temen_runtime::ParallelTier {
             config: temen_runtime::TierUpConfig {
                 root: temen_runtime::ProgramEmit::default(),
                 root_fallback,
                 // A leaf's thread holds its emitted frames while a call in them waits, so it may
                 // take one that parks (#1414 5c).
-                leaf: leaves.map(|p| leaf_emitter(p, true, true)),
+                leaf,
                 modules: programs.map(|p| module_emitter(p, ModuleEmitPolicy::parallel())),
                 // `#3557` / `#3558`: Stage 4 PIC libraries emit with `parks = true` on Executor 2
                 // since each Worker thread blocks synchronously inside `run_parallel_bounce` and
                 // preserves `parked_serves` / `serve_wait_deadline` / `handoff_wait`.
-                linked: linked_programs.map(|p| linked_emitter(p, true, true)),
+                linked,
             },
             // Region emits currently keep `spill = false`; reserve 0 spill words.
             spill_words: 0,

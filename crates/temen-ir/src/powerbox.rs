@@ -274,6 +274,16 @@ pub fn spawns_detached(module: &Module) -> bool {
     module.funcs.iter().any(Func::spawns_detached)
 }
 
+/// Whether `module` imports `"freeze_authority"`, issues a `FreezeAuthority` cap call, or issues
+/// `Instantiator::freeze_child` (op 7).
+pub fn uses_freeze(module: &Module) -> bool {
+    module
+        .imports
+        .iter()
+        .any(|im| im.name == "freeze_authority")
+        || module.funcs.iter().any(Func::uses_freeze)
+}
+
 /// The window a detached spawn asks for, `log2`: `0` means "the module's declared window" (owner,
 /// 2026-09-29) — a spawner holding a module it did not build cannot know that size. Any other value
 /// is passed through, and every tier still refuses it unless it equals the declared memory (§14

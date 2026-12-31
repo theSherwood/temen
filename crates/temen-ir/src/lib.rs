@@ -4922,6 +4922,18 @@ impl Func {
         })
     }
 
+    /// Whether this function issues `Instantiator::freeze_child` (op 7) or any `FreezeAuthority` op.
+    pub fn uses_freeze(&self) -> bool {
+        self.iter_insts().any(|i| match *i {
+            Inst::CapCall { idx, .. } => {
+                let c = &self.cap_calls[idx as usize];
+                c.type_id == cap_id::FREEZE_AUTHORITY
+                    || (c.type_id == cap_id::INSTANTIATOR && c.op == 7)
+            }
+            _ => false,
+        })
+    }
+
     /// Whether this function uses a §12 op other than `atomic.wait`.
     pub fn uses_concurrency_besides_wait(&self) -> bool {
         self.uses_fibers_or_threads()

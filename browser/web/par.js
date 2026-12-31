@@ -374,24 +374,33 @@ export function makeRunner({ module, memory, ex }) {
     if (io && ex.temen_par_powerbox_io() !== 1) throw new Error('temen_par_powerbox_io failed');
     if (onramp || warm) {
       const enc = new TextEncoder();
+      const withTemp = (bytes, fn) => {
+        const len = bytes?.length ?? 0;
+        const p = len ? ex.temen_par_alloc(len) : 0;
+        if (len) u8().set(bytes, p);
+        try {
+          return fn(p, len);
+        } finally {
+          if (p) ex.temen_par_dealloc(p, len);
+        }
+      };
       if (picLibs?.length) {
         for (const lib of picLibs) {
-          const lp = parAlloc(lib.length);
-          if (lib.length) u8().set(lib, lp);
-          const rc = ex.temen_onramp_stage_pic_lib(lp, lib.length);
-          if (rc !== 0) throw new Error(`temen_onramp_stage_pic_lib failed (${rc})`);
+          withTemp(lib, (lp, len) => {
+            const rc = ex.temen_onramp_stage_pic_lib(lp, len);
+            if (rc !== 0) throw new Error(`temen_onramp_stage_pic_lib failed (${rc})`);
+          });
         }
       }
       if (modules) {
         const entries = Array.isArray(modules) ? modules : Object.entries(modules);
         for (const [name, bytes] of entries) {
-          const nb = enc.encode(name);
-          const np = parAlloc(nb.length);
-          if (nb.length) u8().set(nb, np);
-          const mp = parAlloc(bytes.length);
-          if (bytes.length) u8().set(bytes, mp);
-          const rc = ex.temen_onramp_stage_module(np, nb.length, mp, bytes.length);
-          if (rc !== 0) throw new Error(`temen_onramp_stage_module(${name}) failed (${rc})`);
+          withTemp(enc.encode(name), (np, nlen) =>
+            withTemp(bytes, (mp, mlen) => {
+              const rc = ex.temen_onramp_stage_module(np, nlen, mp, mlen);
+              if (rc !== 0) throw new Error(`temen_onramp_stage_module(${name}) failed (${rc})`);
+            }),
+          );
         }
       }
       if (budget) {
@@ -401,17 +410,12 @@ export function makeRunner({ module, memory, ex }) {
         const rc = ex.temen_onramp_stage_memory_log2(memoryLog2);
         if (rc !== 0) throw new Error(`temen_onramp_stage_memory_log2(${memoryLog2}) failed (${rc})`);
       }
-      const sin = stdin || new Uint8Array(0);
-      const sptr = parAlloc(sin.length);
-      if (sin.length) u8().set(sin, sptr);
       // Always set — an empty list clears — so one run's environment never reaches the next.
-      const envb = enc.encode((env || []).map((e) => `${e}\0`).join(''));
-      const eptr = parAlloc(envb.length);
-      if (envb.length) u8().set(envb, eptr);
-      if (ex.temen_set_run_env(eptr, envb.length) !== 0) throw new Error('temen_set_run_env refused the environment (an entry without `=`, or too large)');
-      const names = enc.encode(caps.join('\n'));
-      const nptr = parAlloc(names.length);
-      if (names.length) u8().set(names, nptr);
+      withTemp(enc.encode((env || []).map((e) => `${e}\0`).join('')), (eptr, elen) => {
+        if (ex.temen_set_run_env(eptr, elen) !== 0) {
+          throw new Error('temen_set_run_env refused the environment (an entry without `=`, or too large)');
+        }
+      });
       // #3558: temporarily expose the dedicated WebGPU Worker's cached surface metadata on the
       // main thread ONLY for `webgpu::available()` during powerbox publication; all actual WebGPU
       // calls route Worker-to-Worker via `webgpuPort` with zero main-thread involvement.
@@ -419,13 +423,17 @@ export function makeRunner({ module, memory, ex }) {
       const prevWebgpu = globalThis.__temen_webgpu;
       if (webgpuWorker && !hadWebgpu) globalThis.__temen_webgpu = webgpuWorker.surfaceStub();
       try {
-        if (warm) {
-          if (ex.temen_par_powerbox_warm(sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
-            throw new Error('temen_par_powerbox_warm failed (no open warm session, or invalid cap name)');
-          }
-        } else if (ex.temen_par_powerbox_onramp(gptr, guestBytes.length, sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
-          throw new Error('temen_par_powerbox_onramp failed (not an on-ramp module, or a cap name that is not UTF-8)');
-        }
+        withTemp(stdin || new Uint8Array(0), (sptr, slen) =>
+          withTemp(enc.encode(caps.join('\n')), (nptr, nlen) => {
+            if (warm) {
+              if (ex.temen_par_powerbox_warm(sptr, slen, nptr, nlen, stdinLater ? 1 : 0) !== 1) {
+                throw new Error('temen_par_powerbox_warm failed (no open warm session, or invalid cap name)');
+              }
+            } else if (ex.temen_par_powerbox_onramp(gptr, guestBytes.length, sptr, slen, nptr, nlen, stdinLater ? 1 : 0) !== 1) {
+              throw new Error('temen_par_powerbox_onramp failed (not an on-ramp module, or a cap name that is not UTF-8)');
+            }
+          }),
+        );
       } finally {
         if (webgpuWorker && !hadWebgpu) globalThis.__temen_webgpu = prevWebgpu;
       }

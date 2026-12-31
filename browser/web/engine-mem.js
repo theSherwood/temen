@@ -19,8 +19,13 @@
 /** Pages (64 KiB each) the host asks for by default: 2 GiB. */
 export const ENGINE_MAX_PAGES = 32768;
 
-/** Pages the engine's memory starts at (dlmalloc grows from here): 128 MiB. */
-export const ENGINE_INITIAL_PAGES = 2048;
+/**
+ * Fallback initial pages (4 MiB) when the host constructs a shared memory without inspecting the
+ * wasm bytes. When `wasmBytes` is provided, `engineMemory` starts at the module's own declared
+ * minimum (~1.5 MiB) because Rust's wasm32 `dlmalloc` grows upward from `memory.size()` via
+ * `memory.grow` and never reclaims unused pages placed above `__heap_base`.
+ */
+export const ENGINE_INITIAL_PAGES = 64;
 
 const PAGE_BITS = 16;
 
@@ -36,11 +41,10 @@ function leb(b, i) {
 }
 
 /**
- * The `maximum` (in pages) the module's imported memory declares, or `undefined` if it imports no
- * memory or declares no maximum. Walks the section table to the import section (id 2) and reads the
- * memory import's limits — a few hundred bytes of parsing, no compile needed.
+ * The `{ min, max }` limits (in 64 KiB pages) of the module's imported memory, or `undefined` if it
+ * imports no memory. `max` is `undefined` when the import declares no maximum.
  */
-export function declaredMaxPages(wasmBytes) {
+export function declaredMemoryLimits(wasmBytes) {
   const b = wasmBytes;
   if (b.length < 8 || b[0] !== 0x00 || b[1] !== 0x61 || b[2] !== 0x73 || b[3] !== 0x6d) return undefined;
   let i = 8;
@@ -60,16 +64,17 @@ export function declaredMaxPages(wasmBytes) {
       if (kind === 0x00) { [, i] = leb(b, i); }  // func: type index
       else if (kind === 0x03) { i += 2; }        // global: valtype + mutability
       else {
-        if (kind === 0x01) i++;                  // table: element type, then limits
+        if (kind === 1) i++;                     // table: element type, then limits
         const flags = b[i++];                    // bit 0 = has max, bit 1 = shared
-        [, i] = leb(b, i);                       // minimum
+        let min;
+        [min, i] = leb(b, i);                    // minimum
         if ((flags & 0x01) === 0) {
-          if (kind === 0x02) return undefined;   // a memory import with no declared maximum
+          if (kind === 0x02) return { min, max: undefined };
           continue;                              // a table with no maximum — keep scanning
         }
         let max;
         [max, i] = leb(b, i);
-        if (kind === 0x02) return max;
+        if (kind === 0x02) return { min, max };
       }
     }
     return undefined;
@@ -78,14 +83,26 @@ export function declaredMaxPages(wasmBytes) {
 }
 
 /**
+ * The `maximum` (in pages) the module's imported memory declares, or `undefined` if it imports no
+ * memory or declares no maximum. Walks the section table to the import section (id 2) and reads the
+ * memory import's limits — a few hundred bytes of parsing, no compile needed.
+ */
+export function declaredMaxPages(wasmBytes) {
+  return declaredMemoryLimits(wasmBytes)?.max;
+}
+
+/**
  * The engine's shared memory. `wasmBytes` is the build it will be instantiated against: the requested
  * maximum is clamped to what that build declares, so a host asking for more than the build allows gets
- * the build's ceiling instead of a `LinkError`. Pass `maxPages` to override the default policy.
+ * the build's ceiling instead of a `LinkError`. Pass `maxPages` / `initial` to override defaults.
  */
-export function engineMemory(wasmBytes, { initial = ENGINE_INITIAL_PAGES, maxPages = ENGINE_MAX_PAGES } = {}) {
-  const declared = wasmBytes ? declaredMaxPages(wasmBytes) : undefined;
-  const maximum = declared === undefined ? maxPages : Math.min(maxPages, declared);
-  return { memory: new WebAssembly.Memory({ initial, maximum, shared: true }), maxPages: maximum };
+export function engineMemory(wasmBytes, { initial = undefined, maxPages = ENGINE_MAX_PAGES } = {}) {
+  const limits = wasmBytes ? declaredMemoryLimits(wasmBytes) : undefined;
+  const maximum = limits?.max === undefined ? maxPages : Math.min(maxPages, limits.max);
+  const minPages = limits?.min ?? ENGINE_INITIAL_PAGES;
+  const initPages = initial === undefined ? minPages : Math.max(initial, limits?.min ?? 0);
+  const clampedInit = Math.min(initPages, maximum);
+  return { memory: new WebAssembly.Memory({ initial: clampedInit, maximum, shared: true }), maxPages: maximum };
 }
 
 /** Bytes a page count addresses — for a host reporting or budgeting against the ceiling. */

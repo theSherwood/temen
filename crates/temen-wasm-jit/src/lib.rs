@@ -3036,6 +3036,20 @@ pub fn compile_jit(m: &Module, shape: Shape, shared_memory: bool) -> Result<Arti
     compile_jit_page_checked(m, shape, shared_memory, default_softmmu_page_log2())
 }
 
+/// Whether `m` satisfies the wasm-drivability gate for `shape` (no reachable blocking concurrency
+/// or `setjmp` from `shape`'s entry). Callers that only want a [`DriveMode::WasmDriven`] artifact
+/// can check this before calling [`compile_module_reactor_paged`] so declined modules do not pay
+/// for a full `compile_module_tierup_paged` fallback only to discard it.
+pub fn can_drive_wasm(m: &Module, shape: Shape) -> bool {
+    match shape {
+        Shape::Threaded => false,
+        Shape::Batch { entry } | Shape::Reactor { entry } | Shape::Leaf { entry } => {
+            let waits_park = matches!(shape, Shape::Leaf { .. });
+            !reachable_concurrency(m, entry, waits_park) && !reachable_setjmp(m, entry)
+        }
+    }
+}
+
 /// [`compile_jit`] with an explicit SoftMMU `page_log2` matching the runtime's `host_page_size()`.
 pub fn compile_jit_page_checked(
     m: &Module,
@@ -3055,8 +3069,7 @@ pub fn compile_jit_page_checked(
         Shape::Threaded => interp_driven(m),
         Shape::Batch { entry } | Shape::Reactor { entry } | Shape::Leaf { entry } => {
             // The same wasm-drivability gate: rooted, no suspension, no setjmp.
-            let waits_park = matches!(shape, Shape::Leaf { .. });
-            if !reachable_concurrency(m, entry, waits_park) && !reachable_setjmp(m, entry) {
+            if can_drive_wasm(m, shape) {
                 if let Ok((wasm, emitted)) =
                     compile_module_reactor_paged(m, entry, shared_memory, page_log2)
                 {

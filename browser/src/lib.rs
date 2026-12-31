@@ -4441,6 +4441,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
                 wc.shared,
                 WARM_MAPPED_LOG2,
                 false,
+                false,
             )?);
         }
         let r = wc.regions.as_ref().expect("emitted above");
@@ -8193,7 +8194,10 @@ pub(crate) fn leaf_emitter(
             };
             let wasm = emitted()
                 .get_or_insert_with(Default::default)
-                .get(key, || emit_leaf(o, shared))?;
+                .get(key, || {
+                    let _emit_guard = WASM_EMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    emit_leaf(o, shared)
+                })?;
             Some(Emitted {
                 wasm,
                 key,
@@ -8219,17 +8223,18 @@ fn emit_leaf(o: &temen_runtime::LeafOffer, shared: bool) -> Option<std::sync::Ar
     {
         return None;
     }
-    EMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let shape = match o.parks {
         true => temen_wasm_jit::Shape::Leaf { entry: o.entry },
         false => temen_wasm_jit::Shape::Batch { entry: o.entry },
     };
-    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
-    let a = temen_wasm_jit::compile_jit_page_checked(o.image, shape, shared, page_log2).ok()?;
-    let temen_wasm_jit::DriveMode::WasmDriven { .. } = a.drive else {
+    if !temen_wasm_jit::can_drive_wasm(o.image, shape) {
         return None;
-    };
-    Some(a.wasm.into())
+    }
+    EMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
+    let (wasm, _emitted) =
+        temen_wasm_jit::compile_module_reactor_paged(o.image, o.entry, shared, page_log2).ok()?;
+    Some(wasm.into())
 }
 
 impl CoopTierupRun {
@@ -8518,6 +8523,7 @@ struct RegionKey {
     shared: bool,
     win_log2: u8,
     parks: bool,
+    freezable: bool,
     cap: usize,
 }
 
@@ -8550,6 +8556,7 @@ fn coop_emit_for(
     shared: bool,
     win_log2: u8,
     parks: bool,
+    freezable: bool,
 ) -> Result<std::sync::Arc<CoopEmit>, i32> {
     coop_emit_with_digest(
         temen_runtime::module_digest(m0),
@@ -8558,6 +8565,7 @@ fn coop_emit_for(
         shared,
         win_log2,
         parks,
+        freezable,
     )
 }
 
@@ -8566,6 +8574,7 @@ fn coop_emit_for_cached(
     shared: bool,
     win_log2: u8,
     parks: bool,
+    freezable: bool,
 ) -> Result<std::sync::Arc<CoopEmit>, i32> {
     coop_emit_with_digest(
         prog.digest,
@@ -8574,8 +8583,14 @@ fn coop_emit_for_cached(
         shared,
         win_log2,
         parks,
+        freezable,
     )
 }
+
+/// Serializes cold wasm-JIT emission across concurrent Executor 2 Web Workers: prevents a
+/// thundering herd of sibling vats from compiling the same large module/PIC library concurrently
+/// and keeps transient IR-decode / emit arenas from stacking inside shared `wasm32` linear memory.
+static WASM_EMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn coop_emit_with_digest(
     digest: [u8; 32],
@@ -8584,21 +8599,33 @@ fn coop_emit_with_digest(
     shared: bool,
     win_log2: u8,
     parks: bool,
+    freezable: bool,
 ) -> Result<std::sync::Arc<CoopEmit>, i32> {
     let key = RegionKey {
         digest,
         shared,
         win_log2,
         parks,
+        freezable,
         cap: temen_wasm_jit::max_est_emitted_fn_bytes(),
     };
-    let mut last = LAST_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, e)) = last.as_ref().filter(|(k, _)| *k == key) {
-        return e.clone();
+    {
+        let last = LAST_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, e)) = last.as_ref().filter(|(k, _)| *k == key) {
+            return e.clone();
+        }
     }
-    *last = None;
+    let _emit_guard = WASM_EMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut last = LAST_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, e)) = last.as_ref().filter(|(k, _)| *k == key) {
+            return e.clone();
+        }
+        *last = None;
+    }
     REGION_EMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let e = emit_regions(m0, cached, shared, win_log2, parks).map(std::sync::Arc::new);
+    let e = emit_regions(m0, cached, shared, win_log2, parks, freezable).map(std::sync::Arc::new);
+    let mut last = LAST_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     *last = Some((key, e.clone()));
     e
 }
@@ -8609,6 +8636,7 @@ fn emit_regions(
     shared: bool,
     win_log2: u8,
     parks: bool,
+    freezable: bool,
 ) -> Result<CoopEmit, i32> {
     if onramp_check(m0).is_err() || m0.memory.is_none() {
         return Err(STATUS_UNSUPPORTED);
@@ -8647,7 +8675,7 @@ fn emit_regions(
         spill,
         parks,
         sync_only_ifaces,
-        freezable: true,
+        freezable,
         non_bounceable_imports: temen_posix::NON_BOUNCEABLE_IMPORTS,
     };
     let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
@@ -8736,6 +8764,11 @@ pub(crate) struct ModuleEmitPolicy {
     pub shared: bool,
     pub parks: bool,
     pub sync_only_ifaces: bool,
+    /// Emit `#3547` cooperative freeze-unwind stubs (`BounceHost::freezable`). Enabled only when
+    /// the session can actually trigger a freeze (e.g. durable run, `FreezeAuthority` import, or
+    /// `Instantiator::freeze_child`), avoiding cold unwind-stub codegen bloat and ~50 MiB compile
+    /// peaks on non-freezing sessions.
+    pub freezable: bool,
 }
 
 impl ModuleEmitPolicy {
@@ -8744,7 +8777,13 @@ impl ModuleEmitPolicy {
             shared,
             parks,
             sync_only_ifaces: parks,
+            freezable: false,
         }
+    }
+
+    pub(crate) const fn with_freezable(mut self, freezable: bool) -> Self {
+        self.freezable = freezable;
+        self
     }
 
     #[cfg(any(test, all(target_arch = "wasm32", target_feature = "atomics")))]
@@ -8814,11 +8853,18 @@ fn emit_module_cached(
             return Some(std::sync::Arc::clone(hit));
         }
     }
+    let _emit_guard = WASM_EMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let guard = MODULE_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref().and_then(|c| c.get(&cache_key)) {
+            return Some(std::sync::Arc::clone(hit));
+        }
+    }
     let paged = true;
     let host = temen_wasm_jit::BounceHost {
         parks: policy.parks,
         sync_only_ifaces: policy.sync_only_ifaces,
-        freezable: true,
+        freezable: policy.freezable,
         non_bounceable_imports: temen_posix::NON_BOUNCEABLE_IMPORTS,
         ..temen_wasm_jit::BounceHost::default()
     };
@@ -8884,6 +8930,13 @@ fn compile_pic_lib_wasm_cached(
 ) -> Option<([u8; 32], std::sync::Arc<temen_wasm_jit::PicWasmLib>)> {
     let pm = code.pic_meta.as_ref()?;
     let key = (pm.unit_digest, shared, page_log2);
+    {
+        let guard = PIC_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref().and_then(|m| m.get(&key)) {
+            return Some((pm.unit_digest, std::sync::Arc::clone(hit)));
+        }
+    }
+    let _emit_guard = WASM_EMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     {
         let guard = PIC_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.as_ref().and_then(|m| m.get(&key)) {
@@ -9226,9 +9279,22 @@ pub extern "C" fn temen_coop_open(
                     return -status;
                 }
             };
+            let session_freezable = linked
+                .merged_imports()
+                .iter()
+                .any(|im| im.name == "freeze_authority")
+                || staged
+                    .children
+                    .iter()
+                    .any(|(_, m)| temen_ir::uses_freeze(m))
+                || staged.linked_children.iter().any(|(_, l)| {
+                    l.merged_imports()
+                        .iter()
+                        .any(|im| im.name == "freeze_authority")
+                });
             rt.cfg.module_digest = Some(linked.digest());
             rt.cfg.limits.fuel = u64::MAX;
-            rt.cfg.wasm_freeze_unwind = true;
+            rt.cfg.wasm_freeze_unwind = session_freezable;
             rt.cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
             let declared = linked.memory_size_log2().unwrap_or(0);
             if let Some(l) = staged.memory_size_log2 {
@@ -9260,7 +9326,8 @@ pub extern "C" fn temen_coop_open(
                     leaf: None,
                     modules: Some(module_emitter(
                         programs.clone(),
-                        ModuleEmitPolicy::coop(shared != 0, suspends),
+                        ModuleEmitPolicy::coop(shared != 0, suspends)
+                            .with_freezable(session_freezable),
                     )),
                     linked: Some(linked_emitter(
                         linked_programs.clone(),
@@ -9325,6 +9392,16 @@ pub extern "C" fn temen_coop_open(
         }
     };
     let m0 = &prog.module;
+    let session_freezable = temen_ir::uses_freeze(m0)
+        || staged
+            .children
+            .iter()
+            .any(|(_, m)| temen_ir::uses_freeze(m))
+        || staged.linked_children.iter().any(|(_, l)| {
+            l.merged_imports()
+                .iter()
+                .any(|im| im.name == "freeze_authority")
+        });
     // Emitted code needs a window; an interpreted run does not.
     let emits = m0.memory.is_some();
     if onramp_check(m0).is_err() || (regions && !emits) {
@@ -9373,7 +9450,7 @@ pub extern "C" fn temen_coop_open(
                     back: Option<std::sync::Arc<temen_mem::Region>>| {
         cfg.module_digest = Some(digest);
         cfg.limits.fuel = u64::MAX;
-        cfg.wasm_freeze_unwind = true;
+        cfg.wasm_freeze_unwind = session_freezable;
         cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
         if let Some(l) = staged.memory_size_log2 {
             cfg.memory_size_log2 = Some(l.max(declared));
@@ -9419,7 +9496,7 @@ pub extern "C" fn temen_coop_open(
             )),
             modules: Some(module_emitter(
                 leaves.clone(),
-                ModuleEmitPolicy::coop(shared != 0, suspends),
+                ModuleEmitPolicy::coop(shared != 0, suspends).with_freezable(session_freezable),
             )),
             linked: Some(linked_emitter(
                 linked_programs.clone(),
@@ -9484,7 +9561,7 @@ pub extern "C" fn temen_coop_open(
                 leaf: None,
                 modules: Some(module_emitter(
                     programs.clone(),
-                    ModuleEmitPolicy::coop(shared != 0, suspends),
+                    ModuleEmitPolicy::coop(shared != 0, suspends).with_freezable(session_freezable),
                 )),
                 linked: Some(linked_emitter(
                     linked_programs.clone(),
@@ -9519,7 +9596,7 @@ pub extern "C" fn temen_coop_open(
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     };
-    let e = match coop_emit_for_cached(&prog, shared != 0, win_log2, false) {
+    let e = match coop_emit_for_cached(&prog, shared != 0, win_log2, false, session_freezable) {
         Ok(e) => e,
         Err(status) => {
             set(status);
@@ -9553,7 +9630,7 @@ pub extern "C" fn temen_coop_open(
         leaf: None,
         modules: Some(module_emitter(
             programs.clone(),
-            ModuleEmitPolicy::coop(shared != 0, suspends),
+            ModuleEmitPolicy::coop(shared != 0, suspends).with_freezable(session_freezable),
         )),
         linked: Some(linked_emitter(
             linked_programs.clone(),
