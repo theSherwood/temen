@@ -73,12 +73,12 @@ export function teardownWebGPU() {
 // off the page main thread. Accepts either an `HTMLCanvasElement` (transferred via
 // `transferControlToOffscreen()`) or an already-transferred `OffscreenCanvas`, plus a loaded
 // threads engine `{ module, memory, ex }`.
-export async function createWebGPUWorker(canvas, eng, { format } = {}) {
+export async function createWebGPUWorker(canvas, eng, { format, onPresent = null } = {}) {
   const offscreen = (typeof HTMLCanvasElement !== 'undefined' && canvas instanceof HTMLCanvasElement)
     ? canvas.transferControlToOffscreen()
     : canvas;
   const w = new Worker(new URL('./webgpu-worker.js', import.meta.url), { type: 'module' });
-  const initMsg = { kind: 'init', canvas: offscreen, memory: eng.memory, format };
+  const initMsg = { kind: 'init', canvas: offscreen, memory: eng.memory, format, notifyPresent: !!onPresent };
   const STACK = 1 << 20;
   let stackBase = 0, tlsAlloc = 0, tlsAllocBytes = 0;
   if (eng.module && eng.ex?.temen_par_alloc) {
@@ -113,6 +113,16 @@ export async function createWebGPUWorker(canvas, eng, { format } = {}) {
     };
     w.postMessage(initMsg, [offscreen]);
   });
+  let teardownResolve = null;
+  w.onmessage = (ev) => {
+    const m = ev.data;
+    if (m?.kind === 'present') onPresent?.(m.session);
+    else if (m?.kind === 'torn_down' && teardownResolve) {
+      const r = teardownResolve;
+      teardownResolve = null;
+      r();
+    }
+  };
   let curW = ready.width, curH = ready.height;
   const curFmt = ready.format;
   const fmtBytes = new TextEncoder().encode(curFmt);
@@ -153,11 +163,9 @@ export async function createWebGPUWorker(canvas, eng, { format } = {}) {
       if (destroyed) return;
       destroyed = true;
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 1000);
-        w.onmessage = (ev) => {
-          if (ev.data?.kind === 'torn_down') { clearTimeout(timer); resolve(); }
-        };
-        try { w.postMessage({ kind: 'teardown' }); } catch { clearTimeout(timer); resolve(); }
+        const timer = setTimeout(() => { teardownResolve = null; resolve(); }, 1000);
+        teardownResolve = () => { clearTimeout(timer); resolve(); };
+        try { w.postMessage({ kind: 'teardown' }); } catch { clearTimeout(timer); teardownResolve = null; resolve(); }
       });
       w.terminate();
       if (stackBase && eng.ex?.temen_par_dealloc) eng.ex.temen_par_dealloc(stackBase, STACK);
@@ -228,6 +236,7 @@ function helpers(s, id) {
     present(texture, view) {
       s.objs.delete(texture);
       s.objs.delete(view);
+      globalThis.__temen_webgpu_present?.(id);
     },
     destroy(objId) {
       s.objs.get(objId)?.destroy?.();

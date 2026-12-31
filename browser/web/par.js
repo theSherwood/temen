@@ -34,8 +34,8 @@ export async function fetchBytes(url) {
 // reservation until the page collects it, though, so a fresh engine for every one of many quick runs
 // runs out of them: the validation page (`main.js`) keeps its engine until a run ends other than by
 // its root returning.
-export async function loadEngine(prev = null, { maxPages: askPages } = {}) {
-  const bytes = prev ? prev.bytes : await fetchBytes(WASM);
+export async function loadEngine(prev = null, { maxPages: askPages, wasmUrl = WASM } = {}) {
+  const bytes = prev ? prev.bytes : await fetchBytes(wasmUrl);
   const module = prev ? prev.module : await WebAssembly.compile(bytes);
   if (!WebAssembly.Module.imports(module).some((i) => i.kind === 'memory')) {
     throw new Error('not a threads build (no imported memory)');
@@ -281,9 +281,9 @@ export function makeRunner({ module, memory, ex }) {
   };
 
   // `ctl` gets what the run's caller feeds it with while it goes (`stdinLater`).
-  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null, picLibs = null, modules = null, budget = null, webgpuWorker = null, pinnedCaps = null } = {}, ctl) => {
-    if ((caps.length || stdinLater || onCap || capModule || picLibs?.length || modules || budget || webgpuWorker || pinnedCaps) && !onramp && !warm) {
-      throw new Error('`caps`, `onCap`, `capModule`, `stdinLater`, `picLibs`, `modules`, `budget`, `webgpuWorker` and `pinnedCaps` need the on-ramp or warm powerbox (`onramp` / `warm`)');
+  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null, picLibs = null, modules = null, budget = null, memoryLog2 = null, webgpuWorker = null, pinnedCaps = null } = {}, ctl) => {
+    if ((caps.length || stdinLater || onCap || capModule || picLibs?.length || modules || budget || memoryLog2 !== null || webgpuWorker || pinnedCaps) && !onramp && !warm) {
+      throw new Error('`caps`, `onCap`, `capModule`, `stdinLater`, `picLibs`, `modules`, `budget`, `memoryLog2`, `webgpuWorker` and `pinnedCaps` need the on-ramp or warm powerbox (`onramp` / `warm`)');
     }
     if (onCap && capModule) throw new Error('JS capabilities are answered by `onCap` or by `capModule`, not both');
     // A stop asked for a run before this one is withdrawn before this one starts, and what the page
@@ -396,6 +396,10 @@ export function makeRunner({ module, memory, ex }) {
       }
       if (budget) {
         ex.temen_onramp_stage_budget(BigInt(budget[0]), BigInt(budget[1]), BigInt(budget[2]));
+      }
+      if (memoryLog2 !== null) {
+        const rc = ex.temen_onramp_stage_memory_log2(memoryLog2);
+        if (rc !== 0) throw new Error(`temen_onramp_stage_memory_log2(${memoryLog2}) failed (${rc})`);
       }
       const sin = stdin || new Uint8Array(0);
       const sptr = parAlloc(sin.length);

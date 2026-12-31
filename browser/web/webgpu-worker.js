@@ -61,6 +61,11 @@ self.onmessage = async (ev) => {
     try {
       memory = m.memory;
       await initWebGPU(m.canvas, { format: m.format });
+      if (m.notifyPresent) {
+        globalThis.__temen_webgpu_present = (session) => {
+          self.postMessage({ kind: 'present', session: session >>> 0 });
+        };
+      }
       if (m.module) {
         ex = await instantiateEngine(m.module, memory, {}, (e) => {
           e.__stack_pointer.value = m.stackTop;
@@ -106,6 +111,7 @@ self.onmessage = async (ev) => {
   }
   if (m.kind === 'teardown') {
     globalThis.__temen_webgpu_wake = null;
+    globalThis.__temen_webgpu_present = null;
     for (const p of ports) p.close();
     ports.clear();
     teardownWebGPU();
