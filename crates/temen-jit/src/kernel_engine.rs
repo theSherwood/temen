@@ -972,6 +972,9 @@ pub enum PollOutcome {
 pub enum BridgeErr {
     Trap(Trap),
     Freeze,
+    /// Freeze after completing the current instruction with a scalar result (e.g. spurious
+    /// `WAIT_OK` when `REVOKE_EXTERNAL_REGIONS` unmaps the waited-on region on thaw, `#3548`).
+    FreezeCompleted(i64),
 }
 
 impl From<Trap> for BridgeErr {
@@ -5913,6 +5916,11 @@ unsafe extern "C" fn krt_futex_wait(
             ctx.raise_freeze();
             0
         }
+        Err(BridgeErr::FreezeCompleted(v)) => {
+            holder.set_completed_cap_results(vec![v]);
+            ctx.raise_freeze();
+            0
+        }
         Err(BridgeErr::Trap(t)) => {
             ctx.raise_trap(t);
             0
@@ -5973,7 +5981,7 @@ unsafe extern "C" fn krt_thread_join(
             *out_val = val;
             st
         }
-        Err(BridgeErr::Freeze) => {
+        Err(BridgeErr::Freeze | BridgeErr::FreezeCompleted(_)) => {
             ctx.raise_freeze();
             *out_val = 0;
             0
@@ -6018,7 +6026,7 @@ unsafe extern "C" fn krt_fiber_resume(
             *out_val = rv;
             st
         }
-        Err(BridgeErr::Freeze) => {
+        Err(BridgeErr::Freeze | BridgeErr::FreezeCompleted(_)) => {
             ctx.raise_freeze();
             *out_val = 0;
             0
@@ -6044,7 +6052,7 @@ unsafe extern "C" fn krt_fiber_suspend(vmctx: *mut KernelVmCtx, val: i64) -> i64
             }
             rv
         }
-        Err(BridgeErr::Freeze) => {
+        Err(BridgeErr::Freeze | BridgeErr::FreezeCompleted(_)) => {
             holder.mark_pending_resume();
             ctx.raise_freeze();
             0
@@ -6436,7 +6444,7 @@ unsafe extern "C" fn krt_page_miss(vmctx: *mut KernelVmCtx, off: u64, len: u64, 
     holder.unbank_for_bridge(fuel);
     match holder.bridge.demand_page_miss(off, len, flags) {
         Ok(()) => finish_thunk_fuel(ctx, holder, fuel),
-        Err(BridgeErr::Freeze) => ctx.raise_freeze(),
+        Err(BridgeErr::Freeze | BridgeErr::FreezeCompleted(_)) => ctx.raise_freeze(),
         Err(BridgeErr::Trap(t)) => ctx.raise_trap(t),
     }
 }

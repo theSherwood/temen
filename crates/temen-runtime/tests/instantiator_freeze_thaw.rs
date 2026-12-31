@@ -1435,3 +1435,282 @@ block 2 () {{
         },
     );
 }
+
+/// 7. Regression for cut-external `memory.wait32` under `REVOKE_EXTERNAL_REGIONS`:
+///    Child maps a parent-owned `SharedRegion` (`"ring"`), signals `"coord"`, and parks in
+///    `memory.wait32` on the mapped external page. Parent freezes with `STOP | REVOKE_EXTERNAL_REGIONS`
+///    and thaws with a fresh `"ring"` containing `777`. Across Bytecode Cooperative, Bytecode
+///    Parallel, and Cranelift JIT, the thawed child must wake with spurious `WAIT_OK (0)` instead
+///    of rewinding to re-execute `memory.wait32` on the unmapped VA, observe `-EBADF` on the old
+///    handle, re-resolve `"ring"`, map the fresh region, and return `777`.
+#[test]
+fn revoke_external_region_spurious_wakes_parked_futex_all_engines() {
+    let mut child = parse_mod(
+        r#"
+memory 18
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp_c = i64.const 28672
+  vl_c = i64.const 5
+  vcoord = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_c, vl_c)
+  vp_r = i64.const 28688
+  vl_r = i64.const 4
+  vring = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_r, vl_r)
+
+  ; Map external ring at guest VA 131072 (65536 bytes, RW).
+  vva = i64.const 131072
+  vz = i64.const 0
+  vpg = i64.const 65536
+  vrw = i32.const 3
+  v_m = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vring (vva, vz, vpg, vrw)
+
+  ; Park on ring[0] == 0 with infinite timeout (-1); re-park on spurious wake while `vring` is live.
+  v1 = i32.const 1
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  br 1 (v1)
+}
+block 1 (viter: i32) {
+  ; Signal parent via shared memory directly before i32.atomic.wait (no safepoint in between!).
+  i32.store vva viter offset=16
+  vw = i32.atomic.wait vva vz32 vinf
+  vsz = call.cap 4 2 () -> (i64) vring ()
+  vrev = i64.lt_s vsz vz
+  vnext = i32.add viter v1
+  br_if vrev 2 (vw, vsz) 1 (vnext)
+}
+block 2 (vw: i32, vsz: i64) {
+  ; After thaw, `vw` must be WAIT_OK (0) and the old handle's size op must return -EBADF (-9).
+  vring2 = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_r, vl_r)
+  v_m2 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vring2 (vva, vz, vpg, vrw)
+  vval = i64.load vva offset=8
+  vw64 = i64.extend_i32_s vw
+  v1000 = i64.const 1000
+  v100 = i64.const 100
+  vt1 = i64.mul vw64 v1000
+  vt2 = i64.mul vsz v100
+  vt3 = i64.add vt1 vt2
+  vout = i64.add vt3 vval
+  return vout
+}
+}
+"#,
+    );
+    push_str(&mut child, 28672, b"coord");
+    push_str(&mut child, 28688, b"ring");
+
+    let live_revoke = temen_ir::instantiator_freeze_flags::REVOKE_EXTERNAL_REGIONS;
+    let stop_and_revoke = temen_ir::instantiator_freeze_flags::STOP
+        | temen_ir::instantiator_freeze_flags::REVOKE_EXTERNAL_REGIONS;
+
+    let mut parent = parse_mod(&format!(
+        r#"
+memory 22
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  vp_m = i64.const 28672
+  vl_m = i64.const 6
+  vmem = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_m, vl_m)
+  vp_i = i64.const 28688
+  vl_i = i64.const 4
+  vih = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_i, vl_i)
+  vp_c = i64.const 28704
+  vl_c = i64.const 5
+  vch = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_c, vl_c)
+  vp_b = i64.const 28720
+  vl_b = i64.const 6
+  vbh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_b, vl_b)
+  vp_h = i64.const 28736
+  vl_h = i64.const 5
+  vcoord = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_h, vl_h)
+
+  ; Create ring_a (64 KiB), ring_b (64 KiB), and artifact region (512 KiB).
+  v64k = i64.const 65536
+  v512k = i64.const 524288
+  vr1 = call.cap 3 4 (i64) -> (i32) vmem (v64k)
+  vr2 = call.cap 3 4 (i64) -> (i32) vmem (v64k)
+  vart = call.cap 3 4 (i64) -> (i32) vmem (v512k)
+
+  ; Map ring_a at VA 196608 (to observe child ready counter) and ring_b at VA 131072 (value 777).
+  vva1 = i64.const 196608
+  vva = i64.const 131072
+  vz = i64.const 0
+  vrw = i32.const 3
+  v_ma = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr1 (vva1, vz, v64k, vrw)
+  v_mb = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr2 (vva, vz, v64k, vrw)
+  v777 = i64.const 777
+  i64.store vva v777 offset=8
+
+  ; Grants: "coord" + "ring" -> vr1.
+  vg = i64.const 17408
+  vgn0 = i32.const 28736
+  vgl0 = i32.const 5
+  vz32 = i32.const 0
+  i32.store vg vgn0 offset=0
+  i32.store vg vgl0 offset=4
+  i32.store vg vcoord offset=8
+  i32.store vg vz32 offset=12
+  vgn1 = i32.const 28752
+  vgl1 = i32.const 4
+  i32.store vg vgn1 offset=16
+  i32.store vg vgl1 offset=20
+  i32.store vg vr1 offset=24
+  i32.store vg vz32 offset=28
+
+  vrec = i64.const 16384
+  vm1 = i32.const -1
+  v2_32 = i32.const 2
+  i32.store vrec vm1 offset=4
+  i32.store vrec vch offset=8
+  i32.store vrec vbh offset=12
+  i64.store vrec vg offset=16
+  i32.store vrec v2_32 offset=24
+  i32.store vrec vm1 offset=48
+
+  vcid = call.cap 6 0 (i64) -> (i32) vih (vrec)
+  vz64 = i64.const 0
+  vbuf_p = i64.const 786432
+  vo = i64.const 24576
+  br 1 ()
+}}
+block 1 () {{
+  vsig = i32.load vva1 offset=16
+  v1_32a = i32.const 1
+  vrdy = i32.ge_s vsig v1_32a
+  v_y1 = call.cap 1000 1 () -> (i64) vcoord ()
+  br_if vrdy 2 () 1 ()
+}}
+block 2 () {{
+  ; First pause child while parked in atomic.wait32 on vr1, then take a live
+  ; REVOKE_EXTERNAL_REGIONS checkpoint while paused and unpause.
+  v1_32 = i32.const 1
+  v0_32 = i32.const 0
+  v_p1 = call.cap 6 9 (i32, i32) -> (i64) vih (vcid, v1_32)
+  vlive_f = i64.const {live_revoke}
+  vlen_p = call.cap 6 7 (i32, i64, i64, i32, i64, i64) -> (i64) vih (vcid, vlive_f, vz64, vm1, vbuf_p, v512k)
+  i64.store vo vlen_p offset=24
+  v_p0 = call.cap 6 9 (i32, i32) -> (i64) vih (vcid, v0_32)
+  br 3 ()
+}}
+block 3 () {{
+  vsig2 = i32.load vva1 offset=16
+  v2_32a = i32.const 2
+  vrdy2 = i32.ge_s vsig2 v2_32a
+  v_y2 = call.cap 1000 1 () -> (i64) vcoord ()
+  br_if vrdy2 4 () 3 ()
+}}
+block 4 () {{
+  ; Freeze child (STOP + REVOKE_EXTERNAL_REGIONS) into parent mem 262144 for inspection.
+  vflags = i64.const {stop_and_revoke}
+  vbuf = i64.const 262144
+  vlen = call.cap 6 7 (i32, i64, i64, i32, i64, i64) -> (i64) vih (vcid, vflags, vz64, vm1, vbuf, v512k)
+  v_rec0 = call.cap 1000 5 (i64, i64, i64) -> (i64) vcoord (vz64, vbuf, vlen)
+
+  ; Swap "ring" grant to vr2 and thaw BOTH the paused-live snapshot and the STOP snapshot.
+  i32.store vg vr2 offset=24
+  vlen_p2 = i64.load vo offset=24
+  vthaw_p = call.cap 6 8 (i64, i32, i64, i64) -> (i32) vih (vrec, vm1, vbuf_p, vlen_p2)
+  vst_p, vrv_p = call.cap 6 1 (i32) -> (i64, i64) vih (vthaw_p)
+  vthaw = call.cap 6 8 (i64, i32, i64, i64) -> (i32) vih (vrec, vm1, vbuf, vlen)
+  vst, vrv = call.cap 6 1 (i32) -> (i64, i64) vih (vthaw)
+
+  i64.store vo vlen offset=0
+  i64.store vo vst offset=8
+  i64.store vo vrv offset=16
+  i64.store vo vst_p offset=32
+  i64.store vo vrv_p offset=40
+  vsum = i64.add vrv vrv_p
+  return vsum
+}}
+}}
+"#
+    ));
+    push_str(&mut parent, 28672, b"memory");
+    push_str(&mut parent, 28688, b"inst");
+    push_str(&mut parent, 28704, b"child");
+    push_str(&mut parent, 28720, b"budget");
+    push_str(&mut parent, 28736, b"coord");
+    push_str(&mut parent, 28752, b"ring");
+
+    let coords: Mutex<Vec<(String, Arc<TestCoord>)>> = Mutex::new(Vec::new());
+    run_all_engines(
+        &parent,
+        |mode, clif| {
+            let coord = TestCoord::new();
+            coords
+                .lock()
+                .unwrap()
+                .push((format!("{mode:?}/{clif}"), Arc::clone(&coord)));
+            RunConfig {
+                mode,
+                caps: coord,
+                initial_grants: vec![
+                    InitialGrant {
+                        name: "memory".into(),
+                        kind: GrantKind::AddressSpace {
+                            base: 0,
+                            size: u64::MAX,
+                        },
+                    },
+                    InitialGrant {
+                        name: "inst".into(),
+                        kind: GrantKind::Instantiator,
+                    },
+                    InitialGrant {
+                        name: "freeze".into(),
+                        kind: GrantKind::FreezeAuthority,
+                    },
+                    InitialGrant {
+                        name: "child".into(),
+                        kind: GrantKind::Module(compile_for(&child, clif)),
+                    },
+                    InitialGrant {
+                        name: "budget".into(),
+                        kind: GrantKind::OwnBudget,
+                    },
+                    InitialGrant {
+                        name: "coord".into(),
+                        kind: GrantKind::Host {
+                            type_id: TEST_HOST_CAP,
+                            inner_handle: 0,
+                        },
+                    },
+                ],
+                ..RunConfig::default()
+            }
+        },
+        |label, out| {
+            let arts = coords.lock().unwrap().last().unwrap().1.stored_artifacts();
+            let art = decode_runtime_artifact(&arts[0]).expect("decode");
+            // Expected per thawed child: vw = 0 (WAIT_OK), vsz = -9 (-EBADF), vval = 777 -> -123.
+            assert!(
+                read_i64(out, 24576) > 0 && read_i64(out, 24600) > 0,
+                "{label}: freeze_child succeeded (exit={:?}, vlen={}, vst={}, vrv={}, vlen_p={}, vst_p={}, vrv_p={}, notes={:?})",
+                out.exit,
+                read_i64(out, 24576),
+                read_i64(out, 24584),
+                read_i64(out, 24592),
+                read_i64(out, 24600),
+                read_i64(out, 24608),
+                read_i64(out, 24616),
+                out.notes,
+            );
+            assert_eq!(
+                (read_i64(out, 24584), read_i64(out, 24608)),
+                (0, 0),
+                "{label}: both thawed children must return cleanly (join status 0, not MemoryFault); frames={:?}",
+                art.context_frames,
+            );
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![-246]),
+                "{label}: expected -246 (-123 + -123); regions={} handles={:?} frames={:?}",
+                art.regions.len(),
+                art.handles,
+                art.context_frames,
+            );
+        },
+    );
+}
