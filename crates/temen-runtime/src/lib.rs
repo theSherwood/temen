@@ -704,6 +704,10 @@ pub struct RunConfig {
     pub empty_grants: Vec<String>,
     /// Explicit durable-run override (`Some(false)` = non-durable run, `#2164`).
     pub durable_run: Option<bool>,
+    /// `#3547`: true when the host drives `temen-wasm-jit` cooperative freeze unwind
+    /// (`BounceHost::freezable == true` + `CoopPump::deliver_tierup_freeze`), lifting the `#3343`
+    /// decline while `FreezeAuthority` is held. Defaults to `false` (fail-closed).
+    pub wasm_freeze_unwind: bool,
     /// Optional embedder factory for guest-minted §13 `SharedRegion` backings
     /// (`AddressSpace.create_region`, `#2306`). When set, its `Err(errno)` (e.g. `-EMFILE` on
     /// process descriptor-pool exhaustion) is returned directly to the guest.
@@ -809,6 +813,7 @@ impl Default for RunConfig {
             initial_end_post: None,
             empty_grants: Vec::new(),
             durable_run: None,
+            wasm_freeze_unwind: false,
             region_factory: None,
             strict_powerbox: false,
             handoff: true,

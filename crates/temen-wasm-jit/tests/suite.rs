@@ -13,6 +13,7 @@ mod cross_tier;
 mod differential;
 mod emit_budget;
 mod entry_data;
+mod freeze_and_dirty;
 mod live_mapped;
 mod mixed;
 mod name_section;

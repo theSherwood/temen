@@ -8010,6 +8010,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         Err(_) => return CapOutcome::Ready(vec![errno::EINVAL]),
     };
     child_world.set_durable_run(Some(parent_durable));
+    child_world.set_wasm_freeze_unwind(world.wasm_freeze_unwind());
     let parent_att = world.domain.attestation();
     child_world.domain.set_attestation(Attestation {
         tier: parent_att.tier,

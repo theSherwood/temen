@@ -25,6 +25,8 @@ use temen_mem::{host_page_size, host_region_granularity, Region};
 pub const SOFTMMU_PTE_READ: u32 = 1;
 /// SoftMMU `u32` PTE permission bits for read+write access (`PROT_RW` = `phys_base | 3`).
 pub const SOFTMMU_PTE_RW: u32 = 3;
+/// SoftMMU `u32` PTE dirty bit (`#3547`, bit 2 = `4`), set by `temen-wasm-jit` on guest stores.
+pub const SOFTMMU_PTE_DIRTY: u32 = 4;
 
 /// Maximum span (in pages) stored in flat page-indexed form (`#2969`, 65,536 pages = 256 MiB at
 /// 4 KiB pages). Spans wider than this automatically spill to `BTreeMap`.
@@ -807,7 +809,11 @@ impl BytecodeMem {
         };
         let base = self.pte_base.load(Ordering::Acquire);
         for (pg, slot) in table.iter().enumerate() {
-            slot.store(self.pte_for_page(st, pg, base), Ordering::Release);
+            let prev = slot.swap(self.pte_for_page(st, pg, base), Ordering::AcqRel);
+            if (prev & SOFTMMU_PTE_DIRTY) != 0 {
+                self.region
+                    .mark_dirty_range((pg as u64).saturating_mul(self.page_size), self.page_size);
+            }
         }
     }
 
@@ -818,7 +824,11 @@ impl BytecodeMem {
         let base = self.pte_base.load(Ordering::Acquire);
         let lim = end_excl.min(table.len());
         for (pg, slot) in table.iter().enumerate().take(lim).skip(first) {
-            slot.store(self.pte_for_page(st, pg, base), Ordering::Release);
+            let prev = slot.swap(self.pte_for_page(st, pg, base), Ordering::AcqRel);
+            if (prev & SOFTMMU_PTE_DIRTY) != 0 {
+                self.region
+                    .mark_dirty_range((pg as u64).saturating_mul(self.page_size), self.page_size);
+            }
         }
     }
 
@@ -958,17 +968,50 @@ impl BytecodeMem {
     }
 
     /// Atomically drain the sorted list of 4 KiB page indices dirtied in `[0, mapped)` since the
-    /// last drain/clear, advancing [`Self::dirty_epoch`]. Returns `None` if tracking is unarmed or
-    /// overflowed (signaling a full compare-by-page fallback).
+    /// last drain/clear, advancing [`Self::dirty_epoch`]. Merges both `Region` interpreter/host
+    /// dirty bits and `temen-wasm-jit` SoftMMU PTE dirty bits (`#3547`). Returns `None` if
+    /// tracking is unarmed or overflowed (signaling a full compare-by-page fallback).
     pub fn take_dirty_pages(&self) -> Option<Vec<u64>> {
-        let out = self.region.take_dirty_pages(self.mapped());
+        let mapped = self.mapped();
+        let mut out = self.region.take_dirty_pages(mapped);
+        if let Some(table) = self.live_pte.get() {
+            let page = self.page_size.max(4096);
+            let active_pages = ((mapped.min(self.reserved)) / page) as usize;
+            let lim = active_pages.min(table.len());
+            let sub_pages = (page / 4096).max(1);
+            let mut softmmu_dirty = Vec::new();
+            for (pg, slot) in table.iter().enumerate().take(lim) {
+                if (slot.load(Ordering::Acquire) & SOFTMMU_PTE_DIRTY) != 0 {
+                    slot.fetch_and(!SOFTMMU_PTE_DIRTY, Ordering::AcqRel);
+                    let base_4k = (pg as u64).saturating_mul(sub_pages);
+                    for s in 0..sub_pages {
+                        softmmu_dirty.push(base_4k + s);
+                    }
+                }
+            }
+            if !softmmu_dirty.is_empty() {
+                if let Some(ref mut pages) = out {
+                    pages.extend_from_slice(&softmmu_dirty);
+                    pages.sort_unstable();
+                    pages.dedup();
+                }
+            }
+        }
         self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
         out
     }
 
-    /// Clear all recorded dirty-page bits and advance [`Self::dirty_epoch`].
+    /// Clear all recorded dirty-page bits (both `Region` and SoftMMU PTEs) and advance
+    /// [`Self::dirty_epoch`].
     pub fn clear_dirty_pages(&self) {
         self.region.clear_dirty_pages();
+        if let Some(table) = self.live_pte.get() {
+            for slot in table.iter() {
+                if (slot.load(Ordering::Acquire) & SOFTMMU_PTE_DIRTY) != 0 {
+                    slot.fetch_and(!SOFTMMU_PTE_DIRTY, Ordering::AcqRel);
+                }
+            }
+        }
         self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
     }
 

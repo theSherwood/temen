@@ -660,8 +660,10 @@ impl Region {
         }
     }
 
+    /// Mark the 4 KiB pages overlapping `[off, off + len)` dirty when dirty tracking is armed
+    /// (`#3547`: used to preserve SoftMMU PTE dirty bits across `vm_protect`/`vm_unmap` rewrites).
     #[inline(always)]
-    fn mark_dirty_range(&self, off: u64, len: u64) {
+    pub fn mark_dirty_range(&self, off: u64, len: u64) {
         if self.dirty_armed.load(Ordering::Relaxed) {
             self.mark_dirty_range_slow(off, len);
         }

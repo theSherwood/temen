@@ -1089,6 +1089,9 @@ pub struct DomainWorld {
     pub(crate) metered: bool,
     /// Explicit durable-run mode: `0` = infer from freeze authorization, `1` = false, `2` = true.
     durable_run: std::sync::atomic::AtomicU8,
+    /// `#3547`: true when the driving host supports `temen-wasm-jit` cooperative freeze unwind,
+    /// lifting the `#3343` decline while `FreezeAuthority` is held.
+    wasm_freeze_unwind: AtomicBool,
     /// Host-side authorization for durable freeze verdicts (`#2940`): `true` when the host
     /// requested/armed a freeze or initiated a durable run.
     freeze_authorized: AtomicBool,
@@ -1495,6 +1498,7 @@ impl DomainWorld {
         let initial_end_post = cfg.initial_end_post;
         let empty_grants = cfg.empty_grants;
         let durable_run = cfg.durable_run;
+        let wasm_freeze_unwind = cfg.wasm_freeze_unwind;
         let jit_table_log2 = cfg.jit_table_log2;
         #[cfg(not(target_family = "wasm"))]
         let has_deadline = cfg.deadline.is_some_and(|d| !d.is_zero());
@@ -1533,6 +1537,7 @@ impl DomainWorld {
             linked,
         )?;
         world.set_durable_run(durable_run);
+        world.set_wasm_freeze_unwind(wasm_freeze_unwind);
         if cfg.strict_powerbox {
             let mut pb = world.powerbox.lock_mut();
             pb.active = true;
@@ -2181,6 +2186,7 @@ impl DomainWorld {
             reserved_size_log2,
             metered,
             durable_run: std::sync::atomic::AtomicU8::new(0),
+            wasm_freeze_unwind: AtomicBool::new(false),
             freeze_authorized: AtomicBool::new(false),
             frame_freezing: AtomicBool::new(false),
             next_carrier: AtomicU32::new(1),
@@ -2326,6 +2332,7 @@ impl DomainWorld {
             reserved_size_log2,
             metered,
             durable_run: std::sync::atomic::AtomicU8::new(0),
+            wasm_freeze_unwind: AtomicBool::new(false),
             freeze_authorized: AtomicBool::new(false),
             frame_freezing: AtomicBool::new(false),
             next_carrier: AtomicU32::new(1),
@@ -2410,6 +2417,15 @@ impl DomainWorld {
             2 => true,
             _ => self.is_freeze_authorized(),
         }
+    }
+
+    pub(crate) fn set_wasm_freeze_unwind(&self, enabled: bool) {
+        self.wasm_freeze_unwind.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn wasm_freeze_unwind(&self) -> bool {
+        self.wasm_freeze_unwind.load(Ordering::Acquire)
     }
 
     pub(crate) fn register_serve_twin(
@@ -8759,11 +8775,13 @@ fn step_carrier_once_inner<O: StepObserver>(
 }
 
 /// True when `world` must stay on preemptible Bytecode instead of entering an emitted wasm-JIT
-/// frame (`#3343`): domains holding `FreezeAuthority` (`is_durable_run()`) or actively handling a
-/// `PollFlags::FREEZE` / frame-freeze request cannot safely enter an un-preemptible wasm loop.
+/// frame (`#3343`, `#3547`): domains holding `FreezeAuthority` (`is_durable_run()`) stay on
+/// Bytecode unless the host drives cooperative wasm-JIT freeze unwind (`wasm_freeze_unwind()`),
+/// and any domain actively handling a `PollFlags::FREEZE` / frame-freeze request never launches a
+/// new emitted frame during quiescence.
 #[inline]
 fn tierup_blocked_by_freeze(world: &DomainWorld) -> bool {
-    world.is_durable_run()
+    (world.is_durable_run() && !world.wasm_freeze_unwind())
         || world.is_frame_freezing()
         || world.domain.poll_flags().contains(PollFlags::FREEZE)
 }
@@ -8896,7 +8914,7 @@ fn attach_parallel_tierup(
     is_child_spawn: bool,
 ) -> Option<PendingLeaf> {
     let tier = world.runtime.parallel_tier()?;
-    if world.is_durable_run() {
+    if world.is_durable_run() && !world.wasm_freeze_unwind() {
         return None;
     }
     let prog = world.runtime.register_parallel_program(world, is_root);
@@ -8910,7 +8928,7 @@ fn attach_parallel_tierup(
         if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
             if is_root || !child_table_exceeds_natural(world, m) {
                 let img = world.image();
-                let durable = world.is_durable_run();
+                let durable = world.is_durable_run() && !world.wasm_freeze_unwind();
                 let pb = world.powerbox.lock_read();
                 let offered = crate::tierup::offer_leaf(
                     leaf_emit,
@@ -12893,6 +12911,9 @@ pub(crate) fn restore_child_from_artifact(
     restored
         .world
         .set_durable_run(Some(parent.is_durable_run()));
+    restored
+        .world
+        .set_wasm_freeze_unwind(parent.wasm_freeze_unwind());
 
     Ok(restored)
 }
@@ -16440,7 +16461,7 @@ impl CoopPump {
             let digest = entry.world.module_digest.unwrap_or([0u8; 32]);
             let mod_id =
                 Self::register_linked_program_in(programs, digest, entry.world.domain.id, is_root);
-            if entry.world.is_durable_run() {
+            if entry.world.is_durable_run() && !entry.world.wasm_freeze_unwind() {
                 return;
             }
             let Some(ref linked_emit) = tierup.linked else {
@@ -16507,7 +16528,7 @@ impl CoopPump {
             return;
         }
         let prog = Self::register_program_in(programs, &entry.world, is_root);
-        if entry.world.is_durable_run() {
+        if entry.world.is_durable_run() && !entry.world.wasm_freeze_unwind() {
             return;
         }
         if let Some((_, _, ref m)) = prog {
@@ -16527,7 +16548,7 @@ impl CoopPump {
             if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tierup.leaf, &prog) {
                 if is_root || !child_table_exceeds_natural(&entry.world, m) {
                     let img = entry.world.image();
-                    let durable = entry.world.is_durable_run();
+                    let durable = entry.world.is_durable_run() && !entry.world.wasm_freeze_unwind();
                     let pb = entry.world.powerbox.lock_read();
                     let offered = crate::tierup::offer_leaf(
                         leaf_emit,
@@ -17114,6 +17135,83 @@ impl CoopPump {
         } else {
             entry.world.complete_child_root(exit);
         }
+    }
+
+    /// True when the currently executing emitted `TierUp` / `JitInvoke` domain has a pending
+    /// freeze request (`PollFlags::FREEZE` or `frame_freezing`), signaling the wasm-JIT host
+    /// (`env.trap(TRAP_OUT_OF_FUEL)`) to arm `ENV_FREEZE_STATE_OFF = 1` instead of refilling fuel
+    /// (`#3547`).
+    pub fn freeze_requested(&self) -> bool {
+        let world = self
+            .pending_tierup
+            .as_ref()
+            .map(|p| &p.entry.world)
+            .or_else(|| self.pending_jit.as_ref().map(|p| &p.entry.world))
+            .unwrap_or(&self.root_world);
+        world.is_frame_freezing() || world.domain.poll_flags().contains(PollFlags::FREEZE)
+    }
+
+    /// Deliver canonical bottom-to-top `FrameSnap` frames captured by cooperative `temen-wasm-jit`
+    /// freeze unwind (`#3547`), restoring them onto the paused task's `ExecState` (merging above
+    /// any outer Bytecode caller frames for `TierUpDst::Frame`) and re-queuing the task so the
+    /// next `pump()` / `pump_for()` completes `quiesce_for_frame_freeze` cleanly.
+    pub fn deliver_tierup_freeze(
+        &mut self,
+        frames: Vec<temen_snapshot::runtime::FrameSnap>,
+    ) -> Result<(), &'static str> {
+        use temen_snapshot::runtime::{ContextFramesKind, ContextFramesSnap};
+        let Some(PendingTierUp { mut entry, dst }) = self.pending_tierup.take() else {
+            return Err("deliver_tierup_freeze called without an active pending_tierup");
+        };
+        self.last_emitted_work = 0;
+        let kind = match entry.task.thread_slot {
+            Some(slot) => ContextFramesKind::Thread(u32::from(slot)),
+            None => ContextFramesKind::Root,
+        };
+        let snap = {
+            let img = entry.world.image();
+            match dst {
+                TierUpDst::Entry { .. } => ContextFramesSnap {
+                    kind,
+                    frames,
+                    setjmps: Vec::new(),
+                    next_setjmp_token: 1,
+                    upcall_depths: Vec::new(),
+                    pending_resume: false,
+                    entry_pending_safepoint: false,
+                    is_fiber: false,
+                },
+                TierUpDst::Frame { .. } => {
+                    let mut base = entry.task.exec.capture_frames(img.code(), kind)?;
+                    base.frames.extend(frames);
+                    base
+                }
+            }
+        };
+        let restored = {
+            let img = entry.world.image();
+            let fn_table = entry.world.bytecode_fn_table();
+            ExecState::restore_frames(
+                img.code(),
+                fn_table.as_deref(),
+                &snap,
+                temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
+            )?
+        };
+        entry.task.exec = restored;
+        let is_root = entry.world.domain.id == self.root_world.domain.id;
+        Self::attach_program_with(
+            &self.tierup,
+            &mut self.programs,
+            &mut entry,
+            0,
+            Vec::new(),
+            is_root,
+            false,
+            false,
+        );
+        self.runnable.push_front(entry);
+        Ok(())
     }
 
     /// Deliver raw i64 result slots from an emitted §22 `JitInvoke` call and resume the caller.

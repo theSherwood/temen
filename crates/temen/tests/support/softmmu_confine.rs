@@ -21,7 +21,7 @@
 #![allow(dead_code)]
 
 use temen_wasm_jit::{
-    compile_jit_page_checked, DriveMode, Shape, ENV_FAULT_OFF, TRAP_MEMORY_FAULT,
+    compile_jit_page_checked, DriveMode, Shape, ENV_FAULT_OFF, SOFTMMU_PTE_DIRTY, TRAP_MEMORY_FAULT,
 };
 use wasmi::{Caller, Config, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 
@@ -624,12 +624,36 @@ pub fn fuzz_one_softmmu_confine(data: &[u8]) {
     got_mem[0..4096].fill(0);
     ref_mem[0..4096].fill(0);
 
-    // Confinement check 1: canary frames & PTE table MUST be untouched.
+    // Confinement check 1: canary frames A, B, C MUST be untouched, and PTE entries may ONLY
+    // set `SOFTMMU_PTE_DIRTY` (bit 2) on successful writes to writable (`PROT_RW`) pages (#3547).
+    let pte_end = pte_base + N_VPAGES * 4;
     assert_eq!(
-        &got_mem[4096..3 * page],
-        &init_mem[4096..3 * page],
-        "CONFINEMENT ESCAPE: canary A/B/C or PTE table mutated! op={op:?} page_log2={page_log2} a0={a0:#x} a1={a1:#x} a2={a2:#x}"
+        &got_mem[4096..pte_base],
+        &init_mem[4096..pte_base],
+        "CONFINEMENT ESCAPE: canary A mutated! op={op:?} page_log2={page_log2} a0={a0:#x} a1={a1:#x} a2={a2:#x}"
     );
+    assert_eq!(
+        &got_mem[pte_end..3 * page],
+        &init_mem[pte_end..3 * page],
+        "CONFINEMENT ESCAPE: canary B/C mutated! op={op:?} page_log2={page_log2} a0={a0:#x} a1={a1:#x} a2={a2:#x}"
+    );
+    for (i, &init_pte) in ptes.iter().enumerate() {
+        let off = pte_base + i * 4;
+        let got_pte = u32::from_le_bytes(got_mem[off..off + 4].try_into().unwrap());
+        assert_eq!(
+            got_pte & !SOFTMMU_PTE_DIRTY,
+            init_pte,
+            "CONFINEMENT ESCAPE: PTE[{i}] frame/perm bits mutated ({init_pte:#x} -> {got_pte:#x})! op={op:?} page_log2={page_log2} a0={a0:#x} a1={a1:#x} a2={a2:#x}"
+        );
+        if call_res.is_err() || (init_pte & 2) == 0 {
+            assert_eq!(
+                got_pte, init_pte,
+                "PTE[{i}] dirty bit mutated on fault or non-writable page ({init_pte:#x} -> {got_pte:#x})! op={op:?} page_log2={page_log2} a0={a0:#x} a1={a1:#x} a2={a2:#x}"
+            );
+        }
+        // Normalize checked dirty bit back to `init_pte` before full linear-memory parity check.
+        got_mem[off..off + 4].copy_from_slice(&init_pte.to_le_bytes());
+    }
     for k in 0..N_FRAMES {
         let guard = frame_base(k) + page;
         assert_eq!(

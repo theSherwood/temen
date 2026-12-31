@@ -350,6 +350,7 @@ pub fn compile_library_wasm(
             &[],
             false,
             Some(&pic_ctx),
+            false,
         )?
     };
     wasm.shrink_to_fit();

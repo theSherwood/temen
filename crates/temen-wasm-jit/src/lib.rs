@@ -103,6 +103,8 @@ pub const TRAP_MEMORY_FAULT: i32 = temen_ir::trap_code::MEMORY_FAULT as i32;
 /// region (`[ENV_SPILL_SP_OFF] + bytes > [ENV_SPILL_END_OFF]`) — the spill-mode analogue of the
 /// interpreter's call-depth `StackOverflow`, which is how the host reports it.
 pub const TRAP_SPILL_OVERFLOW: i32 = temen_ir::trap_code::STACK_OVERFLOW as i32;
+/// Trap code matching `temen_ir::trap_code::FREEZE` for cooperative freeze unwind (`#3547`).
+pub const TRAP_FREEZE: i32 = temen_ir::trap_code::FREEZE as i32;
 
 /// Why a module was refused. Fail-closed: the caller runs the module on the interpreter tier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -151,10 +153,16 @@ pub use pic::{
     PIC_GOT_TLS_BASE_OFF, PIC_IMPORT_BOUNCE_BASE,
 };
 
+mod freeze;
+pub use freeze::{
+    decode_freeze_frames, RawCapturedFrame, RawCapturedVal, FREEZE_ENTRY_BYTES,
+    FREEZE_FRAME_HEADER_BYTES, FREEZE_STATE_NONE, FREEZE_STATE_OVERFLOW, FREEZE_STATE_UNWINDING,
+};
 mod softmmu;
 pub use softmmu::{
     build_identity_pte_table, default_softmmu_page_log2, softmmu_pte_addr_mask, SOFTMMU_PAGE_LOG2,
-    SOFTMMU_PAGE_SIZE, SOFTMMU_PTE_ADDR_MASK, SOFTMMU_PTE_READ, SOFTMMU_PTE_RW, SOFTMMU_PTE_WRITE,
+    SOFTMMU_PAGE_SIZE, SOFTMMU_PTE_ADDR_MASK, SOFTMMU_PTE_DIRTY, SOFTMMU_PTE_READ, SOFTMMU_PTE_RW,
+    SOFTMMU_PTE_WRITE,
 };
 
 // ---- wasm binary encoding primitives -------------------------------------------------------------
@@ -1452,6 +1460,10 @@ pub struct BounceHost {
     /// emitted wasm frame. Kept generic here so `temen-wasm-jit` stays personality-agnostic; POSIX
     /// embedders pass `temen_posix::NON_BOUNCEABLE_IMPORTS`.
     pub non_bounceable_imports: &'static [&'static str],
+    /// `#3547` — emit cold cooperative freeze safepoint & post-call unwind stubs so the host can
+    /// preempt emitted wasm frames into canonical `FrameSnap` records without falling back to
+    /// `Engine::Bytecode` while `FreezeAuthority` is held.
+    pub freezable: bool,
 }
 
 /// Per function: can a cross-tier bounce *into* it be completed by the nested drive that services
@@ -1860,15 +1872,37 @@ pub const ENV_FAULT_OFF: usize = ENV_SPILL_END_OFF + 4;
 /// #1773 — the active vCPU's `vcpu.tls` word (`i64`, 8-aligned): synced from/to the runtime on
 /// entry, around every `env.call_interp` bounce (and post-park resume), and on return/trap.
 pub const ENV_TLS_OFF: usize = ENV_FAULT_OFF + 8;
-/// Bytes the host must allocate for the `env` cell: the `i64` fuel counter + the cross-tier call scratch
-/// + the group-edge scratch + the spill cursor pair + the fault address + the vCPU TLS word.
-pub const ENV_CELL_BYTES: usize = ENV_TLS_OFF + 8;
+/// #3547 — cooperative freeze unwind state (`i32`): `0` = running, `1` = unwinding frames into the
+/// linear-memory freeze buffer, `2` = freeze buffer overflowed.
+pub const ENV_FREEZE_STATE_OFF: usize = ENV_TLS_OFF + 8;
+/// #3547 — current write cursor (`i32` linear-memory byte address) inside the host's freeze buffer.
+pub const ENV_FREEZE_CUR_OFF: usize = ENV_FREEZE_STATE_OFF + 4;
+/// #3547 — exclusive end (`i32` linear-memory byte address) of the host's freeze buffer.
+pub const ENV_FREEZE_END_OFF: usize = ENV_FREEZE_CUR_OFF + 4;
+/// Bytes the host must allocate for the `env` cell (8-byte aligned): the `i64` fuel counter + the
+/// cross-tier call scratch + the group-edge scratch + the spill cursor pair + the fault address +
+/// the vCPU TLS word + the `#3547` cooperative freeze state/cursor trio.
+pub const ENV_CELL_BYTES: usize = ENV_FREEZE_END_OFF + 8;
 
 /// Compile every function of a **verified** `m` into one wasm module (whole-module, all-integer).
 /// Exports `f{i}` per Temen function; imports `env.memory` (shared iff `shared_memory`), `env.trap`,
 /// and `env.call_interp`. Returns [`Error::Unsupported`] if *any* function is outside the v1 subset
 /// — for a partly-emittable guest use the [`compile_jit`] front door.
 pub fn compile_module_with(m: &Module, shared_memory: bool) -> Result<Vec<u8>, Error> {
+    compile_module_with_opts(m, shared_memory, false)
+}
+
+/// Like [`compile_module_with`], with `#3547` cooperative freeze safepoint & multi-frame unwind
+/// stubs enabled (`freezable = true`).
+pub fn compile_module_freezable(m: &Module, shared_memory: bool) -> Result<Vec<u8>, Error> {
+    compile_module_with_opts(m, shared_memory, true)
+}
+
+fn compile_module_with_opts(
+    m: &Module,
+    shared_memory: bool,
+    freezable: bool,
+) -> Result<Vec<u8>, Error> {
     let a = analyze(m);
     if !a.in_subset.iter().all(|&s| s) {
         return Err(Error::Unsupported(
@@ -1886,7 +1920,7 @@ pub fn compile_module_with(m: &Module, shared_memory: bool) -> Result<Vec<u8>, E
     let n = m.funcs.len();
     let emitted: Vec<usize> = (0..n).collect();
     let wasm_of: Vec<Option<u32>> = (0..n).map(|i| Some(IMPORTED_FUNCS + i as u32)).collect();
-    emit_module(
+    emit_module_inner(
         m,
         shared_memory,
         &emitted,
@@ -1897,6 +1931,10 @@ pub fn compile_module_with(m: &Module, shared_memory: bool) -> Result<Vec<u8>, E
         &[],
         &[],
         &[],
+        &[],
+        false,
+        None,
+        freezable,
     )
 }
 
@@ -2001,6 +2039,7 @@ pub fn compile_module_b2_with_ref_slots(
         ref_slots.unwrap_or(&[]),
         false,
         None,
+        false,
     )
 }
 
@@ -2897,6 +2936,7 @@ fn compile_module_tierup_inner(
             emitted.push(i);
         }
     }
+    let freezable = bounce.is_some_and(|b| b.freezable);
     let wasm = emit_module_inner(
         m,
         shared_memory,
@@ -2911,6 +2951,7 @@ fn compile_module_tierup_inner(
         &[],
         assume_aligned,
         None,
+        freezable,
     )?;
     Ok((wasm, emit))
 }
@@ -3061,6 +3102,7 @@ fn emit_module(
         &[],
         false,
         None,
+        false,
     )
 }
 
@@ -3079,6 +3121,7 @@ pub(crate) fn emit_module_inner(
     ref_slots: &[u32],
     assume_aligned: bool,
     pic: Option<&pic::PicEmitCtx<'_>>,
+    freezable: bool,
 ) -> Result<Vec<u8>, Error> {
     let shared_table = reserved_table_log2.is_some() || pic.is_some();
     // #1120 Slice 2b intra-function split: `split_plan[fi] = Some(block_group)` ⇒ emit function `fi` as
@@ -3254,23 +3297,25 @@ pub(crate) fn emit_module_inner(
     let mut fn_splits: Vec<FnSplit> = Vec::new();
     let mut next_group_widx = first_widx + emitted.len() as u32 + extra_bodies.len() as u32;
     for &fi in emitted {
-        if let Some(bg) = fn_split_plan(fi) {
-            let f = split_form(m, &m.funcs[fi])?;
-            if let Some(mut fs) = plan_fn_split(fi, f, bg, next_group_widx) {
-                next_group_widx += fs.group_blocks.len() as u32;
-                let mut gres = Vec::with_capacity(m.funcs[fi].results.len());
-                for r in &m.funcs[fi].results {
-                    gres.push(valtype_byte(*r)?);
-                }
-                let gkey = (vec![0x7f, 0x7f, 0x7f], gres);
-                fs.group_type = match types.iter().position(|t| *t == gkey) {
-                    Some(i) => i as u32,
-                    None => {
-                        types.push(gkey);
-                        (types.len() - 1) as u32
+        if !freezable {
+            if let Some(bg) = fn_split_plan(fi) {
+                let f = split_form(m, &m.funcs[fi])?;
+                if let Some(mut fs) = plan_fn_split(fi, f, bg, next_group_widx) {
+                    next_group_widx += fs.group_blocks.len() as u32;
+                    let mut gres = Vec::with_capacity(m.funcs[fi].results.len());
+                    for r in &m.funcs[fi].results {
+                        gres.push(valtype_byte(*r)?);
                     }
-                };
-                fn_splits.push(fs);
+                    let gkey = (vec![0x7f, 0x7f, 0x7f], gres);
+                    fs.group_type = match types.iter().position(|t| *t == gkey) {
+                        Some(i) => i as u32,
+                        None => {
+                            types.push(gkey);
+                            (types.len() - 1) as u32
+                        }
+                    };
+                    fn_splits.push(fs);
+                }
             }
         }
     }
@@ -3278,7 +3323,15 @@ pub(crate) fn emit_module_inner(
     let mut softmmu_pool = emitted
         .iter()
         .any(|&fi| touches_memory_in(m, &m.funcs[fi], shared_memory))
-        .then(|| softmmu::SoftMmuPool::new(&mut types, next_group_widx, page_log2, assume_aligned));
+        .then(|| {
+            softmmu::SoftMmuPool::new(
+                &mut types,
+                next_group_widx,
+                page_log2,
+                assume_aligned,
+                shared_memory,
+            )
+        });
 
     let group_body_count: usize = fn_splits.iter().map(|s| s.group_blocks.len()).sum();
     let mut bodies: Vec<Vec<u8>> =
@@ -3294,6 +3347,7 @@ pub(crate) fn emit_module_inner(
         } else {
             bodies.push(emit_func(
                 m,
+                fi as u32,
                 &m.funcs[fi],
                 wasm_of,
                 interp_leaf,
@@ -3305,6 +3359,7 @@ pub(crate) fn emit_module_inner(
                 ref_slots,
                 softmmu_pool.as_mut(),
                 pic,
+                freezable,
             )?);
         }
     }
@@ -4176,6 +4231,9 @@ struct FnCtx {
     ea32_l: u32,
     pte_l: u32,
     off_l: u32,
+    /// `#3547`: cold cooperative freeze capture context and linear-memory cursor scratch local.
+    freeze: Option<freeze::WasmFreezeCtx>,
+    freeze_cur_l: Option<u32>,
 }
 
 impl FnCtx {
@@ -4202,6 +4260,7 @@ impl FnCtx {
 #[allow(clippy::too_many_arguments)]
 fn emit_func(
     m: &Module,
+    func_idx: u32,
     f: &Func,
     wasm_of: &[Option<u32>],
     interp_leaf: &[bool],
@@ -4213,6 +4272,7 @@ fn emit_func(
     ref_slots: &[u32],
     mut softmmu: Option<&mut softmmu::SoftMmuPool>,
     pic: Option<&pic::PicEmitCtx<'_>>,
+    freezable: bool,
 ) -> Result<Vec<u8>, Error> {
     let n_params = 2 + f.params.len() as u32; // win, env, then the Temen params
 
@@ -4252,6 +4312,15 @@ fn emit_func(
         local_types.push(ValType::I32);
         n_params + local_types.len() as u32 - 1
     });
+    let freeze = if freezable {
+        freeze::WasmFreezeCtx::new(m, func_idx, f, 0, all_types.clone())
+    } else {
+        None
+    };
+    let freeze_cur_l = freeze.is_some().then(|| {
+        local_types.push(ValType::I32);
+        n_params + local_types.len() as u32 - 1
+    });
 
     let mut cx = FnCtx {
         local_of,
@@ -4273,6 +4342,8 @@ fn emit_func(
         ea32_l,
         pte_l,
         off_l,
+        freeze,
+        freeze_cur_l,
     };
 
     let mut code = Vec::new();
@@ -4288,7 +4359,7 @@ fn emit_func(
         uleb(&mut code, cx.local_of[i] as u64);
     }
 
-    emit_fuel_check(&mut cx, &mut code);
+    emit_fuel_check(&mut cx, &mut code, Some(freeze::WasmFreezeSite::Entry));
     emit_fault_block_open(&cx, &mut code);
 
     // The blocks nest as structured control flow where they can; the dispatcher runs the rest.
@@ -4460,6 +4531,8 @@ fn emit_split_group(
         ea32_l,
         pte_l,
         off_l,
+        freeze: None,
+        freeze_cur_l: None,
     };
 
     let mut code = Vec::new();
@@ -4607,9 +4680,11 @@ fn emit_split_wrapper(f: &Func, entry_ord0: u32, group0_widx: u32) -> Result<Vec
         ea32_l: 0,
         pte_l: 0,
         off_l: 0,
+        freeze: None,
+        freeze_cur_l: None,
     };
     let mut code = Vec::new();
-    emit_fuel_check(&mut cx, &mut code); // the single function-entry safepoint
+    emit_fuel_check(&mut cx, &mut code, None); // the single function-entry safepoint
     for (i, pty) in f.params.iter().enumerate() {
         code.push(OP_LOCAL_GET);
         uleb(&mut code, 1); // env
@@ -4896,7 +4971,13 @@ pub fn compile_split_fn(
 
     let mut softmmu_pool = m.funcs.iter().any(touches_memory).then(|| {
         let next_widx = group_base + k as u32;
-        softmmu::SoftMmuPool::new(&mut types, next_widx, default_softmmu_page_log2(), false)
+        softmmu::SoftMmuPool::new(
+            &mut types,
+            next_widx,
+            default_softmmu_page_log2(),
+            false,
+            false,
+        )
     });
 
     // Bodies in wasm-index order: one per function (`fidx` is its wrapper), then the k group functions,
@@ -4912,6 +4993,7 @@ pub fn compile_split_fn(
         } else {
             bodies.push(emit_func(
                 m,
+                j as u32,
                 func,
                 &wasm_of,
                 &interp_leaf,
@@ -4923,6 +5005,7 @@ pub fn compile_split_fn(
                 &[],
                 softmmu_pool.as_mut(),
                 None,
+                false,
             )?);
         }
     }
@@ -5175,7 +5258,11 @@ fn touches_memory_in(m: &Module, f: &Func, shared: bool) -> bool {
 /// Emitted at the IR-anchored safepoints — once at function entry and once per taken back-edge
 /// (`emit_edge`), matching the tree-walk/bytecode/Cranelift oracle exactly (INVARIANTS.md #9), so a run
 /// traps `OutOfFuel` at the identical safepoint for any budget.
-fn emit_fuel_check(cx: &mut FnCtx, code: &mut Vec<u8>) {
+fn emit_fuel_check(
+    cx: &mut FnCtx,
+    code: &mut Vec<u8>,
+    freeze_site: Option<freeze::WasmFreezeSite<'_>>,
+) {
     // global.get FUEL; i64.const 1; i64.sub; tee $fuel; global.set FUEL — the counter lives in a
     // mutable global no guest memory store can alias, so V8 register-allocates it.
     code.push(0x23); // global.get
@@ -5204,6 +5291,28 @@ fn emit_fuel_check(cx: &mut FnCtx, code: &mut Vec<u8>) {
     sleb32(code, TRAP_OUT_OF_FUEL);
     code.push(OP_CALL);
     uleb(code, 0); // func 0 = the env.trap import
+
+    // #3547: if the host armed cooperative freeze unwind inside `env.trap(OUT_OF_FUEL)`, serialize
+    // this frame's canonical live SSA values into the freeze buffer and return dummy zeroes up the
+    // stack while leaving `fuel < 0` so callers unwind too.
+    if let Some(site) = freeze_site {
+        if cx.freeze.is_some() {
+            code.push(OP_LOCAL_GET);
+            uleb(code, 1); // env
+            code.push(0x28); // i32.load
+            uleb(code, 2);
+            uleb(code, ENV_FREEZE_STATE_OFF as u64);
+            code.push(OP_I32_CONST);
+            sleb32(code, freeze::FREEZE_STATE_UNWINDING);
+            code.push(0x46); // i32.eq
+            code.push(OP_IF);
+            code.push(BLOCKTYPE_VOID);
+            cx.depth += 1;
+            freeze::emit_freeze_capture_and_return(cx, code, site);
+            code.push(OP_END);
+            cx.depth -= 1;
+        }
+    }
 
     // #2117: the host had a turn, so the access checks re-read the live size and table it may have
     // republished. Not `win`: no guest code of this process ran (a leaf has no threads), and the split
@@ -5253,6 +5362,9 @@ fn emit_softmmu_atomic_addr(
     softmmu::emit_softmmu_translate_prefix(
         cx, code, addr_local, offset, width, true, write, helpers,
     );
+    if write {
+        softmmu::emit_softmmu_mark_dirty_inline(cx, code, helpers);
+    }
     softmmu::emit_softmmu_paddr(cx, code, helpers);
 }
 
@@ -5366,7 +5478,7 @@ fn emit_xgroup_edge(
     args: &[temen_ir::ValIdx],
 ) {
     if (target as usize) <= from_block {
-        emit_fuel_check(cx, code);
+        emit_fuel_check(cx, code, None);
     }
     let tparams = f.params_of(&f.blocks[target as usize]);
     for (i, a) in args.iter().enumerate() {
@@ -5424,7 +5536,11 @@ fn emit_edge(
     // taken arm (BrIf/BrTable's per-target `emit_edge`); forward branches are free. Stack-neutral, so
     // it precedes the arg shuffle cleanly.
     if (target as usize) <= from_block {
-        emit_fuel_check(cx, code);
+        emit_fuel_check(
+            cx,
+            code,
+            Some(freeze::WasmFreezeSite::BackEdge { target, args }),
+        );
     }
     // A parallel move into the target's params. An arg already in its param's slot (a value passed
     // straight through, under the pooled slots) stays put: no other param shares that slot.
@@ -5663,7 +5779,7 @@ fn emit_block_body(
         uleb(code, cx.local_of[v as usize] as u64);
     };
     // #1627 spill mode: where each value is last read, so a call site pushes exactly the live ones.
-    let (last_use, anc_last, through) = if cx.spill_l.is_some() {
+    let (last_use, anc_last, through) = if cx.spill_l.is_some() || cx.freeze.is_some() {
         spill_liveness(f, &cx.captured, k, b, block_start, value_types.len())
     } else {
         (Vec::new(), Vec::new(), Vec::new())
@@ -6377,6 +6493,9 @@ fn emit_block_body(
                 if spilled {
                     emit_spill_pop(cx, code);
                 }
+                freeze::emit_post_call_freeze_check(
+                    cx, code, k, j, next_val, &last_use, &anc_last, &through,
+                );
                 next_val += n_results;
             }
             // A funcref is the function's dispatch-table slot as plain `i32` data (§3c / #2326):
@@ -6519,6 +6638,9 @@ fn emit_block_body(
                 if spilled {
                     emit_spill_pop(cx, code);
                 }
+                freeze::emit_post_call_freeze_check(
+                    cx, code, k, j, next_val, &last_use, &anc_last, &through,
+                );
                 next_val += n_results;
             }
             // ---- §17 SIMD (v128) — the in-subset core lane ops (opcode helpers above) ----

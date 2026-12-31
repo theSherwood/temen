@@ -7068,6 +7068,24 @@ pub extern "C" fn temen_wasmjit_spill_sp_off() -> usize {
     temen_wasm_jit::ENV_SPILL_SP_OFF
 }
 
+/// #3547: byte offset of the env cell's cooperative freeze state word (`i32`: `0=none, 1=unwinding, 2=overflow`).
+#[no_mangle]
+pub extern "C" fn temen_wasmjit_freeze_state_off() -> usize {
+    temen_wasm_jit::ENV_FREEZE_STATE_OFF
+}
+
+/// #3547: byte offset of the env cell's cooperative freeze buffer cursor (`i32` byte offset in linear memory).
+#[no_mangle]
+pub extern "C" fn temen_wasmjit_freeze_cur_off() -> usize {
+    temen_wasm_jit::ENV_FREEZE_CUR_OFF
+}
+
+/// #3547: byte offset of the env cell's cooperative freeze buffer end (`i32` byte offset in linear memory).
+#[no_mangle]
+pub extern "C" fn temen_wasmjit_freeze_end_off() -> usize {
+    temen_wasm_jit::ENV_FREEZE_END_OFF
+}
+
 /// Materialize the most recent [`temen_wasmjit_compile`] module's **data segments** into the window at
 /// `[win_ptr, win_ptr + win_size)` — the emitted code only loads/stores, so the host must lay the
 /// module's initialized data into the window before running `f{entry}` (exactly what the
@@ -8605,6 +8623,7 @@ fn emit_regions(
         spill,
         parks,
         sync_only_ifaces,
+        freezable: true,
         non_bounceable_imports: temen_posix::NON_BOUNCEABLE_IMPORTS,
     };
     let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
@@ -8783,6 +8802,7 @@ fn emit_module_cached(
     let host = temen_wasm_jit::BounceHost {
         parks: policy.parks,
         sync_only_ifaces: policy.sync_only_ifaces,
+        freezable: true,
         non_bounceable_imports: temen_posix::NON_BOUNCEABLE_IMPORTS,
         ..temen_wasm_jit::BounceHost::default()
     };
@@ -9197,6 +9217,7 @@ pub extern "C" fn temen_coop_open(
             };
             rt.cfg.module_digest = Some(linked.digest());
             rt.cfg.limits.fuel = u64::MAX;
+            rt.cfg.wasm_freeze_unwind = true;
             rt.cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
             let declared = linked.memory_size_log2().unwrap_or(0);
             if let Some(l) = staged.memory_size_log2 {
@@ -9344,6 +9365,7 @@ pub extern "C" fn temen_coop_open(
                     back: Option<std::sync::Arc<temen_mem::Region>>| {
         cfg.module_digest = Some(digest);
         cfg.limits.fuel = u64::MAX;
+        cfg.wasm_freeze_unwind = true;
         cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
         if let Some(l) = staged.memory_size_log2 {
             cfg.memory_size_log2 = Some(l.max(declared));
@@ -10468,6 +10490,76 @@ pub extern "C" fn temen_coop_deliver_trap(code: i32) {
             .unwrap_or_else(|| emitted_kernel_trap(code));
         s.pending = None;
         s.run.deliver_tierup_trap(t);
+    }
+}
+
+/// `#3547` — returns `1` iff the active cooperative session's domain (or any ancestor) has a
+/// pending freeze request, so the JS driver can arm `ENV_FREEZE_STATE_OFF = 1` on `OUT_OF_FUEL`
+/// instead of refilling fuel and let emitted wasm unwind its own frames.
+#[no_mangle]
+pub extern "C" fn temen_coop_freeze_requested() -> i32 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .map_or(0, |s| i32::from(s.run.freeze_requested()))
+}
+
+/// `#3547` — decode the linear-memory freeze capture buffer `[ptr, ptr + len)` written by
+/// cooperative `temen-wasm-jit` unwind and deliver the canonical `FrameSnap` stack to `CoopPump`.
+/// Returns `0` on success or `-1` if no session is active or decoding/restoration fails.
+#[no_mangle]
+pub extern "C" fn temen_coop_deliver_freeze(ptr: *const u8, len: usize) -> i32 {
+    let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }) else {
+        return -1;
+    };
+    if ptr.is_null() || len == 0 {
+        return -1;
+    }
+    // SAFETY: single-threaded wasm; `[ptr, ptr + len)` is a live capture slice in linear memory.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let Ok(raw_frames) = temen_wasm_jit::decode_freeze_frames(bytes) else {
+        return -1;
+    };
+    let frames: Vec<temen_snapshot::runtime::FrameSnap> = raw_frames
+        .into_iter()
+        .map(|rf| temen_snapshot::runtime::FrameSnap {
+            unit_id: rf.unit_id,
+            func: rf.func,
+            block: rf.block,
+            inst: rf.inst,
+            invoke_flags: 0,
+            values: rf
+                .values
+                .into_iter()
+                .map(|(reg, v)| {
+                    let fv = match v {
+                        temen_wasm_jit::RawCapturedVal::I32(x)
+                        | temen_wasm_jit::RawCapturedVal::Cap(x) => {
+                            temen_snapshot::runtime::FrameVal::I32(x)
+                        }
+                        temen_wasm_jit::RawCapturedVal::I64(x) => {
+                            temen_snapshot::runtime::FrameVal::I64(x)
+                        }
+                        temen_wasm_jit::RawCapturedVal::Ref(x) => {
+                            temen_snapshot::runtime::FrameVal::I64(x as i64)
+                        }
+                        temen_wasm_jit::RawCapturedVal::F32(b) => {
+                            temen_snapshot::runtime::FrameVal::F32(b)
+                        }
+                        temen_wasm_jit::RawCapturedVal::F64(b) => {
+                            temen_snapshot::runtime::FrameVal::F64(b)
+                        }
+                        temen_wasm_jit::RawCapturedVal::V128(b) => {
+                            temen_snapshot::runtime::FrameVal::V128(b)
+                        }
+                    };
+                    (reg, fv)
+                })
+                .collect(),
+        })
+        .collect();
+    s.pending = None;
+    match s.run.deliver_tierup_freeze(frames) {
+        Ok(()) => 0,
+        Err(_) => -1,
     }
 }
 

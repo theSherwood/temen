@@ -1811,6 +1811,7 @@ dependencies = [
  "temen-mask",
  "temen-mem",
  "temen-runtime",
+ "temen-snapshot",
  "temen-text",
  "temen-verify",
  "wasmi",
