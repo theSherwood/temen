@@ -751,3 +751,327 @@ int main(void) {{
         );
     }
 }
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn chibicc_bin() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let dir = repo_root().join("frontend/chibicc");
+            let status = Command::new("make")
+                .arg("-C")
+                .arg(&dir)
+                .status()
+                .expect("build chibicc via make");
+            assert!(status.success(), "make -C frontend/chibicc failed");
+            dir.join("chibicc")
+        })
+        .clone()
+}
+
+fn chibicc_compile(dir: &Path, name: &str, src: &str, extra_flags: &[&str]) -> temen_ir::Module {
+    let c = dir.join(format!("{name}.c"));
+    let ir = dir.join(format!("{name}.ir"));
+    std::fs::write(&c, src).expect("write C source");
+    let inc = repo_root().join("frontend/chibicc/include");
+    let out = Command::new(chibicc_bin())
+        .arg("-S")
+        .args(extra_flags)
+        .arg(format!("-I{}", inc.display()))
+        .arg("-o")
+        .arg(&ir)
+        .arg(&c)
+        .output()
+        .expect("run chibicc");
+    assert!(
+        out.status.success(),
+        "chibicc failed on {name}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&ir).expect("read chibicc IR");
+    let m = temen_text::parse_module(&text).expect("parse chibicc IR");
+    if !extra_flags.contains(&"--emit-object") {
+        temen_verify::verify_module(&m).expect("verify chibicc module");
+    }
+    m
+}
+
+/// `#2973`: the exact same `c_client()` compiled with **chibicc** emits a single grouped
+/// `import N interface "exec" T` + `call.import N.<op>` and passes unchanged against BOTH
+/// real `host_exec` (re-granted by passthrough parent) and the clang-compiled guest servicer
+/// across Bytecode, Cranelift JIT, and Parallel, plus `--emit-object` + `temen_ir::link` dedup.
+#[test]
+fn chibicc_client_runs_unchanged_against_host_exec_and_guest_servicer() {
+    let dir = work_dir("chibicc_iface");
+    let Some(pass_ll) = clang_ll(&dir, "pass", &c_passthrough_parent()) else {
+        return;
+    };
+    let serve_ll = clang_ll(&dir, "serve", &c_guest_servicer_parent()).expect("clang serve");
+    let pass_parent = translate(&pass_ll, false);
+    let serve_parent = translate(&serve_ll, false);
+
+    // Compile the exact same `c_client()` with chibicc (`--child-entry` and root).
+    let client_src = c_client();
+    let chibicc_child = Arc::new(chibicc_compile(
+        &dir,
+        "client_child",
+        &client_src,
+        &["--emit-ir", "--child-entry"],
+    ));
+    assert!(
+        chibicc_child
+            .imports
+            .iter()
+            .any(|i| i.name == "exec" && matches!(i.shape, temen_ir::ImportShape::Interface(_))),
+        "chibicc client must import `exec` as a single grouped interface slot"
+    );
+
+    // 1. Real `host_exec(&["echo", "cat"])` re-granted through passthrough parent -> chibicc child.
+    for drv in DRIVERS {
+        let got = run_parent(
+            &pass_parent,
+            &chibicc_child,
+            &[("exec", host_exec(&["echo", "cat"]))],
+            drv,
+        );
+        assert_eq!(
+            got,
+            Ok(SUCCESS_CODE),
+            "chibicc client vs host_exec on {drv:?}"
+        );
+    }
+
+    // 2. Guest servicer serving the chibicc child unchanged.
+    for drv in DRIVERS {
+        let got = run_parent(&serve_parent, &chibicc_child, &[], drv);
+        assert_eq!(
+            got,
+            Ok(SUCCESS_CODE),
+            "chibicc client vs guest servicer on {drv:?}"
+        );
+    }
+
+    // 3. Direct root execution of the chibicc client.
+    let chibicc_root = chibicc_compile(&dir, "client_root", &client_src, &["--emit-ir"]);
+    let inst = temen_run::instantiate_with_imports(
+        chibicc_root,
+        Imports::new().provide("exec", host_exec(&["echo", "cat"])),
+    )
+    .expect("instantiate chibicc root");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let r = inst
+            .run(backend, &RunConfig::default())
+            .unwrap_or_else(|e| panic!("chibicc root on {backend:?}: {e}"));
+        assert_eq!(
+            r.outcome,
+            Outcome::Returned(vec![Value::I32(SUCCESS_CODE)]),
+            "chibicc direct root on {backend:?}"
+        );
+    }
+
+    // 4. Separate compilation (`--emit-object` + `temen_ir::link`) where two TUs both include
+    //    `TEMEN_INTERFACE(exec, ...)` and call ops — linker D59-dedups them into one import slot.
+    let helper_src = format!(
+        r#"#include <temen.h>
+TEMEN_INTERFACE(exec, "{EXEC_IFACE_DESC}");
+long TEMEN_OP(exec, run)(long off, long argv_len, long stdin_len);
+long TEMEN_OP(exec, read_out)(long job, long off, long cap);
+long TEMEN_OP(exec, close)(long job);
+
+int run_echo_hi(char *msg) {{
+  msg[0] = 'e'; msg[1] = 'c'; msg[2] = 'h'; msg[3] = 'o';
+  msg[4] = 0;   msg[5] = 'h'; msg[6] = 'i';
+  long j = TEMEN_OP(exec, run)(0, 7, 0);
+  if (j < 0) return -1;
+  long n = TEMEN_OP(exec, read_out)(j, 64, 16);
+  TEMEN_OP(exec, close)(j);
+  return (n == 3 && msg[64] == 'h' && msg[65] == 'i' && msg[66] == '\n') ? 1 : -2;
+}}
+"#
+    );
+    let main_src = format!(
+        r#"#include <temen.h>
+TEMEN_INTERFACE(exec, "{EXEC_IFACE_DESC}");
+long TEMEN_OP(exec, run)(long off, long argv_len, long stdin_len);
+long TEMEN_OP(exec, status)(long job);
+long TEMEN_OP(exec, close)(long job);
+extern int run_echo_hi(char *msg);
+
+int main(void) {{
+  int h = __vm_cap_resolve("exec.msg", 8);
+  if (h < 0) return -10;
+  long len = __vm_region_len(h);
+  long base = __vm_region_map_any(h, 0, len, 3, 1);
+  if (base < 0) return -11;
+  char *msg = (char *)base;
+  if (run_echo_hi(msg) != 1) return -12;
+  msg[0] = 'e'; msg[1] = 'c'; msg[2] = 'h'; msg[3] = 'o';
+  long j = TEMEN_OP(exec, run)(0, 4, 0);
+  if (j < 0) return -13;
+  long st = TEMEN_OP(exec, status)(j);
+  TEMEN_OP(exec, close)(j);
+  return st == 0 ? {SUCCESS_CODE} : -14;
+}}
+"#
+    );
+    let to_unit = |m: temen_ir::Module| -> temen_ir::LinkUnit {
+        let bytes = temen_encode::encode_unit(&m);
+        let re = temen_encode::decode_unit(&bytes).expect("decode grouped-iface object");
+        assert_eq!(
+            m, re,
+            ".temeno wire must round-trip grouped interface imports"
+        );
+        let exports = re
+            .exports
+            .iter()
+            .map(|e| (e.name.clone(), e.func))
+            .collect();
+        let data_exports = re.data_exports.clone();
+        temen_ir::LinkUnit {
+            module: re,
+            exports,
+            data_exports,
+        }
+    };
+    let u_main = to_unit(chibicc_compile(
+        &dir,
+        "obj_main",
+        &main_src,
+        &["--emit-object"],
+    ));
+    let u_helper = to_unit(chibicc_compile(
+        &dir,
+        "obj_helper",
+        &helper_src,
+        &["--emit-object"],
+    ));
+    let linked =
+        temen_ir::link_with_manifest(&[u_main, u_helper]).expect("link two grouped-iface units");
+    temen_verify::verify_module(&linked).expect("verify linked");
+    let exec_imports = linked.imports.iter().filter(|i| i.name == "exec").count();
+    assert_eq!(
+        exec_imports, 1,
+        "linker must deduplicate grouped `exec` interface across linked objects"
+    );
+    let inst = temen_run::instantiate_with_imports(
+        linked,
+        Imports::new().provide("exec", host_exec(&["echo"])),
+    )
+    .expect("instantiate linked");
+    let r = inst
+        .run(Backend::Bytecode, &RunConfig::default())
+        .expect("run linked");
+    assert_eq!(
+        r.outcome,
+        Outcome::Returned(vec![Value::I32(SUCCESS_CODE)]),
+        "linked two-TU grouped-iface chibicc binary"
+    );
+}
+
+/// `#3571`: 4 guest threads concurrently share ONE `"exec"` + `"exec.msg"` slot via `temen_msg.h`
+/// configured with only 2 slabs (`desired_slots = 2`), forcing lock-free CAS contention plus
+/// `__vm_wait32` / `__vm_notify` parking across Bytecode, Cranelift JIT, and Parallel.
+#[test]
+fn multithreaded_guest_shares_exec_msg_via_temen_msg_h() {
+    let dir = work_dir("msg_slab_mt");
+    let inc = repo_root().join("frontend/chibicc/include");
+    let src = format!(
+        r#"#include <temen_msg.h>
+
+#define TEMEN_INTERFACE(name, ops) const char __temen_iface__##name[] = ops
+#define TEMEN_OP(iface, op) __temen_op__##iface##__##op
+TEMEN_INTERFACE(exec, "{EXEC_IFACE_DESC}");
+long TEMEN_OP(exec, run)(long off, long argv_len, long stdin_len);
+long TEMEN_OP(exec, read_out)(long job, long off, long cap);
+long TEMEN_OP(exec, status)(long job);
+long TEMEN_OP(exec, close)(long job);
+
+extern int __vm_thread_spawn(long (*fn)(long), void *stack, long arg);
+extern long __vm_thread_join(int th, long *status);
+
+static struct temen_msg_pool pool;
+static char stacks[4][16384] __attribute__((aligned(16)));
+
+static long worker(long tid) {{
+  if (temen_msg_init(&pool, "exec.msg", 8, 2) < 0) return -1;
+  for (int iter = 0; iter < 8; iter++) {{
+    struct temen_msg_slot s = temen_msg_alloc(&pool);
+    if (s.idx < 0 || s.cap < 128) return -2;
+    s.ptr[0] = 'c'; s.ptr[1] = 'a'; s.ptr[2] = 't';
+    char tag = (char)('A' + (int)tid * 8 + iter);
+    for (int k = 0; k < 64; k++) {{
+      s.ptr[3 + k] = (char)(tag ^ (k & 7));
+    }}
+    long j = TEMEN_OP(exec, run)(s.off, 3, 64);
+    if (j < 0) {{ temen_msg_free(&pool, s); return -3; }}
+    long n = TEMEN_OP(exec, read_out)(j, s.off, 64);
+    long st = TEMEN_OP(exec, status)(j);
+    long cl = TEMEN_OP(exec, close)(j);
+    int bad = (n != 64 || st != 0 || cl != 0);
+    for (int k = 0; !bad && k < 64; k++) {{
+      if (s.ptr[k] != (char)(tag ^ (k & 7))) bad = 1;
+    }}
+    temen_msg_free(&pool, s);
+    if (bad) return -4;
+  }}
+  return 0;
+}}
+
+int main(void) {{
+  int th[4];
+  for (int i = 0; i < 4; i++) {{
+    th[i] = __vm_thread_spawn(worker, &stacks[i][0], (long)i);
+    if (th[i] < 0) return -10 - i;
+  }}
+  for (int i = 0; i < 4; i++) {{
+    long status = -1;
+    long r = __vm_thread_join(th[i], &status);
+    if (status != 0 || r != 0) return -20 - i;
+  }}
+  return {SUCCESS_CODE};
+}}
+"#
+    );
+    let c = dir.join("mt_slab.c");
+    let ll = dir.join("mt_slab.ll");
+    std::fs::write(&c, &src).expect("write mt_slab.c");
+    let ok = Command::new("clang")
+        .args(["-O2", "-emit-llvm", "-S"])
+        .arg(format!("-I{}", inc.display()))
+        .arg(&c)
+        .arg("-o")
+        .arg(&ll)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return; // clang unavailable
+    }
+    let m = translate(&ll, false);
+    for drv in DRIVERS {
+        let inst = temen_run::instantiate_with_imports(
+            m.clone(),
+            Imports::new().provide("exec", host_exec(&["cat"])),
+        )
+        .expect("instantiate mt_slab");
+        let cfg = RunConfig::default();
+        let r = match drv {
+            Some(b) => inst.run(b, &cfg),
+            None => inst.run_with_caps_parallel(&cfg, &[]),
+        }
+        .unwrap_or_else(|e| panic!("mt_slab on {drv:?}: {e}"));
+        assert_eq!(
+            r.outcome,
+            Outcome::Returned(vec![Value::I32(SUCCESS_CODE)]),
+            "4-thread temen_msg.h slab contention on {drv:?}"
+        );
+    }
+}

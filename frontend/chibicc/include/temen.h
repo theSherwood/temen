@@ -249,4 +249,15 @@ long __vm_jit_install(long code);
 // (Reclaims the table *slot*; the unit's code memory is not freed.)
 long __vm_jit_uninstall(long slot);
 
+// --- #2973 / #3570: Universal B grouped interface imports & region length discovery ----------
+//
+// `TEMEN_INTERFACE(tag, "name { op: (params) -> (results); ... }")` declares a grouped interface
+// descriptor; `TEMEN_OP(tag, op)` names its callable op functions. Identical to `temen-llvm`'s
+// convention so the same C source compiles under both clang and chibicc.
+#define TEMEN_INTERFACE(name, ops) static const char __temen_iface__##name[] = ops
+#define TEMEN_OP(iface, op) __temen_op__##iface##__##op
+
+int __vm_cap_resolve(const char *name, long len);
+long __vm_region_len(int r);
+
 #endif // __TEMEN_H
