@@ -6710,8 +6710,9 @@ fn step_carrier_once_inner<O: StepObserver>(
     };
     let mut host_steps: u32 = 0;
 
-    if world.is_frame_freezing()
-        || (world.domain.poll_flags().contains(PollFlags::FREEZE) && world.trigger_frame_freeze())
+    if (world.is_frame_freezing()
+        || (world.domain.poll_flags().contains(PollFlags::FREEZE) && world.trigger_frame_freeze()))
+        && world.in_flight_external_call(task.ctx).is_none()
     {
         if let Some(key) = task.paused_futex_key.take() {
             if world.should_spurious_wake_futex_on_freeze(key) {
