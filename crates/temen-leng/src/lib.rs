@@ -1604,8 +1604,10 @@ const LIBC_CAP_STUB_NAMES: &[&str] = &["malloc", "realloc"];
 
 /// Fail-closed stub for a grouped `(…) -> (i64)` interface import on the prebuilt guest libc unit
 /// (specifically `"fs"`, which `pg_libc`'s unused file layer imports under Universal B `#3568`):
-/// replaces every `CallImport` targeting `name` with `ConstI64(-1)` and drops the import so Nim
-/// programs linking `pg_libc` for `snprintf`/`strtod` do not pull `"fs"` into their manifest.
+/// replaces every `CallImport` targeting `name` — and every `SHARED_REGION` `CapCall` used solely
+/// by `pg_libc`'s unused `fs.msg`/`fs.map_region` layer — with `ConstI64(-1)` and drops the import
+/// so Nim programs linking `pg_libc` for `snprintf`/`strtod` do not pull `"fs"` into their manifest
+/// or dead `SharedRegion` ops into leaf-emitted images.
 fn stub_iface_import(module: &mut Module, name: &str) {
     let Some(pos) = module
         .imports
@@ -1617,9 +1619,17 @@ fn stub_iface_import(module: &mut Module, name: &str) {
     let idx = pos as u32;
     module.imports.remove(pos);
     for func in &mut module.funcs {
+        let cap_calls = &func.cap_calls;
         for inst in &mut func.insts {
             match inst {
                 temen_ir::Inst::CallImport { import, .. } if *import == idx => {
+                    *inst = temen_ir::Inst::ConstI64(-1);
+                }
+                temen_ir::Inst::CapCall { idx: cidx, .. }
+                    if cap_calls
+                        .get(*cidx as usize)
+                        .is_some_and(|c| c.type_id == temen_ir::cap_id::SHARED_REGION) =>
+                {
                     *inst = temen_ir::Inst::ConstI64(-1);
                 }
                 temen_ir::Inst::CallImport { import, .. }

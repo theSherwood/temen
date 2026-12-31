@@ -3333,6 +3333,10 @@ impl DomainWorld {
     }
 
     pub(crate) fn capture_powerbox_summary(&self) -> PowerboxSummary {
+        self.capture_powerbox_summary_inner(true)
+    }
+
+    pub(crate) fn capture_powerbox_summary_inner(&self, retain_regions: bool) -> PowerboxSummary {
         let pb = self.powerbox.lock_read();
         let slot_generations = pb.caps.generations();
         let mut live_slots = Vec::new();
@@ -3407,26 +3411,30 @@ impl DomainWorld {
                     ));
                 }
                 CapKind::SharedRegion { region: reg, .. } => {
-                    shared_regions.push((slot_u32, gen, Arc::clone(reg)));
-                    slots.push((
-                        slot_u32,
-                        gen,
-                        PowerboxSlotKind::SharedRegion(Arc::clone(reg)),
-                    ));
+                    if retain_regions {
+                        shared_regions.push((slot_u32, gen, Arc::clone(reg)));
+                        slots.push((
+                            slot_u32,
+                            gen,
+                            PowerboxSlotKind::SharedRegion(Arc::clone(reg)),
+                        ));
+                    }
                 }
                 CapKind::RegionPost {
                     region, off, badge, ..
                 } => {
-                    region_posts.push((slot_u32, gen, Arc::clone(region), *off, *badge));
-                    slots.push((
-                        slot_u32,
-                        gen,
-                        PowerboxSlotKind::RegionPost {
-                            region: Arc::clone(region),
-                            off: *off,
-                            badge: *badge,
-                        },
-                    ));
+                    if retain_regions {
+                        region_posts.push((slot_u32, gen, Arc::clone(region), *off, *badge));
+                        slots.push((
+                            slot_u32,
+                            gen,
+                            PowerboxSlotKind::RegionPost {
+                                region: Arc::clone(region),
+                                off: *off,
+                                badge: *badge,
+                            },
+                        ));
+                    }
                 }
                 CapKind::Code(crate::powerbox::CodeCap::JitUnit {
                     table_idx,
@@ -3466,12 +3474,15 @@ impl DomainWorld {
                 _ => {}
             }
         }
-        let end_post = self
-            .end_post
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|(r, off, badge, _)| (Arc::clone(r), *off, *badge));
+        let end_post = if retain_regions {
+            self.end_post
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(r, off, badge, _)| (Arc::clone(r), *off, *badge))
+        } else {
+            None
+        };
         PowerboxSummary {
             slot_generations,
             live_slots,
@@ -16200,7 +16211,10 @@ impl DomainSession {
             vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
             result_types: self.world.active_result_types(),
             jit_tables: self.world.capture_jit_tables(),
-            powerbox: Box::new(self.world.capture_powerbox_summary()),
+            powerbox: Box::new(
+                self.world
+                    .capture_powerbox_summary_inner(self.closed.load(Ordering::Acquire)),
+            ),
             domain_tree: self.world.runtime.domain_tree_report().map(Box::new),
         }
     }
@@ -17296,6 +17310,12 @@ impl CoopPump {
     pub fn active_region(&self) -> Option<Arc<temen_mem::Region>> {
         let img = self.active_world().image();
         img.bytecode_mem.as_ref().map(|m| Arc::clone(m.region()))
+    }
+
+    /// Active (paused or root) domain's `GuestMem` window, for host harnesses inspecting backed
+    /// `SharedRegion` runs.
+    pub fn active_guest_mem(&self) -> Option<Arc<dyn GuestMem>> {
+        self.active_world().guest_mem_arc()
     }
 
     /// Mapped virtual high-water byte length of the root domain's linear memory (`#3446`).

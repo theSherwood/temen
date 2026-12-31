@@ -10507,6 +10507,38 @@ pub extern "C" fn temen_coop_tierup_win_len() -> usize {
     })
 }
 
+/// Native-only helper for `tests/coop_tierup_driver.rs`: read all aliased `SharedRegion` runs
+/// currently mapped in the active cooperative window so `wasmi`'s linear-memory mirror can service
+/// Universal B `fs.msg` accesses on 64-bit hosts where `SharedRegion` pointers exceed 32 bits.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn coop_backed_runs_snapshot() -> Vec<(u64, bool, Vec<u8>)> {
+    let Some(s) = (unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }) else {
+        return Vec::new();
+    };
+    let Some(mem) = s.run.active_guest_mem() else {
+        return Vec::new();
+    };
+    mem.backed_runs()
+        .into_iter()
+        .filter_map(|r| {
+            mem.read_vec(r.win_start, r.len)
+                .ok()
+                .map(|bytes| (r.win_start, r.writable, bytes))
+        })
+        .collect()
+}
+
+/// Native-only companion to [`coop_backed_runs_snapshot`]: write mirrored `wasmi` bytes back into
+/// a writable aliased `SharedRegion` run before bouncing or delivering a tier-up.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn coop_write_backed_run(win_start: u64, bytes: &[u8]) {
+    if let Some(s) = unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() } {
+        if let Some(mem) = s.run.active_guest_mem() {
+            let _ = mem.write_bytes(win_start, bytes);
+        }
+    }
+}
+
 /// The guest's top-level result once [`COOP_RUN_DONE`] is reached.
 #[no_mangle]
 pub extern "C" fn temen_coop_value() -> i64 {

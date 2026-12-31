@@ -275,6 +275,7 @@ struct Mirror {
     trap: i32,
     mem: Option<Memory>,
     len: usize,
+    backed: Vec<(u64, usize, bool)>,
     mapped: Option<wasmi::Global>,
     pagestate: Option<wasmi::Global>,
 }
@@ -295,6 +296,43 @@ fn relocate_ptes_for_wasmi(raw: &[u8], win_base: u32) -> Vec<u8> {
     out
 }
 
+/// Mirror `live` window bytes at [`WIN_BASE`] and overlay backed `SharedRegion` runs at
+/// `WIN_BASE + off`, returning `(mirror_span, backed_meta)`.
+fn sync_backed_in(
+    mut store: impl AsContextMut,
+    mem: Memory,
+    live: &[u8],
+) -> (usize, Vec<(u64, usize, bool)>) {
+    let backed = temen_browser::coop_backed_runs_snapshot();
+    let max_backed_end = backed
+        .iter()
+        .map(|(off, _, bytes)| *off as usize + bytes.len())
+        .max()
+        .unwrap_or(0);
+    let mirror_span = live.len().max(max_backed_end);
+    ensure_mirror(&mut store, mem, WIN_BASE as usize + mirror_span);
+    mem.write(&mut store, WIN_BASE as usize, live).unwrap();
+    let mut meta = Vec::with_capacity(backed.len());
+    for (off, writable, bytes) in backed {
+        mem.write(&mut store, WIN_BASE as usize + off as usize, &bytes)
+            .unwrap();
+        meta.push((off, bytes.len(), writable));
+    }
+    (mirror_span, meta)
+}
+
+/// Write back writable backed `SharedRegion` runs from `mem` into the active `GuestMem`.
+fn sync_backed_out(store: impl wasmi::AsContext, mem: Memory, backed: &[(u64, usize, bool)]) {
+    for &(off, blen, writable) in backed {
+        if writable {
+            let mut rbuf = vec![0u8; blen];
+            mem.read(&store, WIN_BASE as usize + off as usize, &mut rbuf)
+                .unwrap();
+            temen_browser::coop_write_backed_run(off, &rbuf);
+        }
+    }
+}
+
 /// Mirror the pending window's first `mapped` bytes in at [`WIN_BASE`] — no emitted access reaches
 /// past them, and a detached child's span is its whole native reservation — and sync `"mapped"` to
 /// them, and on a paged event the SoftMMU PTE table just after them to `"pagestate"`.
@@ -303,12 +341,13 @@ fn mirror_in(mut store: impl AsContextMut<Data = Mirror>, mapped: i64) {
     let len = temen_coop_tierup_win_len().min(mapped as usize);
     // SAFETY: the paused task is parked inside the event; its window is exclusively ours.
     let live = unsafe { std::slice::from_raw_parts(temen_coop_tierup_win_ptr(), len) };
+    let (mirror_span, backed_meta) = sync_backed_in(&mut store, mem, live);
     let paged = temen_coop_paged() != 0;
     let plen = if paged { temen_coop_pagestate_len() } else { 0 };
-    let base = (WIN_BASE as usize + len).next_multiple_of(4);
+    let base = (WIN_BASE as usize + mirror_span).next_multiple_of(4);
     ensure_mirror(&mut store, mem, base + plen);
-    mem.write(&mut store, WIN_BASE as usize, live).unwrap();
     store.as_context_mut().data_mut().len = len;
+    store.as_context_mut().data_mut().backed = backed_meta;
     let global = store.as_context().data().mapped.expect("mapped set");
     global.set(&mut store, Val::I64(mapped)).unwrap();
     if paged {
@@ -330,10 +369,11 @@ fn mirror_in(mut store: impl AsContextMut<Data = Mirror>, mapped: i64) {
 
 /// Copy the mirror back into the pending window.
 fn mirror_out(store: impl wasmi::AsContext<Data = Mirror>) {
-    let (mem, len) = (
-        store.as_context().data().mem.unwrap(),
-        store.as_context().data().len,
-    );
+    let (mem, len, backed) = {
+        let ctx = store.as_context();
+        let d = ctx.data();
+        (d.mem.unwrap(), d.len, d.backed.clone())
+    };
     let mut tls_bytes = [0u8; 8];
     mem.read(
         &store,
@@ -347,6 +387,7 @@ fn mirror_out(store: impl wasmi::AsContext<Data = Mirror>) {
     // SAFETY: as in `mirror_in`.
     unsafe { std::slice::from_raw_parts_mut(temen_coop_tierup_win_ptr() as *mut u8, len) }
         .copy_from_slice(&buf);
+    sync_backed_out(&store, mem, &backed);
 }
 
 /// `env.call_interp` for [`service_coop_on_wasmi`], as the JS driver serves it: the emitted frames'
@@ -1022,6 +1063,8 @@ struct DriverData {
     /// #1822: the code the running emitted frames last passed to `env.trap`, handed to the trap
     /// deliver as the JS driver's `lastTrap` is (reset at each event's entry, in `prime`).
     last_trap: i32,
+    /// Native 64-bit `wasmi` mirror metadata for aliased `SharedRegion` runs (`(win_off, len, writable)`).
+    backed: Vec<(u64, usize, bool)>,
 }
 
 /// #1954: the host error a parked leaf call unwinds wasmi with — resumable, as JSPI suspends the
@@ -1081,6 +1124,8 @@ fn call_interp_host(
     mem.read(&c, WIN_BASE as usize, &mut w).unwrap();
     // SAFETY: the paused task is parked on the pending event; the window is exclusive.
     unsafe { std::slice::from_raw_parts_mut(win_ptr, win_len) }.copy_from_slice(&w);
+    let backed_prev = c.data().backed.clone();
+    sync_backed_out(&c, mem, &backed_prev);
     let mut slots = [0u8; 512];
     mem.read(&c, args_ptr as usize, &mut slots).unwrap();
     // #1627: the browser shares memory with the run's spill buffer; here the emitted frames pushed
@@ -1121,9 +1166,9 @@ fn call_interp_host(
     // the engine's backing — re-read BOTH base and length, and widen the mirror to match before
     // copying back.
     let (win_ptr, win_len) = live_win();
-    ensure_mirror(&mut c, mem, WIN_BASE as usize + win_len);
     let live = unsafe { std::slice::from_raw_parts(win_ptr, win_len) };
-    mem.write(&mut c, WIN_BASE as usize, live).unwrap();
+    let (mirror_span, backed_meta) = sync_backed_in(&mut c, mem, live);
+    c.data_mut().backed = backed_meta;
     mem.write(&mut c, args_ptr as usize, &slots).unwrap();
     mem.write(
         &mut c,
@@ -1155,7 +1200,7 @@ fn call_interp_host(
         // SAFETY: pending-event SoftMMU PTE table, stable until the deliver.
         let raw = unsafe { std::slice::from_raw_parts(temen_coop_pagestate_ptr(), plen) };
         let table = relocate_ptes_for_wasmi(raw, WIN_BASE);
-        let table_base = (WIN_BASE as usize + win_len).next_multiple_of(4);
+        let table_base = (WIN_BASE as usize + mirror_span).next_multiple_of(4);
         ensure_mirror(&mut c, mem, table_base + plen);
         mem.write(&mut c, table_base, &table).unwrap();
         for g in c.data().pagestate_globals.clone() {
@@ -1362,12 +1407,10 @@ impl CoopB2Driver {
         // #1312: read the window's base and length per event — a previous event's `vm_map` may have
         // grown (and relocated) it — and widen the mirror to whatever it is now.
         let (win_ptr, win_len) = live_win();
-        ensure_mirror(&mut self.store, self.memory, WIN_BASE as usize + win_len);
         // SAFETY: the paused task is parked on the pending event; the window is exclusive.
         let live = unsafe { std::slice::from_raw_parts(win_ptr, win_len) };
-        self.memory
-            .write(&mut self.store, WIN_BASE as usize, live)
-            .unwrap();
+        let (mirror_span, backed_meta) = sync_backed_in(&mut self.store, self.memory, live);
+        self.store.data_mut().backed = backed_meta;
         self.memory
             .write(&mut self.store, ENV_PTR as usize, &i64::MAX.to_le_bytes())
             .unwrap();
@@ -1400,7 +1443,7 @@ impl CoopB2Driver {
             // SAFETY: pending-event SoftMMU PTE table, stable until the deliver.
             let raw = unsafe { std::slice::from_raw_parts(temen_coop_pagestate_ptr(), plen) };
             let table = relocate_ptes_for_wasmi(raw, WIN_BASE);
-            let table_base = (WIN_BASE as usize + win_len).next_multiple_of(4);
+            let table_base = (WIN_BASE as usize + mirror_span).next_multiple_of(4);
             ensure_mirror(&mut self.store, self.memory, table_base + plen);
             self.memory
                 .write(&mut self.store, table_base, &table)
@@ -1431,6 +1474,8 @@ impl CoopB2Driver {
             .unwrap();
         // SAFETY: see above.
         unsafe { std::slice::from_raw_parts_mut(win_ptr, win_len) }.copy_from_slice(&buf);
+        let backed = self.store.data().backed.clone();
+        sync_backed_out(&self.store, self.memory, &backed);
     }
 
     /// Service the pending TIERUP through the shared table (#880): sync window/table/globals, run the
@@ -6932,7 +6977,11 @@ fn coop_open_fs_compiles_c_with_chibicc_as_a_root_leaf() {
     );
     let (run, _) = pump(&[], None, &mut |cap, _| panic!("no cap is declared: {cap}"));
     assert_eq!((run.status, run.tierups, run.parks), (status, 1, 0));
-    assert!(run.stdout == ir, "the same IR as the interpreter's compile");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&ir),
+        "the same IR as the interpreter's compile"
+    );
 }
 
 // ---- #1414 S4-4: the reactor's frames on the emitted tier -----------------------------------------
