@@ -1556,6 +1556,16 @@ static int gen_builtin_region_unmap(Node *node) {
   return r;
 }
 
+static int gen_builtin_region_len(Node *node) {
+  Node *a = node->args;
+  if (!a || a->next)
+    error_tok(node->tok, "codegen_ir: __vm_region_len(r) expects 1 argument");
+  int rh = gen_expr(a);
+  int r = nv++;
+  cg("  v%d = call.cap 4 2 () -> (i64) v%d ()\n", r, rh);
+  return r;
+}
+
 static int gen_builtin_region_page_size(Node *node) {
   Node *a = node->args;
   if (!a || a->next)
@@ -1605,10 +1615,9 @@ static int gen_builtin_signal(Node *node) {
   return r;
 }
 
-// FORK.md §8.6 — `__vm_resolve(name_ptr, len) -> handle`: resolve a re-granted powerbox cap by name
-// (`self.resolve`), so the guest can read the raw handle a re-grant registered — a `Stream` handle
-// to place in an `__vm_exec_module` grant list, or the command-module handle to `execve` into. The i32
-// handle is sign-extended to the i64 the C wrapper returns (a negative result is "not found").
+// FORK.md §8.6 — `__vm_resolve(name_ptr, len) -> handle` (and `__vm_cap_resolve` alias matching
+// `temen-llvm`): resolve a re-granted powerbox cap by name (`self.resolve`), returning an `i32`
+// handle (widened to `i64` when declared returning `long`, or kept `i32` when returning `int`).
 static int gen_builtin_resolve(Node *node) {
   Node *a = node->args;
   if (!a || !a->next || a->next->next)
@@ -1619,9 +1628,374 @@ static int gen_builtin_resolve(Node *node) {
   l = widen_i64(l, a->next->ty);
   int r = nv++;
   cg("  v%d = self.resolve v%d v%d\n", r, p, l);
-  int w = nv++;
-  cg("  v%d = i64.extend_i32_s v%d\n", w, r);
-  return w;
+  if (is64(node->ty)) {
+    int w = nv++;
+    cg("  v%d = i64.extend_i32_s v%d\n", w, r);
+    return w;
+  }
+  return r;
+}
+
+// --- #2973: Grouped interface imports (`__temen_iface__<tag>` + `__temen_op__<tag>__<op>`) -----
+//
+// Mirrors `crates/temen-llvm/src/serve.rs` (import half) so Universal B C clients (`exec`, `fs`,
+// custom grouped interfaces) compile identically with both clang (`temen-llvm`) and `chibicc`
+// (whole-program and `--emit-object` alike):
+//   TEMEN_INTERFACE(exec, "exec { run: (i64, i64, i64) -> (i64); ... }");
+//   long TEMEN_OP(exec, run)(long off, long argv_len, long stdin_len);
+// Only interfaces with at least one op called by a live function emit `type ... interface` +
+// `import N interface "<name>" T`, so shared libc headers can declare interfaces without pulling
+// unused imports into programs that never call them.
+
+#define MAX_IFACE_PARAMS 16
+#define MAX_IFACE_RESULTS 4
+
+typedef struct {
+  char name[64];
+  char params[MAX_IFACE_PARAMS][8];
+  int nparams;
+  char results[MAX_IFACE_RESULTS][8];
+  int nresults;
+  int sig_id;
+} IrIfaceOp;
+
+typedef struct {
+  char tag[64];
+  char name[64];
+  IrIfaceOp *ops;
+  int nops;
+  int cap_ops;
+  bool used;
+  int import_idx;
+  int type_id;
+} IrIface;
+
+static IrIface *ir_ifaces = NULL;
+static int n_ir_ifaces = 0;
+static int cap_ir_ifaces = 0;
+
+static void iface_skip_ws(const char *s, int len, int *pos) {
+  while (*pos < len && (s[*pos] == ' ' || s[*pos] == '\t' || s[*pos] == '\n' || s[*pos] == '\r'))
+    (*pos)++;
+}
+
+static bool is_iface_name_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+         c == '_' || c == '.' || c == '-';
+}
+
+static bool is_iface_ident_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static bool is_iface_valtype(const char *t) {
+  return !strcmp(t, "i32") || !strcmp(t, "i64") || !strcmp(t, "f32") || !strcmp(t, "f64") ||
+         !strcmp(t, "cap");
+}
+
+static void parse_iface_tylist(const char *s, int len, int *pos, const char *sym,
+                               char out[][8], int max_n, int *out_n) {
+  iface_skip_ws(s, len, pos);
+  if (*pos >= len || s[*pos] != '(')
+    error("codegen_ir: interface descriptor `%s`: expected `(`", sym);
+  (*pos)++;
+  *out_n = 0;
+  for (;;) {
+    iface_skip_ws(s, len, pos);
+    if (*pos < len && s[*pos] == ')') {
+      (*pos)++;
+      return;
+    }
+    int start = *pos;
+    while (*pos < len && is_iface_ident_char(s[*pos]))
+      (*pos)++;
+    int n = *pos - start;
+    if (n <= 0 || n >= 8)
+      error("codegen_ir: interface descriptor `%s`: invalid type name", sym);
+    if (*out_n >= max_n)
+      error("codegen_ir: interface descriptor `%s`: too many types in op signature", sym);
+    memcpy(out[*out_n], s + start, n);
+    out[*out_n][n] = '\0';
+    if (!is_iface_valtype(out[*out_n]))
+      error("codegen_ir: interface descriptor `%s`: unknown type `%s`", sym, out[*out_n]);
+    (*out_n)++;
+    iface_skip_ws(s, len, pos);
+    if (*pos < len && s[*pos] == ',') {
+      (*pos)++;
+      continue;
+    }
+    if (*pos < len && s[*pos] == ')') {
+      (*pos)++;
+      return;
+    }
+    error("codegen_ir: interface descriptor `%s`: expected `,` or `)`", sym);
+  }
+}
+
+static void parse_iface_descriptor(const char *sym, const char *tag, const char *src, int raw_len) {
+  int len = 0;
+  while (len < raw_len && src[len] != '\0')
+    len++;
+  int pos = 0;
+  iface_skip_ws(src, len, &pos);
+  int nstart = pos;
+  while (pos < len && is_iface_name_char(src[pos]))
+    pos++;
+  int nlen = pos - nstart;
+  if (nlen <= 0 || nlen >= 64)
+    error("codegen_ir: interface descriptor `%s`: invalid interface name", sym);
+  int taglen = (int)strlen(tag);
+  if (taglen <= 0 || taglen >= 64)
+    error("codegen_ir: interface descriptor `%s`: invalid tag", sym);
+
+  char name[64];
+  memcpy(name, src + nstart, nlen);
+  name[nlen] = '\0';
+
+  for (int i = 0; i < n_ir_ifaces; i++) {
+    if (!strcmp(ir_ifaces[i].tag, tag))
+      return; // identical header descriptor included once per tag
+    if (!strcmp(ir_ifaces[i].name, name))
+      error("codegen_ir: interface `%s` has two descriptors", name);
+  }
+
+  iface_skip_ws(src, len, &pos);
+  if (pos >= len || src[pos] != '{')
+    error("codegen_ir: interface descriptor `%s`: expected `{`", sym);
+  pos++;
+
+  if (n_ir_ifaces == cap_ir_ifaces) {
+    cap_ir_ifaces = cap_ir_ifaces ? cap_ir_ifaces * 2 : 8;
+    ir_ifaces = realloc(ir_ifaces, cap_ir_ifaces * sizeof(IrIface));
+  }
+  IrIface *iface = &ir_ifaces[n_ir_ifaces++];
+  memset(iface, 0, sizeof(*iface));
+  memcpy(iface->tag, tag, taglen + 1);
+  memcpy(iface->name, name, nlen + 1);
+  iface->import_idx = -1;
+  iface->type_id = -1;
+
+  for (;;) {
+    iface_skip_ws(src, len, &pos);
+    while (pos < len && (src[pos] == ';' || src[pos] == ',')) {
+      pos++;
+      iface_skip_ws(src, len, &pos);
+    }
+    if (pos < len && src[pos] == '}') {
+      pos++;
+      break;
+    }
+    int ostart = pos;
+    while (pos < len && is_iface_ident_char(src[pos]))
+      pos++;
+    int olen = pos - ostart;
+    if (olen <= 0 || olen >= 64)
+      error("codegen_ir: interface descriptor `%s`: expected op name", sym);
+    if (iface->nops == iface->cap_ops) {
+      iface->cap_ops = iface->cap_ops ? iface->cap_ops * 2 : 8;
+      iface->ops = realloc(iface->ops, iface->cap_ops * sizeof(IrIfaceOp));
+    }
+    IrIfaceOp *op = &iface->ops[iface->nops++];
+    memset(op, 0, sizeof(*op));
+    memcpy(op->name, src + ostart, olen);
+    op->name[olen] = '\0';
+    op->sig_id = -1;
+
+    iface_skip_ws(src, len, &pos);
+    if (pos >= len || src[pos] != ':')
+      error("codegen_ir: interface descriptor `%s`: expected `:` after `%s`", sym, op->name);
+    pos++;
+    parse_iface_tylist(src, len, &pos, sym, op->params, MAX_IFACE_PARAMS, &op->nparams);
+    iface_skip_ws(src, len, &pos);
+    if (pos + 1 >= len || src[pos] != '-' || src[pos + 1] != '>')
+      error("codegen_ir: interface descriptor `%s`: expected `->` in `%s`", sym, op->name);
+    pos += 2;
+    parse_iface_tylist(src, len, &pos, sym, op->results, MAX_IFACE_RESULTS, &op->nresults);
+  }
+  iface_skip_ws(src, len, &pos);
+  if (pos != len)
+    error("codegen_ir: interface descriptor `%s`: trailing tokens", sym);
+}
+
+static void collect_iface_descriptors(Obj *prog) {
+  n_ir_ifaces = 0;
+  for (Obj *g = prog; g; g = g->next) {
+    if (g->is_function || !g->is_definition || !g->init_data || !g->name)
+      continue;
+    if (strncmp(g->name, "__temen_iface__", 15) != 0)
+      continue;
+    parse_iface_descriptor(g->name, g->name + 15, g->init_data, g->ty->size);
+  }
+}
+
+static bool lookup_iface_op(const char *fname, IrIface **out_iface, IrIfaceOp **out_op) {
+  if (!fname || strncmp(fname, "__temen_op__", 12) != 0)
+    return false;
+  const char *rest = fname + 12;
+  for (int i = 0; i < n_ir_ifaces; i++) {
+    int tlen = (int)strlen(ir_ifaces[i].tag);
+    if (strncmp(rest, ir_ifaces[i].tag, tlen) == 0 && rest[tlen] == '_' && rest[tlen + 1] == '_') {
+      const char *opname = rest + tlen + 2;
+      for (int k = 0; k < ir_ifaces[i].nops; k++) {
+        if (!strcmp(ir_ifaces[i].ops[k].name, opname)) {
+          *out_iface = &ir_ifaces[i];
+          *out_op = &ir_ifaces[i].ops[k];
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+static void scan_iface_uses_node(Node *n) {
+  if (!n)
+    return;
+  if (n->kind == ND_FUNCALL && n->lhs && n->lhs->kind == ND_VAR && n->lhs->var &&
+      n->lhs->var->is_function && !n->lhs->var->is_definition && n->lhs->var->name &&
+      !strncmp(n->lhs->var->name, "__temen_op__", 12)) {
+    IrIface *iface = NULL;
+    IrIfaceOp *op = NULL;
+    if (!lookup_iface_op(n->lhs->var->name, &iface, &op))
+      error_tok(n->tok, "codegen_ir: `%s` names no op of any interface descriptor",
+                n->lhs->var->name);
+    iface->used = true;
+  }
+  scan_iface_uses_node(n->lhs);
+  scan_iface_uses_node(n->rhs);
+  scan_iface_uses_node(n->cond);
+  scan_iface_uses_node(n->then);
+  scan_iface_uses_node(n->els);
+  scan_iface_uses_node(n->init);
+  scan_iface_uses_node(n->inc);
+  for (Node *b = n->body; b; b = b->next)
+    scan_iface_uses_node(b);
+  for (Node *a = n->args; a; a = a->next)
+    scan_iface_uses_node(a);
+}
+
+static bool iface_op_sig_eq(IrIfaceOp *a, IrIfaceOp *b) {
+  if (a->nparams != b->nparams || a->nresults != b->nresults)
+    return false;
+  for (int i = 0; i < a->nparams; i++)
+    if (strcmp(a->params[i], b->params[i]) != 0)
+      return false;
+  for (int i = 0; i < a->nresults; i++)
+    if (strcmp(a->results[i], b->results[i]) != 0)
+      return false;
+  return true;
+}
+
+static void emit_iface_imports(void) {
+  int next_tid = 0;
+  int next_imp = 0;
+  IrIfaceOp **emitted_sigs = NULL;
+  int n_sigs = 0;
+  int cap_sigs = 0;
+
+  for (int i = 0; i < n_ir_ifaces; i++) {
+    IrIface *iface = &ir_ifaces[i];
+    if (!iface->used)
+      continue;
+    for (int k = 0; k < iface->nops; k++) {
+      IrIfaceOp *op = &iface->ops[k];
+      int found = -1;
+      for (int s = 0; s < n_sigs; s++) {
+        if (iface_op_sig_eq(emitted_sigs[s], op)) {
+          found = emitted_sigs[s]->sig_id;
+          break;
+        }
+      }
+      if (found >= 0) {
+        op->sig_id = found;
+        continue;
+      }
+      op->sig_id = next_tid++;
+      if (n_sigs == cap_sigs) {
+        cap_sigs = cap_sigs ? cap_sigs * 2 : 16;
+        emitted_sigs = realloc(emitted_sigs, cap_sigs * sizeof(IrIfaceOp *));
+      }
+      emitted_sigs[n_sigs++] = op;
+      cg("type %d func (", op->sig_id);
+      for (int p = 0; p < op->nparams; p++) {
+        if (p > 0)
+          cg(", ");
+        cg("%s", op->params[p]);
+      }
+      cg(") -> (");
+      for (int r = 0; r < op->nresults; r++) {
+        if (r > 0)
+          cg(", ");
+        cg("%s", op->results[r]);
+      }
+      cg(")\n");
+    }
+    iface->type_id = next_tid++;
+    cg("type %d interface { ", iface->type_id);
+    for (int k = 0; k < iface->nops; k++) {
+      if (k > 0)
+        cg(", ");
+      cg("%s: %d", iface->ops[k].name, iface->ops[k].sig_id);
+    }
+    cg(" }\n");
+    iface->import_idx = next_imp++;
+    cg("import %d interface \"%s\" %d\n", iface->import_idx, iface->name, iface->type_id);
+  }
+  if (next_imp > 0)
+    cg("\n");
+  free(emitted_sigs);
+}
+
+static int gen_builtin_iface_op(Node *node, IrIface *iface, IrIfaceOp *op) {
+  int argc = 0;
+  for (Node *p = node->args; p; p = p->next)
+    argc++;
+  if (argc != op->nparams)
+    error_tok(node->tok, "codegen_ir: interface op `%s.%s` expects %d arguments, got %d",
+              iface->name, op->name, op->nparams, argc);
+  if (op->nresults > 1)
+    error_tok(node->tok, "codegen_ir: multi-result interface op `%s.%s` is not supported yet",
+              iface->name, op->name);
+  int argv[MAX_IFACE_PARAMS];
+  int idx = 0;
+  for (Node *p = node->args; p; p = p->next, idx++) {
+    int v = gen_expr(p);
+    const char *want = op->params[idx];
+    if (!strcmp(want, "i64")) {
+      v = widen_i64(v, p->ty);
+    } else if (!strcmp(want, "i32") || !strcmp(want, "cap")) {
+      if (is64(p->ty)) {
+        int w = nv++;
+        cg("  v%d = i32.wrap_i64 v%d\n", w, v);
+        v = w;
+      }
+    }
+    argv[idx] = v;
+  }
+  if (op->nresults == 0) {
+    cg("  call.import %d.%s (", iface->import_idx, op->name);
+    for (int i = 0; i < op->nparams; i++)
+      cg("%sv%d", i ? ", " : "", argv[i]);
+    cg(")\n");
+    return 0;
+  }
+  int r = nv++;
+  cg("  v%d = call.import %d.%s (", r, iface->import_idx, op->name);
+  for (int i = 0; i < op->nparams; i++)
+    cg("%sv%d", i ? ", " : "", argv[i]);
+  cg(")\n");
+  const char *rty = op->results[0];
+  if ((!strcmp(rty, "i32") || !strcmp(rty, "cap")) && is64(node->ty)) {
+    int w = nv++;
+    cg("  v%d = i64.extend_i32_s v%d\n", w, r);
+    return w;
+  }
+  if (!strcmp(rty, "i64") && node->ty->kind != TY_VOID && !is64(node->ty) && !is_flt(node->ty)) {
+    int w = nv++;
+    cg("  v%d = i32.wrap_i64 v%d\n", w, r);
+    return w;
+  }
+  return r;
 }
 
 // FORK.md §8.6 — `__vm_exec_module(mod, grants_ptr, grants_n, entry, size_log2)`: **true cross-module
@@ -2295,6 +2669,8 @@ static int gen_expr(Node *node) {
           return gen_builtin_region_map_any(node);
         if (!strcmp(fname, "__vm_region_unmap"))
           return gen_builtin_region_unmap(node);
+        if (!strcmp(fname, "__vm_region_len"))
+          return gen_builtin_region_len(node);
         if (!strcmp(fname, "__vm_region_page_size"))
           return gen_builtin_region_page_size(node);
         if (!strcmp(fname, "__vm_region_close"))
@@ -2311,7 +2687,7 @@ static int gen_expr(Node *node) {
           return gen_builtin_stream_raw(node, "stream_read");
         if (!strcmp(fname, "__vm_stream_write_err"))
           return gen_builtin_stream_raw(node, "stderr");
-        if (!strcmp(fname, "__vm_resolve"))
+        if (!strcmp(fname, "__vm_resolve") || !strcmp(fname, "__vm_cap_resolve"))
           return gen_builtin_resolve(node);
         if (!strcmp(fname, "__vm_exec_module"))
           return gen_builtin_exec_module(node);
@@ -2434,6 +2810,15 @@ static int gen_expr(Node *node) {
         // a capability and dispatches with every argument shifted by one. `temen_cap` is how object
         // -mode C says "this extern is a capability", making the `<temen.h>` §7 late-binding pattern
         // work in both modes instead of only whole-program.
+        // #2973: Universal B grouped interface op call (`__temen_op__<tag>__<op>`). Works in
+        // both whole-program and `--emit-object` mode without requiring `TEMEN_CAP`.
+        if (!node->lhs->var->is_definition && !strncmp(fname, "__temen_op__", 12)) {
+          IrIface *iface = NULL;
+          IrIfaceOp *iop = NULL;
+          if (!lookup_iface_op(fname, &iface, &iop))
+            error_tok(node->tok, "codegen_ir: `%s` names no op of any interface descriptor", fname);
+          return gen_builtin_iface_op(node, iface, iop);
+        }
         if (!node->lhs->var->is_definition &&
             (!opt_emit_object || node->lhs->var->is_temen_cap))
           return gen_builtin_import(node);
@@ -4189,6 +4574,13 @@ void codegen_ir(Obj *prog, FILE *out) {
 
   // Global initializers become module-level `data` segments (§3a), placed by the runtime.
   emit_data_segments(prog);
+
+  // #2973: Collect grouped interface descriptors (`__temen_iface__<tag>`), mark those actually
+  // referenced by live functions, and emit `type ... interface` + `import N interface` decls.
+  collect_iface_descriptors(prog);
+  for (int i = 0; i < nfuncs; i++)
+    scan_iface_uses_node(funcs[i]->body);
+  emit_iface_imports();
 
   if (has_main)
     emit_start(funcs[0], scan_prog_caps(prog));

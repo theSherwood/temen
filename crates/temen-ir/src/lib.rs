@@ -5968,6 +5968,7 @@ pub mod dominance;
 pub mod frame_layout;
 pub mod handles;
 pub mod immediates;
+pub mod msg_slab;
 pub mod par;
 pub mod seams;
 pub use dominance::{Captured, Moves};
