@@ -51,6 +51,27 @@ export const tierupJitRes = (ret, tc) => tc === 0 ? BigInt(ret >>> 0)
   : tc === 1 ? BigInt(ret)
   : (f64buf.setBigInt64(0, 0n, true), tc === 2 ? f64buf.setFloat32(0, ret, true) : f64buf.setFloat64(0, ret, true), f64buf.getBigInt64(0, true));
 
+// Shared Stage 4 compile-once PIC instance/table wiring helpers used by both the cooperative driver
+// and Executor 2's Worker (`worker.js`, #3557, `INVARIANTS.md` #15).
+export const picKeyHex = (bytes, ptr, len) =>
+  `pic:${Array.from(bytes.subarray(ptr, ptr + len), (b) => b.toString(16).padStart(2, '0')).join('')}`;
+export const wirePicInstance = (inst, gotPtr, fbase, nfuncs, table, tier) => {
+  inst.got.value = gotPtr;
+  tier.register(inst);
+  for (let fi = 0; fi < nfuncs; fi++) {
+    const fn = inst['f' + fi];
+    if (fn !== undefined) table.set(fbase + fi, fn);
+  }
+};
+export const wirePicShims = (sinst, table, tier) => {
+  tier.register(sinst);
+  for (const [name, fn] of Object.entries(sinst)) {
+    if (name.startsWith('t') && typeof fn === 'function') {
+      table.set(Number(name.slice(1)), fn);
+    }
+  }
+};
+
 // The **cooperative tier-up driver** (#926 slice 2; since #1026 the ONE fallback tier when the
 // whole-program emit declines): the single-thread, no-Worker host loop for an InterpDriven guest —
 // single-vCPU or genuinely threaded alike. It wraps the `temen_coop_*` cdylib (`CoopRun`), whose
@@ -1156,7 +1177,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         if (wlen === 0) continue;
         const kn = ex.temen_coop_program_pic_lib_key(m, lib);
         const kp = Number(ex.temen_coop_program_key_ptr());
-        const key = `pic:${Array.from(u8().subarray(kp, kp + kn), (b) => b.toString(16).padStart(2, '0')).join('')}`;
+        const key = picKeyHex(u8(), kp, kn);
         let mod = cacheGet(key);
         if (mod === undefined) {
           const wptr = Number(ex.temen_coop_program_pic_lib_wasm_ptr(m, lib));
@@ -1167,26 +1188,21 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
           jitCacheStats.hits++;
         }
         const inst = (await WebAssembly.instantiate(mod, picImports)).exports;
-        inst.got.value = Number(ex.temen_coop_program_pic_lib_got_ptr(m, lib));
-        tier.register(inst);
-        const fbase = ex.temen_coop_program_pic_lib_fbase(m, lib);
-        const nfuncs = ex.temen_coop_program_pic_lib_nfuncs(m, lib);
-        for (let fi = 0; fi < nfuncs; fi++) {
-          const fn = inst['f' + fi];
-          if (fn !== undefined) table.set(fbase + fi, fn);
-        }
+        wirePicInstance(
+          inst,
+          Number(ex.temen_coop_program_pic_lib_got_ptr(m, lib)),
+          ex.temen_coop_program_pic_lib_fbase(m, lib),
+          ex.temen_coop_program_pic_lib_nfuncs(m, lib),
+          table,
+          tier,
+        );
       }
       const slen = ex.temen_coop_program_pic_shims_len(m);
       if (slen > 0) {
         const sptr = Number(ex.temen_coop_program_pic_shims_ptr(m));
         const smod = await WebAssembly.compile(u8().slice(sptr, sptr + slen));
         const sinst = (await WebAssembly.instantiate(smod, picImports)).exports;
-        tier.register(sinst);
-        for (const [name, fn] of Object.entries(sinst)) {
-          if (name.startsWith('t') && typeof fn === 'function') {
-            table.set(Number(name.slice(1)), fn);
-          }
-        }
+        wirePicShims(sinst, table, tier);
       }
       p = { picTable: table };
       d.programs.set(m, p);

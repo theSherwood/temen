@@ -11,8 +11,9 @@ use temen_ir::ValType;
 use temen_kernel::{CarrierId, ContextId, FuelCell, Trap, WaitIndex};
 
 use crate::driver::{
-    finish_parallel_root, prepare_parallel_root, prepare_parallel_root_over_world,
-    run_parallel_bounce, run_parallel_root, DomainWorld, PreparedParallelRoot, RunOutput,
+    finish_parallel_root, prepare_parallel_root, prepare_parallel_root_linked,
+    prepare_parallel_root_over_world, run_parallel_bounce, run_parallel_root, DomainWorld,
+    PreparedParallelRoot, RunOutput,
 };
 use crate::powerbox::Runtime;
 use crate::std_caps::DeclaredCapHub;
@@ -630,6 +631,35 @@ impl ParallelRun {
         let declared_caps = cfg.declared_caps.clone();
         let signal = pump.then(PumpSignal::new);
         let prepared = prepare_parallel_root(engine, entry_func, args, cfg, signal.clone())?;
+        Self::from_prepared(prepared, door, declared_caps, signal, pump)
+    }
+
+    /// Prepare (and, when `pump == true`, launch) a parallel run over a Stage 4 compile-once PIC
+    /// [`crate::LinkedProgram`] (`#3557`), sharing [`Self::from_prepared`] (Invariant 15).
+    pub fn new_linked(
+        prog: &crate::pic_link::LinkedProgram,
+        args: &[i64],
+        mut cfg: RunConfig,
+        pump: bool,
+    ) -> Result<Self, Trap> {
+        cfg.mode = crate::RunMode::Parallel;
+        if pump {
+            cfg.external_wake = true;
+        }
+        let door = cfg.run_door.clone();
+        let declared_caps = cfg.declared_caps.clone();
+        let signal = pump.then(PumpSignal::new);
+        let prepared = prepare_parallel_root_linked(prog, args, cfg, signal.clone())?;
+        Self::from_prepared(prepared, door, declared_caps, signal, pump)
+    }
+
+    fn from_prepared(
+        prepared: PreparedParallelRoot,
+        door: Option<Arc<RunDoor>>,
+        declared_caps: Option<Arc<DeclaredCapHub>>,
+        signal: Option<Arc<PumpSignal>>,
+        pump: bool,
+    ) -> Result<Self, Trap> {
         let runtime = Arc::clone(&prepared.world.runtime);
         let root_world = Arc::clone(&prepared.world);
 
@@ -704,6 +734,7 @@ impl ParallelRun {
         let signal = PumpSignal::new();
         let prepared = prepare_parallel_root_over_world(
             Arc::clone(&world),
+            None,
             entry_func,
             args,
             persistent_root,

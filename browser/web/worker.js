@@ -7,7 +7,7 @@
 
 import { adoptMemory, foreignMemory, foreignMeta, headerOf, registerForeign, releaseAllForeign, releaseForeign } from './foreign-mem.js';
 import { instantiateEngine } from './engine-imports.js';
-import { emittedTier, jsCapServicer, tierupJitArg, tierupJitRes, windowTier } from './coop-driver.js';
+import { emittedTier, jsCapServicer, picKeyHex, tierupJitArg, tierupJitRes, windowTier, wirePicInstance, wirePicShims } from './coop-driver.js';
 const STACK = 1 << 20; // per-Worker stack
 const roundUp = (n, a) => (a > 1 ? Math.ceil(n / a) * a : n);
 
@@ -34,12 +34,30 @@ const compileCached = (bytes) => {
   if (compiledMods.length > 4) compiledMods.pop();
   return mod;
 };
+// Content-addressed compile-once cache of Stage 4 PIC library WebAssembly.Modules on this Worker
+// (`#3557`), keyed by `EmitKey` hex so warm Workers compile each `.temeno` once across domains and
+// across runs.
+const picModCache = new Map();
+const PIC_MOD_CACHE_MAX = 64;
+const compilePicCached = (key, readBytes) => {
+  let mod = picModCache.get(key);
+  if (mod === undefined) {
+    mod = new WebAssembly.Module(readBytes());
+    if (picModCache.size >= PIC_MOD_CACHE_MAX) {
+      picModCache.delete(picModCache.keys().next().value);
+    }
+    picModCache.set(key, mod);
+  }
+  return mod;
+};
 
 // Per-task mutable state, set before each `task` runs and cleared in `finally`.
 let taskStream = false, taskTierupCell = 0, taskX2Mem = null, taskX2MemId = -1, taskLocalCap = null;
 const X2_SLICE = 1n << 20n;
 let x2Tier = null, x2LeafTier = null, x2Over = 0, x2Win = 0, x2Slices = 0;
 const x2Leaves = new Map();
+const x2PicPrograms = new Map();
+const x2EngineModules = new Map();
 let x2Child = null, x2ChildModule = -1, x2ChildIsLeaf = false, x2ChildMemId = -1, x2ChildScratch = 0;
 
 // Try to atomically claim an already-warm Worker or free stack+TLS slot in `par.js`'s pool (#2444).
@@ -116,31 +134,99 @@ const x2Opts = {
   tls: () => ex.temen_x2_tls(),
   setTls: (v) => ex.temen_x2_set_tls(v),
 };
-// What a tier-up of program `module` runs over the engine's memory, and the tier it runs on: its
-// leaf image, which this Worker instantiates the first time (#1414 5c: the root's is program 0,
-// and an image a process execs or spawns has its own), or else the run's own region emit. The run
-// takes a program as a leaf before any of its tier-ups, so what a Worker finds first holds for
-// the run. An invoke (`undefined`) runs a unit, on the run's tier.
+const ensureAuxTier = () => {
+  x2LeafTier ??= emittedTier(ex, memory, {
+    ...x2Opts,
+    tableLog2: () => 0,
+    nfuncs: () => 0,
+    slotUnit: () => -1n,
+    slotFunc: () => 0,
+    slotUnitBytes: () => null,
+    shimBytes: () => null,
+  });
+  return x2LeafTier;
+};
+// What a tier-up of program `module` runs over the engine's memory, and the tier it runs on:
+// 1. A Stage 4 compile-once PIC linked program (`#3557`: per-domain shared `WebAssembly.Table`
+//    over cached compiled library `WebAssembly.Module`s + per-domain linear-memory GOTs + shims).
+// 2. A leaf image (`#1414 5c`: root or exec'd/spawned leaf program).
+// 3. A non-root monolithic child module emitted over engine linear memory (`module > 0`).
+// 4. The run's own root region emit (`X2_WASM`, or §22 unit tier when `module === undefined`).
 const x2Program = (module) => {
+  if (module !== undefined) {
+    let pic = x2PicPrograms.get(module);
+    if (pic === undefined) {
+      const picCount = ex.temen_x2_program_pic_count ? ex.temen_x2_program_pic_count(module) : 0;
+      if (picCount > 0) {
+        const tier = ensureAuxTier();
+        const tableSize = ex.temen_x2_program_pic_table_size(module);
+        const table = new WebAssembly.Table({ initial: tableSize, element: 'anyfunc' });
+        const baseImports = tier.imports();
+        const picImports = { env: { ...baseImports.env, __indirect_function_table: table } };
+        const u8 = () => new Uint8Array(memory.buffer);
+        for (let lib = 0; lib < picCount; lib++) {
+          const wlen = ex.temen_x2_program_pic_lib_wasm_len(module, lib);
+          if (wlen === 0) continue;
+          const kn = ex.temen_x2_program_pic_lib_key(module, lib);
+          const kp = Number(ex.temen_x2_program_key_ptr());
+          const key = picKeyHex(u8(), kp, kn);
+          const mod = compilePicCached(key, () => {
+            const wptr = Number(ex.temen_x2_program_pic_lib_wasm_ptr(module, lib));
+            return u8().slice(wptr, wptr + wlen);
+          });
+          const inst = new WebAssembly.Instance(mod, picImports).exports;
+          wirePicInstance(
+            inst,
+            Number(ex.temen_x2_program_pic_lib_got_ptr(module, lib)),
+            ex.temen_x2_program_pic_lib_fbase(module, lib),
+            ex.temen_x2_program_pic_lib_nfuncs(module, lib),
+            table,
+            tier,
+          );
+        }
+        const slen = ex.temen_x2_program_pic_shims_len(module);
+        if (slen > 0) {
+          const sptr = Number(ex.temen_x2_program_pic_shims_ptr(module));
+          const smod = compileCached(u8().slice(sptr, sptr + slen));
+          const sinst = new WebAssembly.Instance(smod, picImports).exports;
+          wirePicShims(sinst, table, tier);
+        }
+        pic = { picTable: table };
+      } else {
+        pic = null;
+      }
+      x2PicPrograms.set(module, pic);
+    }
+    if (pic) return [x2LeafTier, pic];
+  }
   let p = module === undefined ? null : x2Leaves.get(module);
   if (p === undefined) {
     const bytes = x2Bytes(ex.temen_x2_leaf_len(module));
     if (bytes) {
-      x2LeafTier ??= emittedTier(ex, memory, {
-        ...x2Opts,
-        tableLog2: () => 0,
-        nfuncs: () => 0,
-        slotUnit: () => -1n,
-        slotFunc: () => 0,
-        slotUnitBytes: () => null,
-        shimBytes: () => null,
-      });
-      p = new WebAssembly.Instance(compileCached(bytes), x2LeafTier.imports()).exports;
-      x2LeafTier.register(p);
+      const tier = ensureAuxTier();
+      p = new WebAssembly.Instance(compileCached(bytes), tier.imports()).exports;
+      tier.register(p);
+    } else {
+      p = null;
     }
     x2Leaves.set(module, p);
   }
   if (p) return [x2LeafTier, p];
+  if (module !== undefined && module > 0) {
+    let cm = x2EngineModules.get(module);
+    if (cm === undefined) {
+      const bytes = x2Bytes(ex.temen_x2_program_len(module));
+      if (bytes) {
+        const tier = ensureAuxTier();
+        cm = new WebAssembly.Instance(compileCached(bytes), tier.imports()).exports;
+        tier.register(cm);
+      } else {
+        cm = null;
+      }
+      x2EngineModules.set(module, cm);
+    }
+    if (cm) return [x2LeafTier, cm];
+  }
   if (x2Tier === null) {
     x2Tier = emittedTier(ex, memory, x2Opts);
     const at = Number(ex.temen_x2_wasm_ptr()), n = Number(ex.temen_x2_wasm_len());
@@ -248,11 +334,15 @@ const x2Call = (enter, out, res) => {
     return -1 - tier.trapOf(e);
   }
 };
-// A tier-up of the thread's task: `f{func}` of program `module`'s emit, its slots all i64. Over
-// the engine's memory (`mem` -1) it is a leaf image the run runs whole, or the run's own program;
-// over a child's own memory, the child's granted module. The fuel the call spent goes to `work`,
-// for the run's tier-up profile.
-const x2_tierup = (module, func, argv, argc, win, mapped, over, out, mem, work) => {
+// A tier-up of the thread's task: `f{func}` (or PIC table slot `func`) of program `module`'s emit.
+// When `types !== 0 && nparams + nresults > 0`, marshals scalar `i32`/`i64`/`f32`/`f64` slots via
+// `tierupJitArg`/`tierupJitRes` (`#3557`); otherwise all slots are `i64`. Over the engine's memory
+// (`mem` -1) it is a PIC linked program, a leaf image, a non-root child module emit, or the run's
+// own root emit; over a child's own foreign memory, the child's granted module. The fuel the call
+// spent goes to `work`, for the run's tier-up profile.
+const x2_tierup = (module, func, types, nparams, nresults, argv, argc, win, mapped, over, out, mem, work) => {
+  const hasTypes = types !== 0 && (nparams > 0 || nresults > 0);
+  const tc = hasTypes ? new Uint8Array(memory.buffer).slice(types, types + nparams + nresults) : null;
   let activeTier;
   const n = x2Call(() => {
     const [tier, base, program] =
@@ -260,9 +350,13 @@ const x2_tierup = (module, func, argv, argc, win, mapped, over, out, mem, work) 
     activeTier = tier;
     const at = argv >>> 3, view = new BigInt64Array(memory.buffer);
     const args = [];
-    for (let i = 0; i < argc; i++) args.push(view[at + i]);
-    return [tier, base, program['f' + func], args];
-  }, out, (r) => BigInt(r));
+    for (let i = 0; i < argc; i++) {
+      args.push(tc ? tierupJitArg(view[at + i], tc[i]) : view[at + i]);
+    }
+    const targetFn = program.picTable ? program.picTable.get(func) : program['f' + func];
+    if (typeof targetFn !== 'function') throw new Error(`missing tierup target ${module}:${func}`);
+    return [tier, base, targetFn, args];
+  }, out, (r, i) => (tc ? tierupJitRes(r, tc[nparams + i]) : BigInt(r)));
   if (activeTier) {
     const spent = activeTier.takeFuelSpent();
     new BigUint64Array(memory.buffer)[work >>> 3] = spent > 0n ? spent : 0n;
@@ -309,6 +403,8 @@ const cleanupTask = () => {
   x2Tier = null;
   x2LeafTier = null;
   x2Leaves.clear();
+  x2PicPrograms.clear();
+  x2EngineModules.clear();
   x2Child = null;
   x2ChildModule = -1;
   x2ChildIsLeaf = false;

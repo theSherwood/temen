@@ -94,6 +94,9 @@ struct ParIoCfg {
     /// Whether the page feeds the run's stdin as it runs (#1414 5b-2): a read of empty stdin then
     /// waits for more (`StdPowerbox::set_stdin_blocking`), until the page ends it.
     fed_later: bool,
+    /// Stage 4 compile-once PIC root program (`#3557`), linked by `temen_par_powerbox_onramp` when
+    /// the guest is an object-dialect module or imports staged PIC libraries.
+    linked: Option<std::sync::Arc<temen_runtime::LinkedProgram>>,
 }
 
 /// #2317 — Warm-session recipe for Executor 2: carries the open warm session's cached program,
@@ -505,6 +508,7 @@ pub extern "C" fn temen_par_powerbox_io() -> i32 {
         frame: Default::default(),
         caps: Vec::new(),
         fed_later: false,
+        linked: None,
     }))));
     1
 }
@@ -530,6 +534,9 @@ pub extern "C" fn temen_par_powerbox_io() -> i32 {
 /// call there and waits inside it (`web/worker.js`'s `js_cap_call`), and the page answers over the
 /// task's window (`web/par.js`).
 ///
+/// `#3557`: also supports Stage 4 compile-once PIC root executables (`.temeno` or modules importing
+/// staged PIC libraries via `temen_onramp_stage_pic_lib`) and staged linked PIC children.
+///
 /// Returns `1`, or `0` — nothing published — for undecodable bytes or cap names, or a module the
 /// on-ramp refuses ([`onramp_check`]) or whose required imports its powerbox does not grant (#2579,
 /// its notes published). Call on the main thread before the run, like [`temen_par_powerbox_io`].
@@ -551,22 +558,59 @@ pub extern "C" fn temen_par_powerbox_onramp(
     } else {
         unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }
     };
-    let (Ok(prog), Some(caps)) = (cached_program(bytes), host_cap_names(caps_ptr, caps_len)) else {
-        return 0;
-    };
-    let m = &prog.module;
-    if onramp_check(m).is_err() {
-        return 0;
-    }
-    let Some(eng) = prog.engine() else {
+    let Some(caps) = host_cap_names(caps_ptr, caps_len) else {
         return 0;
     };
     let staged = take_staged();
     let hub = temen_runtime::DeclaredCapHub::new();
-    let Ok(mut rt) = grant_onramp_caps_runtime(m, &eng, stdin, None, Some((&caps, &hub)), &staged)
-    else {
-        return 0;
+    let (mut rt, linked, uses_pic) = match (!temen_encode::is_object_wire(bytes))
+        .then(|| cached_program(bytes))
+        .transpose()
+    {
+        Ok(Some(prog)) if !module_needs_pic_lib(&prog.module, &staged.pic_libs) => {
+            let m = &prog.module;
+            if onramp_check(m).is_err() {
+                return 0;
+            }
+            let Some(eng) = prog.engine() else {
+                return 0;
+            };
+            let Ok(mut rt) =
+                grant_onramp_caps_runtime(m, &eng, stdin, None, Some((&caps, &hub)), &staged)
+            else {
+                return 0;
+            };
+            if let Some(l) = staged.memory_size_log2 {
+                let declared = m.memory.map_or(0, |mc| mc.size_log2);
+                rt.cfg.memory_size_log2 = Some(l.max(declared));
+            }
+            let uses_pic = !staged.pic_libs.is_empty() || !staged.linked_children.is_empty();
+            (rt, None, uses_pic)
+        }
+        Ok(_) | Err(_) if temen_encode::is_object_wire(bytes) || !staged.pic_libs.is_empty() => {
+            let Ok(linked) = select_and_link_pic(bytes, &staged.pic_libs, true) else {
+                return 0;
+            };
+            let Ok(mut rt) = grant_onramp_caps_runtime_target(
+                RootTarget::Linked(&linked),
+                stdin,
+                None,
+                Some((&caps, &hub)),
+                &staged,
+            ) else {
+                return 0;
+            };
+            if let Some(l) = staged.memory_size_log2 {
+                let declared = linked.memory_size_log2().unwrap_or(0);
+                rt.cfg.memory_size_log2 = Some(l.max(declared));
+            }
+            (rt, Some(std::sync::Arc::new(linked)), true)
+        }
+        _ => return 0,
     };
+    if uses_pic {
+        rt.cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
+    }
     rt.pb.set_stdin_blocking(fed_later != 0);
     let env = run_env();
     if !env.is_empty() {
@@ -583,6 +627,7 @@ pub extern "C" fn temen_par_powerbox_onramp(
         frame,
         caps,
         fed_later: fed_later != 0,
+        linked,
     }))));
     1
 }
@@ -658,6 +703,7 @@ pub extern "C" fn temen_par_powerbox_warm(
         frame,
         caps,
         fed_later: fed_later != 0,
+        linked: None,
     });
     set_par_recipe(Some(ParRecipeKind::Warm(std::sync::Arc::new(ParWarmCfg {
         prog,
@@ -953,14 +999,19 @@ pub extern "C" fn temen_par_last_panic_len() -> usize {
 //   thread. 0 when the request is posted; nonzero when this agent cannot start Workers.
 // - `x2_now_ms()`: milliseconds since the epoch, below a millisecond, on a clock every Worker reads
 //   alike (`performance.timeOrigin + performance.now()`).
-// - `x2_tierup(module, func, argv, argc, win, mapped, over, out, mem)`: run `f{func}(win, env,
-//   ...argv)` of program `module`'s emit on this Worker's emitted tier, with `"mapped"` set, and write
-//   its results at `out`. Returns how many, or `-(1 + code)` when it trapped with `code`. The emitted
-//   code's fuel checks look at the end word at `over`, and once it is set the next one ends the call
-//   ([`temen_runtime::EmittedCall::end`]). With `mem` -1 the program is the run's own
-//   ([`temen_x2_wasm_ptr`]), over the engine's memory at `win`. Otherwise `mem` is a detached child's
-//   memory, which the Worker registered, and the program a granted module ([`temen_x2_program_len`]):
-//   the window starts past the child's header and the call's context is in it (#1414 ED-2).
+// - `x2_tierup(module, func, types, nparams, nresults, argv, argc, win, mapped, over, out, mem, work)`:
+//   run `f{func}(win, env, ...argv)` (or PIC table slot `func`) of program `module`'s emit on this
+//   Worker's emitted tier, with `"mapped"` set, and write its results at `out`. When `types` is
+//   non-null (`nparams + nresults > 0`), `types` holds the `nparams` parameter type codes followed
+//   by `nresults` result type codes ([`scalar_type_code`]) for scalar `i32`/`i64`/`f32`/`f64`
+//   marshalling (`#3557`); otherwise all slots are `i64`. Returns how many results were written, or
+//   `-(1 + code)` when it trapped with `code`. The emitted code's fuel checks look at the end word
+//   at `over`, and once it is set the next one ends the call ([`temen_runtime::EmittedCall::end`]).
+//   With `mem` -1 the program runs over the engine's memory at `win` (a PIC linked program, a leaf
+//   image, a non-root child module emit, or the run's own [`temen_x2_wasm_ptr`]). Otherwise `mem`
+//   is a detached child's foreign memory, which the Worker registered, and the program a granted
+//   module ([`temen_x2_program_len`]): the window starts past the child's header and the call's
+//   context is in it (#1414 ED-2).
 // - `x2_invoke(code, wasm, wasm_len, types, nparams, nresults, argv, win, mapped, over, out)`: as
 //   `x2_tierup`, for the entry `f0` of the §22 unit the guest invoked with code handle `code`, whose
 //   emitted module is `[wasm, wasm + wasm_len)`. The unit's parameter and then result types are the
@@ -973,6 +1024,9 @@ extern "C" {
     fn x2_tierup(
         module: u32,
         func: u32,
+        types: *const u8,
+        nparams: u32,
+        nresults: u32,
         argv: *const i64,
         argc: u32,
         win: u32,
@@ -1013,6 +1067,146 @@ static X2_PROGRAMS: std::sync::Mutex<Option<Programs>> = std::sync::Mutex::new(N
 /// [`X2_PROGRAMS`]: a leaf runs over the engine's memory, a child over its own.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 static X2_LEAVES: std::sync::Mutex<Option<Programs>> = std::sync::Mutex::new(None);
+
+/// Stage 4 compile-once PIC linked programs emitted for this run (`#3557`), by `mod_id`: what
+/// [`linked_emitter`] stored for the PIC root and each detached PIC child domain. Entries remain
+/// immutable and pinned in memory for the duration of the run so Workers can read library wasm,
+/// per-domain GOT pointers, and shim bytes concurrently without copying.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+static X2_LINKED: std::sync::Mutex<Option<LinkedPrograms>> = std::sync::Mutex::new(None);
+
+/// Look up the [`LinkedProgramEmit`] for `module` in [`X2_LINKED`].
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn x2_linked_program(module: u32) -> Option<std::sync::Arc<LinkedProgramEmit>> {
+    let linked = X2_LINKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    let map = linked.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&module).cloned()
+}
+
+/// `#3557`: number of Stage 4 compile-once PIC libraries in linked program `module` (`0` when
+/// `module` is not a Stage 4 PIC linked program).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_count(module: u32) -> u32 {
+    x2_linked_program(module).map_or(0, |lp| lp.libs.len() as u32)
+}
+
+/// `#3557`: total `WebAssembly.Table` size (guest power-of-two table + synthetic host-import bounce
+/// slots) for Stage 4 PIC linked program `module`.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_table_size(module: u32) -> u32 {
+    x2_linked_program(module).map_or(0, |lp| lp.table_size)
+}
+
+/// `#3557`: content-addressed compile-once cache key for library `lib` of Stage 4 PIC linked
+/// program `module` (written to this Worker's thread-local [`temen_x2_program_key_ptr`], returns
+/// byte length or `0`).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_lib_key(module: u32, lib: u32) -> usize {
+    let key =
+        x2_linked_program(module).and_then(|lp| lp.libs.get(lib as usize).map(|l| l.key.bytes()));
+    X2_KEY.with(|slot| *slot.borrow_mut() = key.unwrap_or([0; EMIT_KEY_LEN]));
+    key.map_or(0, |_| EMIT_KEY_LEN)
+}
+
+/// `#3557`: pointer to this Worker's thread-local 32-byte key buffer populated by
+/// [`temen_x2_program_pic_lib_key`].
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_key_ptr() -> *const u8 {
+    X2_KEY.with(|slot| slot.borrow().as_ptr())
+}
+
+/// `#3557`: emitted PIC wasm byte pointer for library `lib` of Stage 4 PIC linked program `module`.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_lib_wasm_ptr(module: u32, lib: u32) -> *const u8 {
+    x2_linked_program(module)
+        .and_then(|lp| lp.libs.get(lib as usize).map(|l| l.lib.wasm.as_ptr()))
+        .unwrap_or(core::ptr::null())
+}
+
+/// `#3557`: byte length of [`temen_x2_program_pic_lib_wasm_ptr`].
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_lib_wasm_len(module: u32, lib: u32) -> usize {
+    x2_linked_program(module)
+        .and_then(|lp| lp.libs.get(lib as usize).map(|l| l.lib.wasm.len()))
+        .unwrap_or(0)
+}
+
+/// `#3557`: engine linear-memory byte pointer to library `lib`'s per-domain GOT table (written into
+/// the library instance's exported `"got"` global).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_lib_got_ptr(module: u32, lib: u32) -> *const u8 {
+    x2_linked_program(module)
+        .and_then(|lp| {
+            lp.libs
+                .get(lib as usize)
+                .map(|l| l.got.as_ptr() as *const u8)
+        })
+        .unwrap_or(core::ptr::null())
+}
+
+/// `#3557`: starting global `WebAssembly.Table` slot (`ref_func_base`) for library `lib`.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_lib_fbase(module: u32, lib: u32) -> u32 {
+    x2_linked_program(module)
+        .and_then(|lp| lp.libs.get(lib as usize).map(|l| l.fbase))
+        .unwrap_or(0)
+}
+
+/// `#3557`: local function count for library `lib` of Stage 4 PIC linked program `module`.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_lib_nfuncs(module: u32, lib: u32) -> u32 {
+    x2_linked_program(module)
+        .and_then(|lp| lp.libs.get(lib as usize).map(|l| l.nfuncs))
+        .unwrap_or(0)
+}
+
+/// `#3557`: batched B2 bounce-shim wasm bytes (for unemitted library functions and bounceable
+/// retained domain imports) for Stage 4 PIC linked program `module`.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_shims_ptr(module: u32) -> *const u8 {
+    x2_linked_program(module).map_or(core::ptr::null(), |lp| lp.shims_wasm.as_ptr())
+}
+
+/// `#3557`: byte length of [`temen_x2_program_pic_shims_ptr`].
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_pic_shims_len(module: u32) -> usize {
+    x2_linked_program(module).map_or(0, |lp| lp.shims_wasm.len())
+}
+
+/// Look up per-slot scalar type codes `(param_types, result_types)` for `module`/`func` (`#3557`).
+/// Returns `None` when the target uses the legacy all-`i64` ABI.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn x2_region_slot_types(module: u32, func: u32, is_leaf: bool) -> Option<(Vec<u8>, Vec<u8>)> {
+    if let Some(lp) = x2_linked_program(module) {
+        return lp.slot_types.get(func as usize).cloned();
+    }
+    if is_leaf {
+        return None;
+    }
+    let programs = X2_PROGRAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    let map = programs.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&module)
+        .and_then(|e| e.as_ref())
+        .and_then(|e| e.slot_types.as_ref())
+        .and_then(|st| st.get(func as usize).cloned())
+}
 
 /// Program `module`'s emit in `programs` ([`X2_PROGRAMS`] or [`X2_LEAVES`]), for the Worker to copy
 /// ([`temen_x2_bytes_ptr`]): its length, `0` when the run emitted none for it.
@@ -1095,6 +1289,10 @@ thread_local! {
     /// ([`temen_x2_bytes_ptr`]).
     static X2_BYTES: std::cell::RefCell<Option<std::sync::Arc<[u8]>>> =
         const { std::cell::RefCell::new(None) };
+    /// Thread-local 32-byte key buffer for [`temen_x2_program_pic_lib_key`] so concurrent Workers
+    /// never race on a shared static (`#3557`).
+    static X2_KEY: std::cell::RefCell<[u8; EMIT_KEY_LEN]> =
+        const { std::cell::RefCell::new([0; EMIT_KEY_LEN]) };
 }
 
 /// Run one call on this thread's emitted tier ([`temen_runtime::ParallelTier::run`]): a tier-up
@@ -1110,7 +1308,21 @@ fn x2_run(call: &mut temen_runtime::EmittedCall<'_>) -> Result<(), temen_kernel:
     let over = call.end.as_ptr() as usize as u32;
     let mem = call.memory.map_or(-1, |id| id as i32);
     let unit = match call.target {
-        temen_runtime::EmittedTarget::Region { module, func } => Err((module, func)),
+        temen_runtime::EmittedTarget::Region { module, func } => {
+            let (types, nparams, nresults) = match x2_region_slot_types(module, func, call.is_leaf)
+            {
+                Some((pt, rt)) if !pt.is_empty() || !rt.is_empty() => {
+                    let np = pt.len() as u32;
+                    let nr = rt.len() as u32;
+                    let mut buf = Vec::with_capacity(pt.len() + rt.len());
+                    buf.extend_from_slice(&pt);
+                    buf.extend_from_slice(&rt);
+                    (buf, np, nr)
+                }
+                _ => (Vec::new(), 0, 0),
+            };
+            Err((module, func, types, nparams, nresults))
+        }
         // A Worker runs a unit over the engine's memory: executor 2's root, whose units these are,
         // has its window there (#1414 5d).
         temen_runtime::EmittedTarget::Unit { .. } if call.memory.is_some() => {
@@ -1150,18 +1362,28 @@ fn x2_run(call: &mut temen_runtime::EmittedCall<'_>) -> Result<(), temen_kernel:
     // `over` are this run's.
     let n = unsafe {
         match &unit {
-            Err((module, func)) => x2_tierup(
-                *module,
-                *func,
-                argv,
-                argc,
-                win,
-                mapped,
-                over,
-                out.as_mut_ptr(),
-                mem,
-                &mut work,
-            ),
+            Err((module, func, types, nparams, nresults)) => {
+                let types_ptr = if types.is_empty() {
+                    core::ptr::null()
+                } else {
+                    types.as_ptr()
+                };
+                x2_tierup(
+                    *module,
+                    *func,
+                    types_ptr,
+                    *nparams,
+                    *nresults,
+                    argv,
+                    argc,
+                    win,
+                    mapped,
+                    over,
+                    out.as_mut_ptr(),
+                    mem,
+                    &mut work,
+                )
+            }
             Ok((code, wasm, types, nparams, nresults)) => x2_invoke(
                 *code,
                 wasm.as_ptr(),
@@ -1677,48 +1899,67 @@ pub extern "C" fn temen_x2_open(
         recipe.as_deref().map(|r| &r.kind),
         Some(ParRecipeKind::Posix(_))
     );
-    let (prog_opt, entry_fn, warm_min_log2, nim_driver) = match recipe.as_deref().map(|r| &r.kind) {
-        Some(ParRecipeKind::Warm(w)) => {
-            let declared = w.prog.module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-            let mapped = w
-                .warm_prots
-                .iter()
-                .filter(|&&(_, kind)| kind == 0 || kind == 1)
-                .map(|&(off, _)| off.saturating_add(temen_mem::host_page_size()))
-                .max()
-                .unwrap_or(0);
-            let min_bytes = (w.warm_bytes.len() as u64).max(mapped).max(declared);
-            let min_log2 = min_bytes.max(1).next_power_of_two().trailing_zeros() as u8;
-            (
-                Some(std::sync::Arc::clone(&w.prog)),
-                w.eval_fn,
-                min_log2,
-                None,
-            )
-        }
-        Some(ParRecipeKind::Posix(p)) if p.nim.is_some() => {
-            let (driver, _) = p.nim.as_ref().unwrap();
-            (None, 0, 0, Some(driver.clone()))
-        }
-        _ => {
-            // SAFETY: the host guarantees `[guest_ptr, guest_len)` is a live allocation it just filled.
-            let bytes = unsafe { host_slice(guest_ptr, guest_len) };
-            let prog = match cached_program(bytes) {
-                Ok(p) => p,
-                Err(status) => return PbOutcome::refused(status).report(),
-            };
-            (Some(prog), 0, 0, None)
-        }
-    };
-    let declared_mem = nim_driver
+    let (prog_opt, entry_fn, warm_min_log2, nim_driver, linked_opt) =
+        match recipe.as_deref().map(|r| &r.kind) {
+            Some(ParRecipeKind::Io(io_cfg)) if io_cfg.linked.is_some() => {
+                (None, 0, 0, None, io_cfg.linked.clone())
+            }
+            Some(ParRecipeKind::Warm(w)) => {
+                let declared = w.prog.module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+                let mapped = w
+                    .warm_prots
+                    .iter()
+                    .filter(|&&(_, kind)| kind == 0 || kind == 1)
+                    .map(|&(off, _)| off.saturating_add(temen_mem::host_page_size()))
+                    .max()
+                    .unwrap_or(0);
+                let min_bytes = (w.warm_bytes.len() as u64).max(mapped).max(declared);
+                let min_log2 = min_bytes.max(1).next_power_of_two().trailing_zeros() as u8;
+                (
+                    Some(std::sync::Arc::clone(&w.prog)),
+                    w.eval_fn,
+                    min_log2,
+                    None,
+                    None,
+                )
+            }
+            Some(ParRecipeKind::Posix(p)) if p.nim.is_some() => {
+                let (driver, _) = p.nim.as_ref().unwrap();
+                (None, 0, 0, Some(driver.clone()), None)
+            }
+            _ => {
+                // SAFETY: the host guarantees `[guest_ptr, guest_len)` is a live allocation it just filled.
+                let bytes = unsafe { host_slice(guest_ptr, guest_len) };
+                if temen_encode::is_object_wire(bytes) {
+                    let linked = match select_and_link_pic(bytes, &[], true) {
+                        Ok(l) => std::sync::Arc::new(l),
+                        Err(status) => return PbOutcome::refused(status).report(),
+                    };
+                    (None, 0, 0, None, Some(linked))
+                } else {
+                    let prog = match cached_program(bytes) {
+                        Ok(p) => p,
+                        Err(status) => return PbOutcome::refused(status).report(),
+                    };
+                    (Some(prog), 0, 0, None, None)
+                }
+            }
+        };
+    let declared_log2 = linked_opt
         .as_ref()
-        .and_then(|d| d.module().memory)
-        .or_else(|| prog_opt.as_ref().and_then(|p| p.module.memory));
+        .and_then(|l| l.memory_size_log2())
+        .or_else(|| {
+            nim_driver
+                .as_ref()
+                .and_then(|d| d.module().memory)
+                .or_else(|| prog_opt.as_ref().and_then(|p| p.module.memory))
+                .map(|mc| mc.size_log2)
+        })
+        .unwrap_or(0);
     // Emitted code addresses the window as one flat span masked to `1 << win_log2`, so a run with an
     // emitted tier gets a flat window of at least that size: the declared size, warm snapshot extent,
     // or `win_size`, whichever is largest, rounded up to a power of two.
-    let win_log2 = declared_mem
-        .map_or(0, |mc| mc.size_log2)
+    let win_log2 = declared_log2
         .max(warm_min_log2)
         .max(win_size.next_power_of_two().trailing_zeros() as u8);
     // #2589: With `tierup`, outline cap calls once (`prog.outlined()`) so leaf and region tiers
@@ -1731,11 +1972,25 @@ pub extern "C" fn temen_x2_open(
         && prog_opt
             .as_ref()
             .is_some_and(|p| p.module.memory.is_some() && onramp_check(&p.module).is_ok());
-    let (m, eng, digest) = if let Some(ref driver) = nim_driver {
+    enum X2Root {
+        Engine {
+            m: std::sync::Arc<temen_ir::Module>,
+            eng: temen_runtime::Engine,
+            digest: [u8; 32],
+        },
+        Linked(std::sync::Arc<temen_runtime::LinkedProgram>),
+    }
+    let root = if let Some(linked) = linked_opt {
+        X2Root::Linked(linked)
+    } else if let Some(ref driver) = nim_driver {
         let Some(eng) = driver.engine() else {
             return PbOutcome::refused(STATUS_UNSUPPORTED).report();
         };
-        (std::sync::Arc::clone(driver.module()), eng, driver.digest())
+        X2Root::Engine {
+            m: std::sync::Arc::clone(driver.module()),
+            eng,
+            digest: driver.digest(),
+        }
     } else {
         let prog = prog_opt.as_ref().expect("non-nim recipe has CachedProgram");
         let outline_for_tierup =
@@ -1745,13 +2000,29 @@ pub extern "C" fn temen_x2_open(
             let Some(eng) = prog.outlined_engine() else {
                 return PbOutcome::refused(STATUS_UNSUPPORTED).report();
             };
-            (m, eng, prog.outlined_digest())
+            X2Root::Engine {
+                m,
+                eng,
+                digest: prog.outlined_digest(),
+            }
         } else {
             let Some(eng) = prog.engine() else {
                 return PbOutcome::refused(STATUS_UNSUPPORTED).report();
             };
-            (std::sync::Arc::clone(&prog.module), eng, prog.digest)
+            X2Root::Engine {
+                m: std::sync::Arc::clone(&prog.module),
+                eng,
+                digest: prog.digest,
+            }
         }
+    };
+    let digest = match &root {
+        X2Root::Engine { digest, .. } => *digest,
+        X2Root::Linked(l) => l.digest(),
+    };
+    let entry_nparams = match &root {
+        X2Root::Engine { m, .. } => m.funcs.first().map_or(0, |f| f.params.len()),
+        X2Root::Linked(l) => l.entry_arity().map_or(0, |(n, _)| n),
     };
     // A §22 recipe whose units run on emitted wasm: codegen asked for, and a unit to run.
     let mut codegen = false;
@@ -1770,7 +2041,7 @@ pub extern "C" fn temen_x2_open(
                 Some(out) => vec![i64::from(out)],
                 // An import-free on-ramp module (e.g. `gradient`) may take a data-stack param;
                 // zero-seed missing entry params per `onramp_check` (matches `onramp_run`).
-                None => vec![0i64; m.funcs.first().map_or(0, |f| f.params.len())],
+                None => vec![0i64; entry_nparams],
             };
             (cfg, args)
         }
@@ -1809,7 +2080,10 @@ pub extern "C" fn temen_x2_open(
                 .unwrap_or_else(|| run_config(DEFAULT_FUEL));
             (cfg, Vec::new())
         }
-        Some(ParRecipeKind::Inst(inst_cfg)) => par_inst_powerbox(inst_cfg, &m, tierup != 0),
+        Some(ParRecipeKind::Inst(inst_cfg)) => match &root {
+            X2Root::Engine { m, .. } => par_inst_powerbox(inst_cfg, m, tierup != 0),
+            X2Root::Linked(_) => (run_config(DEFAULT_FUEL), Vec::new()),
+        },
         Some(ParRecipeKind::JitRt { codegen: cg }) => {
             codegen = cg.load(Ordering::Acquire);
             let mut cfg = run_config(DEFAULT_FUEL);
@@ -1849,7 +2123,13 @@ pub extern "C" fn temen_x2_open(
             let code = temen_ir::handles::pack(1, 1);
             (cfg, vec![i64::from(jit), i64::from(code)])
         }
-        None => (run_config(DEFAULT_FUEL), Vec::new()),
+        None => {
+            let mut cfg = run_config(DEFAULT_FUEL);
+            if matches!(root, X2Root::Linked(_)) {
+                cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
+            }
+            (cfg, vec![0i64; entry_nparams])
+        }
     };
     cfg.module_digest = Some(digest);
     if cfg.reserved_size_log2.is_none() {
@@ -1866,7 +2146,10 @@ pub extern "C" fn temen_x2_open(
     }
     // §22 units run emitted when codegen asks and the run's table can fill every slot their
     // `call.dyn`s may reach, as on the coop driver.
-    let shimmable = all_shimmable(&m);
+    let shimmable = match &root {
+        X2Root::Engine { m, .. } => all_shimmable(m),
+        X2Root::Linked(_) => false,
+    };
     let codegen = codegen && shimmable;
     // With `tierup`, a detached child tiers up through its granted module's emit, over its own
     // memory, whether or not the run's own program has regions (#1414 ED-2).
@@ -1886,15 +2169,16 @@ pub extern "C" fn temen_x2_open(
             };
             cfg.external_region = Some(std::sync::Arc::new(pool));
         }
-        let table_log2 = if can_emit_root && shimmable {
-            let t = tierup_table_log2(m.funcs.len());
-            if t <= temen_ir::MAX_TABLE_LOG2 {
-                t
-            } else {
-                0
+        let table_log2 = match &root {
+            X2Root::Engine { m, .. } if can_emit_root && shimmable => {
+                let t = tierup_table_log2(m.funcs.len());
+                if t <= temen_ir::MAX_TABLE_LOG2 {
+                    t
+                } else {
+                    0
+                }
             }
-        } else {
-            0
+            _ => 0,
         };
         let grant_table_log2 = cfg
             .initial_grants
@@ -1916,16 +2200,21 @@ pub extern "C" fn temen_x2_open(
             cfg.jit_wasm_emitter = None;
         }
         *X2_WASM.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::from([]));
-        *X2_SIGS.lock().unwrap_or_else(|e| e.into_inner()) = m
-            .funcs
-            .iter()
-            .map(|f| (f.params.clone(), f.results.clone()))
-            .collect();
+        *X2_SIGS.lock().unwrap_or_else(|e| e.into_inner()) = match &root {
+            X2Root::Engine { m, .. } => m
+                .funcs
+                .iter()
+                .map(|f| (f.params.clone(), f.results.clone()))
+                .collect(),
+            X2Root::Linked(_) => Vec::new(),
+        };
         X2_TABLE_LOG2.store(effective_table_log2, Ordering::Relaxed);
         let programs = (tierup != 0).then(Programs::default);
         let leaves = (tierup != 0).then(Programs::default);
+        let linked_programs = (tierup != 0).then(LinkedPrograms::default);
         *X2_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()) = programs.clone();
         *X2_LEAVES.lock().unwrap_or_else(|e| e.into_inner()) = leaves.clone();
+        *X2_LINKED.lock().unwrap_or_else(|e| e.into_inner()) = linked_programs.clone();
         // #2589: Emit root regions lazily only if the leaf emitter declines the root.
         let root_fallback: Option<temen_runtime::ModuleEmitter> =
             if let (true, Some(prog)) = (can_emit_root, prog_opt.as_ref()) {
@@ -1949,24 +2238,39 @@ pub extern "C" fn temen_x2_open(
                 // take one that parks (#1414 5c).
                 leaf: leaves.map(|p| leaf_emitter(p, true, true)),
                 modules: programs.map(|p| module_emitter(p, ModuleEmitPolicy::parallel())),
-                linked: None,
+                // `#3557`: Stage 4 PIC libraries emit with `parks = false` until `#3558` preserves
+                // `serve_stack` across `run_parallel_bounce`.
+                linked: linked_programs.map(|p| linked_emitter(p, true, false)),
             },
             // Region emits currently keep `spill = false`; reserve 0 spill words.
             spill_words: 0,
             run: std::sync::Arc::new(x2_run),
         });
+    } else {
+        *X2_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *X2_LEAVES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *X2_LINKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
-    let ret_ty = m
-        .funcs
-        .get(entry_fn as usize)
-        .and_then(|f| f.results.first().copied());
+    let ret_ty = match &root {
+        X2Root::Engine { m, .. } => m
+            .funcs
+            .get(entry_fn as usize)
+            .and_then(|f| f.results.first().copied()),
+        X2Root::Linked(l) => l.entry_arity().and_then(|(_, r)| r),
+    };
     // The page hears of the run's events only when it has a part in it: answering a declared
     // host-answered call, or feeding stdin later. Otherwise the root runs on this Worker to the end:
     // another Worker would cost the run about 11 ms.
     let pump = io
         .as_deref()
         .is_some_and(|io| io.fed_later || !io.caps.is_empty());
-    match temen_runtime::ParallelRun::new(eng, entry_fn, &args, cfg, pump) {
+    let opened = match root {
+        X2Root::Engine { eng, .. } => {
+            temen_runtime::ParallelRun::new(eng, entry_fn, &args, cfg, pump)
+        }
+        X2Root::Linked(linked) => temen_runtime::ParallelRun::new_linked(&linked, &args, cfg, pump),
+    };
+    match opened {
         Ok(run) => {
             // SAFETY: only this Worker reaches the run.
             unsafe {
@@ -2395,6 +2699,7 @@ mod tests {
                 frame: Default::default(),
                 caps: Vec::new(),
                 fed_later: false,
+                linked: None,
             }))));
             assert_eq!(
                 PAR_RECIPE_LIVE.load(std::sync::atomic::Ordering::Relaxed),

@@ -2862,3 +2862,320 @@ block 1 (i: i64) {
         _ => panic!("non-durable_run FreezeAuthority domain must preserve wasm-JIT TierUp"),
     }
 }
+
+/// #3557 — Stage 4 compile-once PIC `ParallelRun::new_linked` with:
+/// - a compile-once PIC library (`bump_counter` with private `data.self` + `scale3`),
+/// - a PIC root spawning both a real thread (`thread.spawn`) and a detached PIC child
+///   (`GrantKind::LinkedProgram`) sharing the library with isolated mutable data,
+/// - `TierUpConfig::linked` firing with distinct `mod_id`s for root (`0`) and child (`> 0`),
+/// - `PIC_IMPORT_BOUNCE_TAG` synchronous retained-import bounce inside `run_parallel_bounce`.
+#[test]
+fn parallel_run_linked_pic_root_child_threads_and_import_bounce_3557() {
+    use std::sync::Mutex;
+    use temen_ir::LinkUnit;
+    use temen_runtime::{
+        compile_library_bytecode, link_libraries, LinkedProgram, ParallelRun, ParallelStep,
+    };
+    const PIC_IMPORT_BOUNCE_TAG: u32 = 0x8000_0000;
+
+    let make_unit = |src: &str| -> LinkUnit {
+        let m = temen_text::parse_module(src).expect("parse unit");
+        let exports = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
+        let data_exports = m.data_exports.clone();
+        LinkUnit {
+            module: m,
+            exports,
+            data_exports,
+        }
+    };
+
+    let lib_src = r#"
+memory 18
+data 65536 "\x05\x00\x00\x00\x00\x00\x00\x00"
+export 0 func "bump_counter" 0
+export 1 func "scale3" 1
+func (i64) -> (i64) {
+block 0 (vdelta: i64) {
+  vp = data.self 65536
+  vold = i64.load vp
+  vnew = i64.add vold vdelta
+  i64.store vp vnew
+  return vnew
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v3 = i64.const 3
+  vr = i64.mul vx v3
+  return vr
+}
+}
+"#;
+    let child_src = r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "bump_counter" 0
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vd = i32.const 0
+  v20 = i64.const 20
+  vr = call.sym 0 vd (v20)
+  return vr
+}
+}
+"#;
+    let root_src = r#"
+memory 18
+data 65536 "instantiator"
+data 65568 "budget"
+data 65600 "child"
+type 0 func (i64) -> (i64)
+type 1 func (i64, i64) -> (i64)
+import 0 func "bump_counter" 0
+import 1 func "scale3" 0
+import 2 func "host_add" 1
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  ; Spawn a root thread calling func 1 (which calls `scale3(10)` -> 30).
+  va10 = i64.const 10
+  vsp = i64.const 0
+  vt = thread.spawn 1 va10 vsp
+  vts, vthr = thread.join vt
+  ; Bump root's private counter (5 + 4 = 9) and add 100 via retained host import -> 109.
+  vd = i32.const 0
+  v4 = i64.const 4
+  vb = call.sym 0 vd (v4)
+  v100 = i64.const 100
+  vha = call.import 2 (vb, v100)
+  ; Spawn detached PIC child (`child`) via `self.resolve` + `Instantiator.spawn`.
+  vip = data.self 65536
+  vin = i64.const 12
+  vinst = self.resolve vip vin
+  vbp = data.self 65568
+  vbn = i64.const 6
+  vbud = self.resolve vbp vbn
+  vcp = data.self 65600
+  vcn = i64.const 5
+  vmod = self.resolve vcp vcn
+  vrec = data.self 65792
+  vz32 = i32.const 0
+  vneg1 = i32.const -1
+  vz64 = i64.const 0
+  i32.store vrec vz32 offset=0
+  i32.store vrec vneg1 offset=4
+  i32.store vrec vmod offset=8
+  i32.store vrec vbud offset=12
+  i64.store vrec vz64 offset=16
+  i64.store vrec vz64 offset=24
+  i64.store vrec vz64 offset=32
+  i64.store vrec vz64 offset=40
+  i32.store vrec vneg1 offset=48
+  i32.store vrec vz32 offset=52
+  i64.store vrec vz64 offset=56
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vst, vchild = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+  ; Sum: 109 + 30 + 25 = 164.
+  vs1 = i64.add vha vthr
+  vs2 = i64.add vs1 vchild
+  return vs2
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vx: i64, _vsp: i64) {
+  vd = i32.const 0
+  vr = call.sym 1 vd (vx)
+  return vr
+}
+}
+"#;
+
+    let lib = compile_library_bytecode(&make_unit(lib_src)).expect("compile lib");
+    let child_u = compile_library_bytecode(&make_unit(child_src)).expect("compile child");
+    let root_u = compile_library_bytecode(&make_unit(root_src)).expect("compile root");
+    let child_prog =
+        Arc::new(link_libraries(&[lib.clone(), child_u], Some("_start")).expect("link child"));
+    let root_prog: LinkedProgram =
+        link_libraries(&[lib, root_u], Some("_start")).expect("link root");
+
+    let make_cfg = |tier: Option<temen_runtime::ParallelTier>| -> RunConfig {
+        struct AddCap;
+        impl temen_runtime::CapHandler for AddCap {
+            fn call(
+                &self,
+                _domain: temen_kernel::DomainId,
+                _ctx: temen_kernel::ContextId,
+                _handle: i32,
+                type_id: u32,
+                op: u32,
+                args: &[i64],
+                _mem: Option<&dyn temen_runtime::GuestMem>,
+            ) -> temen_kernel::CapOutcome {
+                if type_id == 0x7000_0001 && op == 0 && args.len() == 2 {
+                    temen_kernel::CapOutcome::Ready(vec![args[0].wrapping_add(args[1])])
+                } else {
+                    temen_kernel::CapOutcome::Trap(Trap::CapFault)
+                }
+            }
+        }
+        RunConfig {
+            external_region: Some(flat_region(1 << 18)),
+            child_window: Some(Arc::new(|sz| Some(flat_region(1u64 << sz)))),
+            parallel_platform: Some(test_parallel_platform()),
+            parallel_tier: tier,
+            caps: Arc::new(AddCap),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "instantiator".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::LinkedProgram(Arc::clone(&child_prog)),
+                },
+                InitialGrant {
+                    name: "host_add".into(),
+                    kind: GrantKind::Host {
+                        type_id: 0x7000_0001,
+                        inner_handle: 0,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        }
+    };
+
+    // 1. Oracle run (interpreter only).
+    let mut oracle = ParallelRun::new_linked(&root_prog, &[], make_cfg(None), false)
+        .expect("oracle ParallelRun::new_linked");
+    let oracle_exit = match oracle.step() {
+        ParallelStep::Done(out) => out.exit,
+        _ => panic!("expected oracle Done"),
+    };
+    assert_eq!(oracle_exit, ContextExit::Returned(vec![164]));
+
+    // 2. Tiered run with `TierUpConfig::linked` armed on root + detached PIC child.
+    let offered_mods = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let host_add_slot = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+    let scale3_slot = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+    let child_bump_slot = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+    let seen_calls = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+    let import_bounce_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let om = Arc::clone(&offered_mods);
+    let has = Arc::clone(&host_add_slot);
+    let s3s = Arc::clone(&scale3_slot);
+    let cbs = Arc::clone(&child_bump_slot);
+    let sc = Arc::clone(&seen_calls);
+    let ibo = Arc::clone(&import_bounce_ok);
+
+    let has2 = Arc::clone(&host_add_slot);
+    let s3s2 = Arc::clone(&scale3_slot);
+    let cbs2 = Arc::clone(&child_bump_slot);
+    let tier = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit::default(),
+            root_fallback: None,
+            leaf: None,
+            modules: None,
+            linked: Some(Arc::new(move |offer: &temen_runtime::LinkedOffer| {
+                om.lock().unwrap().push(offer.module);
+                let gots = offer.fn_table.linked_gots();
+                // Library 0 is `lib_src` (`bump_counter` at fbase+0, `scale3` at fbase+1).
+                let fbase0 = gots[0].ref_func_base;
+                let n = offer.fn_table.len();
+                let mut elig = vec![false; n];
+                if offer.module == 0 {
+                    // Find retained `host_add` domain import slot.
+                    for (idx, imp) in offer.merged_imports.iter().enumerate() {
+                        if imp.name == "host_add" {
+                            has.store(idx as u32, Ordering::Release);
+                        }
+                    }
+                    let slot = fbase0 + 1; // `scale3`
+                    s3s.store(slot, Ordering::Release);
+                    elig[slot as usize] = true;
+                } else {
+                    let slot = fbase0; // `bump_counter` in child
+                    cbs.store(slot, Ordering::Release);
+                    elig[slot as usize] = true;
+                }
+                Some(ProgramEmit {
+                    eligible: Arc::from(elig),
+                    page_checked: false,
+                    parks: false,
+                    hot: Hotness {
+                        per_call: 0,
+                        window: 0,
+                    },
+                })
+            })),
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            let (module, func) = match call.target {
+                temen_runtime::EmittedTarget::Region { module, func } => (module, func),
+                _ => panic!("unexpected Unit target"),
+            };
+            sc.lock().unwrap().push((module, func));
+            if module == 0 && func == s3s2.load(Ordering::Acquire) {
+                // Exercise `PIC_IMPORT_BOUNCE_TAG` synchronously from a Worker thread bounce!
+                let slot = has2.load(Ordering::Acquire);
+                assert_ne!(slot, u32::MAX, "host_add import slot must be discovered");
+                let mut io = [0i64; 16];
+                io[0] = 17;
+                io[1] = 25;
+                call.bounce(PIC_IMPORT_BOUNCE_TAG | slot, &mut io, 0)?;
+                assert_eq!(io[0], 42, "PIC_IMPORT_BOUNCE_TAG must invoke host_add");
+                ibo.store(true, Ordering::Release);
+                // Return `scale3(argv[0]) = argv[0] * 3`.
+                call.results = vec![call.argv[0] * 3];
+                Ok(())
+            } else if module > 0 && func == cbs2.load(Ordering::Acquire) {
+                // Child's `bump_counter(delta)`: verify isolated private counter (5 + delta).
+                call.results = vec![5 + call.argv[0]];
+                Ok(())
+            } else {
+                panic!("unexpected tier-up target ({module}, {func})");
+            }
+        }),
+    };
+
+    let mut par = ParallelRun::new_linked(&root_prog, &[], make_cfg(Some(tier)), false)
+        .expect("tiered ParallelRun::new_linked");
+    let tiered_exit = match par.step() {
+        ParallelStep::Done(out) => out.exit,
+        _ => panic!("expected tiered Done"),
+    };
+    assert_eq!(
+        tiered_exit, oracle_exit,
+        "tiered PIC ParallelRun must match oracle bit for bit"
+    );
+    let mods = offered_mods.lock().unwrap().clone();
+    assert!(
+        mods.contains(&0),
+        "root PIC domain must be offered as mod_id 0"
+    );
+    assert!(
+        mods.iter().any(|&m| m > 0),
+        "detached PIC child must be offered with distinct mod_id > 0: {mods:?}"
+    );
+    let calls = seen_calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|&(m, _)| m == 0),
+        "root thread must tier up on PIC mod_id 0: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|&(m, _)| m > 0),
+        "detached PIC child must tier up on PIC mod_id > 0: {calls:?}"
+    );
+    assert!(
+        import_bounce_ok.load(Ordering::Acquire),
+        "PIC_IMPORT_BOUNCE_TAG must dispatch retained host import synchronously on ParallelRun"
+    );
+}

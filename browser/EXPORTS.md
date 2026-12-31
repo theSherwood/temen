@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**342 exports** in 39 families — 312 referenced from JS, 30 referenced by nothing, 71 behind a `cfg`.
+**353 exports** in 39 families — 323 referenced from JS, 30 referenced by nothing, 82 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -44,7 +44,7 @@
 | `warm` | 5 | 5 | 0 |
 | `wasmjit` | 15 | 15 | 0 |
 | `webgpu` | 1 | 1 | 1 |
-| `x2` | 40 | 40 | 40 |
+| `x2` | 51 | 51 | 51 |
 
 ## Exports by family
 
@@ -489,7 +489,18 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_x2_pagestate_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_pagestate_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_pagestate_version` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_key_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_program_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_count` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_lib_fbase` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_lib_got_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_lib_key` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_lib_nfuncs` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_lib_wasm_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_lib_wasm_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_shims_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_shims_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_pic_table_size` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_run` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_set_tls` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_shim_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`

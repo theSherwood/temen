@@ -8897,6 +8897,82 @@ fn domain_import_arity(world: &DomainWorld, domain_import_slot: u32) -> Option<(
     }
 }
 
+/// Shared Stage 4 PIC synchronous host-import bounce dispatcher for both [`CoopPump::bounce`] and
+/// [`run_parallel_bounce`] (`#3515`, `#3557`, Invariant 15).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_pic_import_bounce(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    ctx: ContextId,
+    kind: ContextKind,
+    domain_import_slot: u32,
+    io: &mut [i64],
+    fuel: &mut FuelCell,
+    tls: &mut i64,
+) -> Result<usize, Trap> {
+    let (nparams, nresults) =
+        domain_import_arity(world, domain_import_slot).ok_or(Trap::CapFault)?;
+    if nparams > io.len() || nresults > io.len() {
+        return Err(Trap::CapFault);
+    }
+    let args: Vec<i64> = io[..nparams].to_vec();
+    let mem_arc = world.guest_mem_arc();
+    match crate::powerbox::dispatch_cap_call(
+        world,
+        carrier_id,
+        ctx,
+        kind,
+        0,
+        temen_ir::CAP_IMPORT_TYPE_ID,
+        domain_import_slot,
+        &args,
+        nresults as u8,
+        &mut io[..nresults],
+        fuel,
+        tls,
+        false,
+        mem_arc.as_deref(),
+    ) {
+        crate::powerbox::DispatchOutcome::Ready => Ok(nresults),
+        crate::powerbox::DispatchOutcome::Trap(t) => Err(t),
+        crate::powerbox::DispatchOutcome::Slow(slow) => match *slow {
+            crate::powerbox::SlowDispatchOutcome::Result(res) => match res {
+                crate::CapResult::Ready0 => Ok(0),
+                crate::CapResult::Ready1(v) => {
+                    if io.is_empty() {
+                        Err(Trap::CapFault)
+                    } else {
+                        io[0] = v;
+                        Ok(1)
+                    }
+                }
+                crate::CapResult::Ready2(a, b) => {
+                    if io.len() < 2 {
+                        Err(Trap::CapFault)
+                    } else {
+                        io[0] = a;
+                        io[1] = b;
+                        Ok(2)
+                    }
+                }
+                crate::CapResult::Kernel(CapOutcome::Ready(vals)) => {
+                    if vals.len() > io.len() {
+                        Err(Trap::CapFault)
+                    } else {
+                        io[..vals.len()].copy_from_slice(&vals);
+                        Ok(vals.len())
+                    }
+                }
+                crate::CapResult::Kernel(CapOutcome::Trap(t)) => Err(t),
+                _ => Err(Trap::CapFault),
+            },
+            _ => Err(Trap::CapFault),
+        },
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        crate::powerbox::DispatchOutcome::InvokeJitFast { .. } => Err(Trap::CapFault),
+    }
+}
+
 /// Shared bounce target resolver for both [`CoopPump::bounce`] and [`run_parallel_bounce`]
 /// (Invariant 15).
 fn resolve_bounce_exec(world: &DomainWorld, target: u32, io: &[i64]) -> Result<ExecState, Trap> {
@@ -8970,6 +9046,49 @@ fn attach_parallel_tierup(
     let tier = world.runtime.parallel_tier()?;
     if world.is_durable_run() && !world.wasm_freeze_unwind() {
         return None;
+    }
+    // Stage 4 compile-once PIC `LinkedProgram` domain (root or §14 child, `#3557`, matching
+    // `CoopPump::attach_program_with`).
+    if let Some(fn_table) = world.bytecode_fn_table().filter(|t| t.is_linked()) {
+        let digest = world.module_digest.unwrap_or([0u8; 32]);
+        let mod_id = world
+            .runtime
+            .register_parallel_linked_program(world.domain.id, is_root);
+        let mem_ok = {
+            let img = world.image();
+            img.bytecode_mem
+                .as_ref()
+                .is_some_and(|bm| bm.one_span() && bm.foreign_id().is_none())
+        };
+        if !mem_ok {
+            return None;
+        }
+        let emit = world
+            .runtime
+            .parallel_linked_emit(mod_id, digest, &fn_table, world)?;
+        if emit.is_empty() {
+            return None;
+        }
+        let (entry_func, entry_args) = entry.unwrap_or((0, Vec::new()));
+        let pending = (is_child_spawn
+            && emit
+                .eligible
+                .get(entry_func as usize)
+                .copied()
+                .unwrap_or(false))
+        .then_some(PendingLeaf {
+            module: mod_id,
+            entry_func,
+            entry_args,
+            paged: emit.page_checked,
+            parks: false,
+            is_leaf: false,
+            resume: false,
+            resume_frame: None,
+        });
+        world.set_parallel_tier_info(mod_id, emit.clone());
+        exec.set_tierup(mod_id, emit);
+        return pending;
     }
     let prog = world.runtime.register_parallel_program(world, is_root);
     if let Some((_, _, ref m)) = prog {
@@ -9088,13 +9207,35 @@ pub(crate) fn prepare_parallel_root(
     signal: Option<Arc<crate::parallel::PumpSignal>>,
 ) -> Result<PreparedParallelRoot, Trap> {
     let world = DomainWorld::new(engine, cfg)?;
-    prepare_parallel_root_over_world(world, entry_func, args, false, signal)
+    prepare_parallel_root_over_world(world, None, entry_func, args, false, signal)
+}
+
+/// Build the root [`DomainWorld`] and [`PreparedParallelRoot`] for a Stage 4 compile-once PIC
+/// [`crate::LinkedProgram`] (`#3557`), sharing [`prepare_parallel_root_over_world`] (Invariant 15).
+pub(crate) fn prepare_parallel_root_linked(
+    prog: &crate::pic_link::LinkedProgram,
+    args: &[i64],
+    cfg: RunConfig,
+    signal: Option<Arc<crate::parallel::PumpSignal>>,
+) -> Result<PreparedParallelRoot, Trap> {
+    let (entry_lib, entry_func) = prog.entry();
+    let world = DomainWorld::new_linked(prog, entry_lib, entry_func, cfg)?;
+    prepare_parallel_root_over_world(
+        world,
+        Some(entry_lib as u32),
+        entry_func,
+        args,
+        false,
+        signal,
+    )
 }
 
 /// Prepare one parallel root call over an existing [`DomainWorld`] (shared by one-shot
-/// `ParallelRun::new`, `CoopPump` on `Engine::Cranelift`, and `DomainSession::begin_pump`).
+/// `ParallelRun::new`, `ParallelRun::new_linked`, `CoopPump` on `Engine::Cranelift`, and
+/// `DomainSession::begin_pump`).
 pub(crate) fn prepare_parallel_root_over_world(
     world: Arc<DomainWorld>,
+    linked_entry_lib: Option<u32>,
     entry_func: u32,
     args: &[i64],
     persistent_root: bool,
@@ -9122,7 +9263,11 @@ pub(crate) fn prepare_parallel_root_over_world(
         let img = world.image();
         match &img.engine {
             Engine::Bytecode(code) => {
-                let mut root_exec = match ExecState::new_entry(code, entry_func, args) {
+                let exec_res = match linked_entry_lib {
+                    Some(uid) => ExecState::new_unit_entry(Arc::clone(code), uid, entry_func, args),
+                    None => ExecState::new_entry(code, entry_func, args),
+                };
+                let mut root_exec = match exec_res {
                     Ok(e) => e,
                     Err(t) => {
                         drop(img);
@@ -9313,6 +9458,18 @@ pub(crate) fn run_parallel_bounce(
     target: u32,
     io: &mut [i64],
 ) -> Result<usize, Trap> {
+    if target & PIC_IMPORT_BOUNCE_TAG != 0 {
+        return dispatch_pic_import_bounce(
+            world,
+            carrier_id,
+            ctx,
+            kind,
+            target & !PIC_IMPORT_BOUNCE_TAG,
+            io,
+            fuel,
+            tls,
+        );
+    }
     if !world.metered
         && kind != ContextKind::GuestFiber
         && world.domain.poll_flags().is_empty()
@@ -11974,6 +12131,13 @@ pub(crate) fn spawn_child_domain(
                     return;
                 }
             };
+            let entry_slot = match linked_entry_lib {
+                Some(uid) => child
+                    .bytecode_fn_table()
+                    .and_then(|t| t.linked_got(uid).map(|g| g.ref_func_base + entry_func))
+                    .unwrap_or(entry_func),
+                None => entry_func,
+            };
             match parent.runtime.mode {
                 RunMode::Cooperative => {
                     let _ = lane_guard;
@@ -11986,7 +12150,7 @@ pub(crate) fn spawn_child_domain(
                             world: child,
                             exec: child_exec,
                             tls: 0,
-                            entry: Some((entry_func, entry_args)),
+                            entry: Some((entry_slot, entry_args)),
                             is_child_spawn: true,
                             thread_info: None,
                         });
@@ -12004,7 +12168,7 @@ pub(crate) fn spawn_child_domain(
                         let leaf = attach_parallel_tierup(
                             &child,
                             &mut child_exec,
-                            Some((entry_func, entry_args)),
+                            Some((entry_slot, entry_args)),
                             false,
                             true,
                         );
@@ -17465,78 +17629,22 @@ impl CoopPump {
         if let Some(ref stats) = world.observe_stats {
             stats.add_bounce();
         }
-        // Stage 4 PIC synchronous host-import bounce (`#3515` Slice 2): dispatch retained domain
-        // import `domain_import_slot` directly through `dispatch_cap_call` (Invariant 15).
+        // Stage 4 PIC synchronous host-import bounce (`#3515` Slice 2, `#3557`): dispatch retained
+        // domain import `domain_import_slot` via the shared `dispatch_pic_import_bounce` helper.
         if target & PIC_IMPORT_BOUNCE_TAG != 0 {
             let domain_import_slot = target & !PIC_IMPORT_BOUNCE_TAG;
             let mut tls_mut = tls;
-            let outcome = match domain_import_arity(&world, domain_import_slot) {
-                None => Err(Trap::CapFault),
-                Some((nparams, nresults)) => {
-                    if nparams > io.len() || nresults > io.len() {
-                        Err(Trap::CapFault)
-                    } else {
-                        let args: Vec<i64> = io[..nparams].to_vec();
-                        let mem_arc = world.guest_mem_arc();
-                        match crate::powerbox::dispatch_cap_call(
-                            &world,
-                            CarrierId(0),
-                            ctx,
-                            kind,
-                            0,
-                            temen_ir::CAP_IMPORT_TYPE_ID,
-                            domain_import_slot,
-                            &args,
-                            nresults as u8,
-                            &mut io[..nresults],
-                            &mut fuel,
-                            &mut tls_mut,
-                            false,
-                            mem_arc.as_deref(),
-                        ) {
-                            crate::powerbox::DispatchOutcome::Ready => Ok(Some(nresults)),
-                            crate::powerbox::DispatchOutcome::Trap(t) => Err(t),
-                            crate::powerbox::DispatchOutcome::Slow(slow) => match *slow {
-                                crate::powerbox::SlowDispatchOutcome::Result(res) => match res {
-                                    crate::CapResult::Ready0 => Ok(Some(0)),
-                                    crate::CapResult::Ready1(v) => {
-                                        if io.is_empty() {
-                                            Err(Trap::CapFault)
-                                        } else {
-                                            io[0] = v;
-                                            Ok(Some(1))
-                                        }
-                                    }
-                                    crate::CapResult::Ready2(a, b) => {
-                                        if io.len() < 2 {
-                                            Err(Trap::CapFault)
-                                        } else {
-                                            io[0] = a;
-                                            io[1] = b;
-                                            Ok(Some(2))
-                                        }
-                                    }
-                                    crate::CapResult::Kernel(CapOutcome::Ready(vals)) => {
-                                        if vals.len() > io.len() {
-                                            Err(Trap::CapFault)
-                                        } else {
-                                            io[..vals.len()].copy_from_slice(&vals);
-                                            Ok(Some(vals.len()))
-                                        }
-                                    }
-                                    crate::CapResult::Kernel(CapOutcome::Trap(t)) => Err(t),
-                                    _ => Err(Trap::CapFault),
-                                },
-                                _ => Err(Trap::CapFault),
-                            },
-                            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-                            crate::powerbox::DispatchOutcome::InvokeJitFast { .. } => {
-                                Err(Trap::CapFault)
-                            }
-                        }
-                    }
-                }
-            };
+            let outcome = dispatch_pic_import_bounce(
+                &world,
+                CarrierId(0),
+                ctx,
+                kind,
+                domain_import_slot,
+                io,
+                &mut fuel,
+                &mut tls_mut,
+            )
+            .map(Some);
             if let Some(ref mut pj) = self.pending_jit {
                 pj.entry.fuel = fuel;
                 pj.entry.task.tls = tls_mut;
