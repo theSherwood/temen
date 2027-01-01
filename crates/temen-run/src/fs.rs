@@ -147,6 +147,9 @@ struct HostFsState {
     /// charged to the domain the capability was granted to. (Its open files are bounded by the
     /// process's descriptors.)
     tables: HostCharge,
+    /// Reusable I/O bounce buffer (capped at [`COPY_CHUNK`]) so repeated `FS_READ`/`FS_WRITE`
+    /// calls neither allocate nor zero a fresh `Vec<u8>` on every op (`#3577`).
+    io_scratch: Vec<u8>,
 }
 
 impl HostFsState {
@@ -159,6 +162,7 @@ impl HostFsState {
             opendirs: Vec::new(),
             crash,
             tables: HostCharge::new(payer),
+            io_scratch: Vec::new(),
         }
     }
 
@@ -254,7 +258,11 @@ impl HostFsState {
                 }
                 // #2306 — a piece at a time, so a large read never costs the host more than a
                 // piece. A short read is the file's end (or a pipe's lull).
-                let mut piece = vec![0u8; (len as usize).min(COPY_CHUNK)];
+                let piece_len = (len as usize).min(COPY_CHUNK);
+                if self.io_scratch.len() < piece_len {
+                    self.io_scratch.resize(piece_len, 0);
+                }
+                let piece = &mut self.io_scratch[..piece_len];
                 let mut done = 0;
                 while done < len as usize {
                     let want = (len as usize - done).min(piece.len());
@@ -298,7 +306,11 @@ impl HostFsState {
                 if len_u == 0 {
                     return 0;
                 }
-                let mut piece = vec![0u8; (len as usize).min(COPY_CHUNK)];
+                let piece_len = (len as usize).min(COPY_CHUNK);
+                if self.io_scratch.len() < piece_len {
+                    self.io_scratch.resize(piece_len, 0);
+                }
+                let piece = &mut self.io_scratch[..piece_len];
                 let mut done = 0usize;
                 while done < len as usize {
                     let want = (len as usize - done).min(piece.len());
