@@ -3559,6 +3559,7 @@ impl CompiledKernelModule {
                             fb_ctx,
                             decls,
                             isa,
+                            None,
                         )
                     })
                     .map_err(|_| Trap::IndirectCallType)?
@@ -6942,6 +6943,10 @@ pub struct KernelCompileOpts<'a> {
     /// When present (and matching the `&IrModule` argument), avoids cloning the entire IR AST
     /// into `CompiledKernelModule::source_module` and `LazyFuncSource::Ast`.
     pub module_arc: Option<&'a Arc<IrModule>>,
+    /// Cranelift optimization level (`Speed` by default; `None` for `#3417` Slice 0 / `#3581`).
+    pub opt_level: crate::JitOptLevel,
+    /// Optional per-phase compile-time accumulators (`#3581`). Zero overhead when `None`.
+    pub phase_timings: Option<&'a crate::CompilePhaseTimings>,
 }
 
 impl Default for KernelCompileOpts<'_> {
@@ -6956,6 +6961,8 @@ impl Default for KernelCompileOpts<'_> {
             code_dir: None,
             precomputed_digest: None,
             module_arc: None,
+            opt_level: crate::JitOptLevel::Speed,
+            phase_timings: None,
         }
     }
 }
@@ -7025,6 +7032,8 @@ pub fn compile_kernel_module_with_opts(
         opts.min_reserved_log2,
         opts.lazy,
         None,
+        opts.opt_level,
+        opts.phase_timings,
     )?;
     if !replayed {
         crate::record_module_compile();
@@ -7068,6 +7077,7 @@ fn compute_min_reserved(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_kernel_cache_key(
     digest: &[u8; 32],
     bound_mode: BoundMode,
@@ -7076,13 +7086,18 @@ fn compute_kernel_cache_key(
     lazy_active: bool,
     demand_paged: bool,
     min_reserved: u64,
+    opt_level: crate::JitOptLevel,
 ) -> [u8; 32] {
     let mode_tag = match bound_mode {
         BoundMode::DynamicVmCtx => 0,
         BoundMode::BakedImmediate => 1,
     } | if freezable { 2 } else { 0 }
         | if is_pic { 4 } else { 0 }
-        | if lazy_active { 8 } else { 0 };
+        | if lazy_active { 8 } else { 0 }
+        | match opt_level {
+            crate::JitOptLevel::Speed => 0,
+            crate::JitOptLevel::None => 16,
+        };
     crate::code_dir::kernel_key(
         digest,
         mode_tag,
@@ -7275,6 +7290,7 @@ fn compile_kernel_from_wire_inner(
                 use_wire_lazy,
                 demand_paged,
                 min_reserved,
+                opts.opt_level,
             );
             dir.load(&key).filter(|emitted| {
                 emitted.func_count() == scanned.func_count()
@@ -7321,6 +7337,8 @@ fn compile_kernel_from_wire_inner(
                 precomputed_pic_facts: pic_facts,
                 require_replay: true,
             }),
+            opts.opt_level,
+            opts.phase_timings,
         )? {
             CompileUnitResult::Compiled(compiled, _replayed) => {
                 let mut compiled = *compiled;
@@ -7432,6 +7450,8 @@ fn compile_kernel_from_wire_inner(
             precomputed_pic_facts: pic_facts,
             require_replay: false,
         }),
+        opts.opt_level,
+        opts.phase_timings,
     )?;
     if let (true, Some(ref mut pm), Some(d)) = (is_library, compiled.pic_meta.as_mut(), digest) {
         pm.unit_digest = d;
@@ -7520,6 +7540,7 @@ pub fn compile_kernel_module_cached_with_opts(
             code_dir,
             precomputed_digest,
             module_arc: None,
+            ..Default::default()
         },
     )
 }
@@ -7883,7 +7904,9 @@ fn compile_one_guest_func(
     fb_ctx: &mut FunctionBuilderContext,
     decls: &cranelift_module::ModuleDeclarations,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
+    phase_timings: Option<&crate::CompilePhaseTimings>,
 ) -> Result<crate::validate::CheckedCode<'static>, KernelCompileError> {
+    let t_lower = phase_timings.map(|_| std::time::Instant::now());
     ctx.clear();
     ctx.func.signature = kernel_sig(&f.params, &f.results)?;
     if var_labels.is_some() {
@@ -7948,15 +7971,23 @@ fn compile_one_guest_func(
         &mut ctx.func,
         fb_ctx,
     )?;
+    if let (Some(pt), Some(t0)) = (phase_timings, t_lower) {
+        pt.lower_ns.fetch_add(
+            t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 
     let sret_n = uses_sret(&f.results).then_some(f.results.len() as u32);
-    crate::validate::compile_verified(
+    crate::validate::compile_verified_timed(
         isa,
         ctx,
         func_ids[idx],
         crate::validate::Entry::Guest(guest),
         callee,
         sret_n,
+        phase_timings.map(|pt| &pt.cranelift_ns),
+        phase_timings.map(|pt| &pt.validate_ns),
     )
     .map_err(|e| match e {
         crate::JitError::Rejected(msg) => KernelCompileError::Rejected(msg),
@@ -8051,6 +8082,8 @@ fn compile_kernel_unit_inner(
         min_reserved_log2,
         lazy,
         wire_source,
+        crate::JitOptLevel::Speed,
+        None,
     )
 }
 
@@ -8068,6 +8101,8 @@ fn compile_kernel_unit_inner_with_arc(
     min_reserved_log2: Option<u8>,
     lazy: bool,
     wire_source: Option<WireLazySource>,
+    opt_level: crate::JitOptLevel,
+    phase_timings: Option<&crate::CompilePhaseTimings>,
 ) -> Result<(CompiledKernelModule, bool), KernelCompileError> {
     match compile_kernel_unit_checked(
         module_input,
@@ -8082,6 +8117,8 @@ fn compile_kernel_unit_inner_with_arc(
         min_reserved_log2,
         lazy,
         wire_source,
+        opt_level,
+        phase_timings,
     )? {
         CompileUnitResult::Compiled(c, r) => Ok((*c, r)),
         CompileUnitResult::ReplayRejected => Err(KernelCompileError::Backend(
@@ -8104,6 +8141,8 @@ fn compile_kernel_unit_checked(
     min_reserved_log2: Option<u8>,
     lazy: bool,
     mut wire_source: Option<WireLazySource>,
+    opt_level: crate::JitOptLevel,
+    phase_timings: Option<&crate::CompilePhaseTimings>,
 ) -> Result<CompileUnitResult, KernelCompileError> {
     let m = module_input.as_ref();
     let has_pic_callees = if wire_source.is_some() {
@@ -8119,7 +8158,8 @@ fn compile_kernel_unit_checked(
         .as_mut()
         .and_then(|ws| ws.precomputed_pic_facts.take());
     let require_replay = wire_source.as_ref().is_some_and(|ws| ws.require_replay);
-    let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
+    let isa =
+        crate::jit_isa_for(opt_level).map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let (fuel_refill_tramp, freeze_begin_tramp, freeze_frame_tramp) = preserve_all_trampolines()?;
 
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
@@ -8457,6 +8497,7 @@ fn compile_kernel_unit_checked(
             lazy_active,
             demand_paged,
             min_reserved,
+            opt_level,
         );
         Some((dir, key))
     });
@@ -8595,10 +8636,12 @@ fn compile_kernel_unit_checked(
                             w_fb_ctx,
                             decls,
                             isa,
+                            phase_timings,
                         )
                     },
                 )?
             };
+            let t_define = phase_timings.map(|_| std::time::Instant::now());
 
             for (idx, checked) in compiled_funcs.into_iter().enumerate() {
                 #[cfg(all(
@@ -8686,6 +8729,13 @@ fn compile_kernel_unit_checked(
                     }
                 }
             }
+            if let (Some(pt), Some(t0)) = (phase_timings, t_define) {
+                pt.define_ns.fetch_add(
+                    t0.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            let t_tramp = phase_timings.map(|_| std::time::Instant::now());
             let compiled_tramps = {
                 let isa = jit.isa();
                 crate::par_try_map(
@@ -8726,6 +8776,12 @@ fn compile_kernel_unit_checked(
                 }
                 crate::validate::define_checked(&mut jit, tid, &checked).map_err(map_jit_err)?;
             }
+            if let (Some(pt), Some(t0)) = (phase_timings, t_tramp) {
+                pt.trampoline_ns.fetch_add(
+                    t0.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
         if lazy_active {
             if let Some(emitted) = keep_code {
@@ -8765,8 +8821,19 @@ fn compile_kernel_unit_checked(
         }
     }
 
+    let t_fin = phase_timings.map(|_| std::time::Instant::now());
     jit.finalize_definitions()
         .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
+    if let (Some(pt), Some(t0)) = (phase_timings, t_fin) {
+        pt.finalize_ns.fetch_add(
+            t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        pt.code_bytes
+            .fetch_add(code_bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        pt.func_count
+            .fetch_add(m.funcs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
 
     let mut code_lo = usize::MAX;
     let mut code_hi = 0usize;

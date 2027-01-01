@@ -690,6 +690,21 @@ pub(crate) fn compile_verified(
     callee: &(dyn Fn(u32) -> Option<Contract> + Sync),
     sret_results: Option<u32>,
 ) -> Result<CheckedCode<'static>, crate::JitError> {
+    compile_verified_timed(isa, ctx, id, entry, callee, sret_results, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_verified_timed(
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+    ctx: &mut cranelift_codegen::Context,
+    id: cranelift_module::FuncId,
+    entry: Entry,
+    callee: &(dyn Fn(u32) -> Option<Contract> + Sync),
+    sret_results: Option<u32>,
+    cranelift_ns: Option<&std::sync::atomic::AtomicU64>,
+    validate_ns: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<CheckedCode<'static>, crate::JitError> {
+    let t_cl = cranelift_ns.map(|_| std::time::Instant::now());
     let mut ctrl = cranelift_codegen::control::ControlPlane::default();
     ctx.compile(isa, &mut ctrl).map_err(|e| {
         crate::JitError::Backend(cranelift_module::ModuleError::from(e.inner).to_string())
@@ -703,12 +718,26 @@ pub(crate) fn compile_verified(
         .iter()
         .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, id))
         .collect();
+    if let (Some(acc), Some(t0)) = (cranelift_ns, t_cl) {
+        acc.fetch_add(
+            t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     let frame = Frame {
         stack_args: callee(id.as_u32()).and_then(|c| c.pops),
         sret_results,
     };
-    check_compiled(code, relocs, entry, callee, isa.default_call_conv(), frame)
-        .map_err(crate::JitError::Rejected)
+    let t_val = validate_ns.map(|_| std::time::Instant::now());
+    let res = check_compiled(code, relocs, entry, callee, isa.default_call_conv(), frame)
+        .map_err(crate::JitError::Rejected);
+    if let (Some(acc), Some(t0)) = (validate_ns, t_val) {
+        acc.fetch_add(
+            t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    res
 }
 
 /// The sole caller of `JITModule::define_function_bytes` (#2536): only a [`CheckedCode`] produced

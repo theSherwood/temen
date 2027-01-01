@@ -569,28 +569,72 @@ pub(crate) fn libcalls() -> [(&'static str, *const u8); 14] {
     ]
 }
 
+/// Cranelift optimization level for [`KernelCompileOpts`] (`#3581` / `#3417` Slice 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JitOptLevel {
+    /// Cranelift `opt_level = "speed"` (the production default).
+    #[default]
+    Speed,
+    /// Cranelift `opt_level = "none"` (fastalloc / unoptimized lowering, for startup-time
+    /// comparison and `#3417` Slice 0).
+    None,
+}
+
+/// Optional per-phase compile-time accumulators for [`KernelCompileOpts`] (`#3581`).
+///
+/// Parallel worker phases (`lower_ns`, `cranelift_ns`, `validate_ns`) sum CPU nanoseconds across
+/// worker threads; wall time is measured by the caller around `compile_kernel_module_with_opts`.
+#[derive(Debug, Default)]
+pub struct CompilePhaseTimings {
+    pub lower_ns: std::sync::atomic::AtomicU64,
+    pub cranelift_ns: std::sync::atomic::AtomicU64,
+    pub validate_ns: std::sync::atomic::AtomicU64,
+    pub define_ns: std::sync::atomic::AtomicU64,
+    pub trampoline_ns: std::sync::atomic::AtomicU64,
+    pub finalize_ns: std::sync::atomic::AtomicU64,
+    pub code_bytes: std::sync::atomic::AtomicU64,
+    pub func_count: std::sync::atomic::AtomicU64,
+}
+
 #[cfg_attr(loom, allow(dead_code))]
-pub(crate) fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, JitError> {
-    static CACHED_ISA: std::sync::OnceLock<Result<cranelift_codegen::isa::OwnedTargetIsa, String>> =
-        std::sync::OnceLock::new();
-    let res = CACHED_ISA.get_or_init(|| {
-        use cranelift_codegen::settings::{self, Configurable};
-        let mut flags = settings::builder();
-        let _ = flags.set("is_pic", "false");
-        let _ = flags.set("preserve_frame_pointers", "true");
-        let _ = flags.set("opt_level", "speed");
-        let _ = flags.set("enable_probestack", "false");
-        let per_pass = cfg!(any(debug_assertions, fuzzing));
-        let _ = flags.set("enable_verifier", if per_pass { "true" } else { "false" });
-        cranelift_native::builder()
-            .map_err(|e| e.to_string())?
-            .finish(settings::Flags::new(flags))
-            .map_err(|e| e.to_string())
-    });
+fn build_jit_isa(opt_level: &str) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut flags = settings::builder();
+    let _ = flags.set("is_pic", "false");
+    let _ = flags.set("preserve_frame_pointers", "true");
+    let _ = flags.set("opt_level", opt_level);
+    let _ = flags.set("enable_probestack", "false");
+    let per_pass = cfg!(any(debug_assertions, fuzzing));
+    let _ = flags.set("enable_verifier", if per_pass { "true" } else { "false" });
+    cranelift_native::builder()
+        .map_err(|e| e.to_string())?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg_attr(loom, allow(dead_code))]
+pub(crate) fn jit_isa_for(
+    opt_level: JitOptLevel,
+) -> Result<cranelift_codegen::isa::OwnedTargetIsa, JitError> {
+    static CACHED_SPEED: std::sync::OnceLock<
+        Result<cranelift_codegen::isa::OwnedTargetIsa, String>,
+    > = std::sync::OnceLock::new();
+    static CACHED_NONE: std::sync::OnceLock<
+        Result<cranelift_codegen::isa::OwnedTargetIsa, String>,
+    > = std::sync::OnceLock::new();
+    let res = match opt_level {
+        JitOptLevel::Speed => CACHED_SPEED.get_or_init(|| build_jit_isa("speed")),
+        JitOptLevel::None => CACHED_NONE.get_or_init(|| build_jit_isa("none")),
+    };
     match res {
         Ok(isa) => Ok(Arc::clone(isa)),
         Err(msg) => Err(JitError::Backend(msg.clone())),
     }
+}
+
+#[cfg_attr(loom, allow(dead_code))]
+pub(crate) fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, JitError> {
+    jit_isa_for(JitOptLevel::Speed)
 }
 
 /// Evaluate `work(i, &mut worker_state)` for `i in 0..n` across available CPU cores when
