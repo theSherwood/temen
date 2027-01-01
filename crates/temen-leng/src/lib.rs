@@ -1447,6 +1447,44 @@ const COMPUTE_LEAVES: &[ComputeLeaf] = &[
     ("trunc.", sig(&[F64], &[F64]), 102),
 ];
 
+/// Temen VM builtins matched by **exact `importc` C name and exact signature**, rather than by
+/// Nim proc symbol prefix — so any Nim module can bind them under whatever idiomatic Nim name it
+/// chooses (e.g. `proc fiberNew(fn: FiberProc; stack: pointer): int64 {.importc: "__vm_fiber_new".}`)
+/// and still share the C/LLVM `__vm_*` naming convention (Invariant #15).
+///
+/// Func order is [`POWERBOX_COMPUTE_SHIM`]'s. When a program never imports a fiber primitive,
+/// [`compute_shim_unit`] stubs funcs 103..=108 out so `Function::uses_fibers()` stays `false` and
+/// leaf/browser builds pay zero cost.
+///
+/// - `__vm_fiber_new(fn, stack) -> handle`: `fn` is a Nim `{.nimcall.}` proc value (`TyDesc::FnPtr`
+///   = `i32` funcref index), whose funcref ABI already prepends the leading `$sp` (`(i64, i64) ->
+///   i64`), matching `cont.new` directly; `stack` is the base pointer of the fiber's guest data
+///   stack (`sp + frame_size` grows upward).
+/// - `__vm_fiber_resume` / `__vm_fiber_resume_block`: `(handle, arg, status_out) -> val`, writing
+///   `cont.resume`'s `i32` status (`0` = suspended, `1` = returned, `3` = `FIBER_PARKED`,
+///   `-EBADF` = spent) through `status_out` and returning the yielded/returned `i64`.
+/// - `__vm_fiber_suspend(val) -> next_arg`: suspends the current fiber back to its resumer.
+/// - `__vm_fiber_notify(post) -> 0 | -errno` / `__vm_fiber_ready_pop() -> handle | -1`:
+///   `self_op::FIBER_NOTIFY` (17) and `self_op::FIBER_READY_POP` (18) for event-driven wakeups.
+const VM_BUILTIN_LEAVES: &[(&str, ComputeSig, u32)] = &[
+    ("__vm_fiber_new", (&[I32, I64], &[I64]), 103),
+    ("__vm_fiber_resume", (&[I64, I64, I64], &[I64]), 104),
+    ("__vm_fiber_resume_block", (&[I64, I64, I64], &[I64]), 105),
+    ("__vm_fiber_suspend", (&[I64], &[I64]), 106),
+    ("__vm_fiber_notify", (&[I32], &[I32]), 107),
+    ("__vm_fiber_ready_pop", (&[], &[I64]), 108),
+];
+
+/// The shim func serving a Temen VM builtin whose `importc` C name is `c_name`, if its signature
+/// matches `want` exactly. Fail-closed (`None`) on any signature mismatch.
+fn vm_builtin_leaf_index(c_name: &str, want: Option<(&[ValType], &[ValType])>) -> Option<u32> {
+    let (gp, gr) = want?;
+    VM_BUILTIN_LEAVES
+        .iter()
+        .find(|(name, (wp, wr), _)| *name == c_name && *wp == gp && *wr == gr)
+        .map(|(_, _, idx)| *idx)
+}
+
 /// The C symbols the **prebuilt guest libc** ([`nim_libc_units`]) serves for a nim program — the
 /// bottom-edge leaves whose real implementation is far too large to hand-write as Temen text the way
 /// [`POWERBOX_COMPUTE_SHIM`] does: C's `snprintf` (nim's `formatBiggestFloat` needs `%#.*g`/`%#.*e`/
@@ -3431,10 +3469,19 @@ fn nim_compute_exports(
         .position(|u| u.stem.starts_with("sysv"))
         .ok_or_else(|| LengError::Malformed("no `system` unit (stem `sysv…`) to link".into()))?;
     let sys_obj = &program[1 + sys].module;
+    let importc_leaves = importc_leaves_of(units)?;
     let mut compute_exports: Vec<(String, u32)> = Vec::new();
     let widen = |m: &Module, exports: &mut Vec<(String, u32)>| {
         for imp in &m.imports {
-            if let Some(i) = compute_leaf_index(&imp.name, import_sig(m, imp)) {
+            let sig = import_sig(m, imp);
+            let leaf = compute_leaf_index(&imp.name, sig).or_else(|| {
+                let c_name = importc_leaves
+                    .iter()
+                    .find(|(sym, _)| *sym == imp.name)
+                    .map(|(_, c)| c.as_str())?;
+                vm_builtin_leaf_index(c_name, sig)
+            });
+            if let Some(i) = leaf {
                 if exports.iter().all(|(n, _)| n != &imp.name) {
                     exports.push((imp.name.clone(), i));
                 }
@@ -4612,6 +4659,129 @@ block 10 (v0: i64, v1: i64) {
             assert!(
                 matches!(&run, Ok(Outcome::Returned(v)) if v[..] == [Value::I64(0)]),
                 "{backend:?}: HEAP_GROW failed to coexist with vm_map_any obstacle: {run:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vm_builtin_leaves_match_compute_shim_shapes_and_stub_cleanly() {
+        let shim = temen_text::parse_module(POWERBOX_COMPUTE_SHIM).expect("shim parses");
+        // Every VM_BUILTIN_LEAVES row must match the parsed shim func's exact signature,
+        // and wrong signatures must fail closed (None).
+        for &(name, (params, results), idx) in VM_BUILTIN_LEAVES {
+            let f = &shim.funcs[idx as usize];
+            assert_eq!(f.params, params, "{name} params mismatch at func {idx}");
+            assert_eq!(f.results, results, "{name} results mismatch at func {idx}");
+            assert_eq!(
+                vm_builtin_leaf_index(name, Some((params, results))),
+                Some(idx)
+            );
+            assert_eq!(
+                vm_builtin_leaf_index(
+                    name,
+                    Some((&[ValType::I32, ValType::I32, ValType::I32], results))
+                ),
+                None,
+                "{name} must fail closed on signature mismatch"
+            );
+        }
+        // When no fiber leaf is exported, stub_unreachable_funcs removes all fiber ops so
+        // non-fiber programs keep `uses_fibers() == false`.
+        let non_fiber = compute_shim_unit(vec![("malloc".into(), 0)]).expect("non-fiber shim");
+        assert!(
+            !non_fiber.module.funcs.iter().any(|f| f.uses_fibers()),
+            "stubbed compute shim must not retain fiber ops"
+        );
+        // When fiber leaves ARE exported, the real fiber ops stay live.
+        let with_fibers = compute_shim_unit(vec![
+            ("__vm_fiber_new".into(), 103),
+            ("__vm_fiber_resume".into(), 104),
+            ("__vm_fiber_suspend".into(), 106),
+        ])
+        .expect("fiber shim");
+        assert!(
+            with_fibers.module.funcs.iter().any(|f| f.uses_fibers()),
+            "live fiber exports must keep fiber ops"
+        );
+    }
+
+    #[test]
+    fn fiber_primitives_link_and_run_on_both_engines() {
+        use temen_run::{Backend, Outcome, RunConfig, Value};
+        // Minimal guest module using __vm_fiber_new / _resume / _suspend / _notify / _ready_pop:
+        // fiber entry adds 10 to its first arg, suspends that, then returns (second_arg + 1).
+        let driver_ir = "\
+memory 16
+import 0 \"__vm_fiber_new\" (i32, i64) -> (i64)
+import 1 \"__vm_fiber_resume\" (i64, i64, i64) -> (i64)
+import 2 \"__vm_fiber_suspend\" (i64) -> (i64)
+import 3 \"__vm_fiber_notify\" (i32) -> (i32)
+import 4 \"__vm_fiber_ready_pop\" () -> (i64)
+data 32768 \"\\x00\\x00\\x00\\x00\"
+
+func () -> (i64) {
+block 0 () {
+  v0 = ref.func 1
+  v1 = i64.const 49152
+  v2 = call.import 0 (v0, v1)
+  v3 = data.self 32768
+  v4 = i64.const 32
+  v5 = call.import 1 (v2, v4, v3)
+  v6 = i32.load v3
+  v7 = i64.const 100
+  v8 = call.import 1 (v2, v7, v3)
+  v9 = i32.load v3
+  v10 = i32.const -1
+  v11 = call.import 3 (v10)
+  v12 = call.import 4 ()
+  ; Pack: v5 (42) * 1000 + v8 (101) + v6 (0) + v9 (1) + v11 (0) + v12 (-1) = 42101
+  v13 = i64.const 1000
+  v14 = i64.mul v5 v13
+  v15 = i64.add v14 v8
+  v16 = i64.extend_i32_s v6
+  v17 = i64.add v15 v16
+  v18 = i64.extend_i32_s v9
+  v19 = i64.add v17 v18
+  v20 = i64.extend_i32_s v11
+  v21 = i64.add v19 v20
+  v22 = i64.add v21 v12
+  return v22
+  }
+}
+
+func (i64, i64) -> (i64) {
+block 0 (v0: i64, v1: i64) {
+  v2 = i64.const 10
+  v3 = i64.add v1 v2
+  v4 = call.import 2 (v3)
+  v5 = i64.const 1
+  v6 = i64.add v4 v5
+  return v6
+  }
+}";
+        let driver = temen_ir::LinkUnit {
+            module: temen_text::parse_module(driver_ir).expect("driver parses"),
+            exports: vec![("_start".into(), 0)],
+            data_exports: vec![],
+        };
+        let shim = compute_shim_unit(
+            VM_BUILTIN_LEAVES
+                .iter()
+                .map(|&(name, _, idx)| (name.to_string(), idx))
+                .collect(),
+        )
+        .expect("fiber compute shim");
+        let grow = heap_grow_unit().expect("heap grow");
+        let linked = temen_ir::link_with_manifest(&[driver, shim, grow]).expect("links");
+        temen_verify::verify_module(&linked).expect("verifies");
+        for backend in [Backend::Bytecode, Backend::Jit] {
+            let run = temen_run::instantiate(linked.clone())
+                .expect("instantiates")
+                .run(backend, &RunConfig::default())
+                .map(|r| r.outcome);
+            assert!(
+                matches!(&run, Ok(Outcome::Returned(v)) if v[..] == [Value::I64(42101)]),
+                "{backend:?}: fiber primitives returned unexpected outcome: {run:?}"
             );
         }
     }
