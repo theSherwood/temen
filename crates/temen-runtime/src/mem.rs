@@ -1344,16 +1344,44 @@ impl BytecodeMem {
             self.map_version.fetch_add(1, Ordering::Release);
             return Ok(());
         }
+        self.commit_anon_span(&mut st, offset, span_len, first, last, rounded_end, prot)
+    }
+
+    /// Commit, zero (skipping redundant re-zeroing of freshly grown `Growable`/`Foreign` tails),
+    /// update protections, sync live SoftMMU PTEs, and bump `map_version` for an anonymous span.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_anon_span(
+        &self,
+        st: &mut MemState,
+        addr: u64,
+        span_len: u64,
+        first: u64,
+        last: u64,
+        rounded_end: u64,
+        prot: PageProt,
+    ) -> Result<(), i64> {
+        let page = self.page_size;
         let prev_base = self.region.raw_base();
-        if self.region.can_grow()
-            && rounded_end > self.region.len()
-            && !self.region.grow_to(rounded_end)
-        {
+        let prev_len = self.region.len();
+        let grew = self.region.can_grow() && rounded_end > prev_len;
+        if grew && !self.region.grow_to(rounded_end) {
             return Err(errno::ENOMEM);
         }
-        self.commit_pooled_pages(&st, first, last)?;
         let relocated = prev_base != self.region.raw_base();
-        self.region.zero(offset, span_len);
+        self.commit_pooled_pages(st, first, last)?;
+        if grew {
+            // `Growable::grow` / `ForeignOps::grow` already zero-initialize `[prev_len, rounded_end)`;
+            // only zero any reused prefix below `prev_len`, and mark the newly grown tail dirty.
+            if addr < prev_len {
+                self.region.zero(addr, prev_len - addr);
+            }
+            let tail_lo = addr.max(prev_len);
+            if rounded_end > tail_lo {
+                self.region.mark_dirty_range(tail_lo, rounded_end - tail_lo);
+            }
+        } else {
+            self.region.zero(addr, span_len);
+        }
         st.prots.set_range(first, last + 1, prot);
         let old = self.mapped();
         let new_mapped = if rounded_end > old {
@@ -1364,9 +1392,9 @@ impl BytecodeMem {
         };
         st.recompute_all_rw(self.null_guard, new_mapped, page);
         if relocated {
-            self.sync_live_pagestate_all(&st);
+            self.sync_live_pagestate_all(st);
         } else {
-            self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
+            self.sync_live_pagestate_range(st, first as usize, (last + 1) as usize);
         }
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
@@ -1697,33 +1725,9 @@ impl GuestMem for BytecodeMem {
             return Ok(addr);
         }
         let rounded_end = addr.checked_add(span_len).ok_or(errno::EINVAL)?;
-        let prev_base = self.region.raw_base();
-        if self.region.can_grow()
-            && rounded_end > self.region.len()
-            && !self.region.grow_to(rounded_end)
-        {
-            return Err(errno::ENOMEM);
-        }
-        let relocated = prev_base != self.region.raw_base();
         let first = addr / page;
         let last = rounded_end / page - 1;
-        self.commit_pooled_pages(&st, first, last)?;
-        self.region.zero(addr, span_len);
-        st.prots.set_range(first, last + 1, prot);
-        let old = self.mapped();
-        let new_mapped = if rounded_end > old {
-            self.mapped.store(rounded_end, Ordering::Release);
-            rounded_end
-        } else {
-            old
-        };
-        st.recompute_all_rw(self.null_guard, new_mapped, page);
-        if relocated {
-            self.sync_live_pagestate_all(&st);
-        } else {
-            self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
-        }
-        self.map_version.fetch_add(1, Ordering::Release);
+        self.commit_anon_span(&mut st, addr, span_len, first, last, rounded_end, prot)?;
         Ok(addr)
     }
 
@@ -2302,5 +2306,93 @@ mod tests {
             .expect("recycled frames satisfy map_anon");
         assert_eq!(region.live_frame_bytes(), Some(fill_pages * page));
         assert_eq!(region.pool_slab_bytes(), Some(cap_bytes));
+    }
+
+    /// Regression test & microbenchmark for `#2456` (362 `vm_map_any` growths of 768 KiB = 278 MiB
+    /// on `BytecodeMem` across `Mapped`, `Mapped + live_pagestate`, and `Growable + live_pagestate`),
+    /// plus a reuse-after-unmap zeroing pin for `commit_anon_span`.
+    #[test]
+    fn vm_map_any_growth_362_spans_2456() {
+        use std::time::Instant;
+        let page = host_page_size();
+        let n_growths = 362u64;
+        let chunk = 768u64 * 1024;
+        let lo = 1u64 << 17;
+        let hi = 1u64 << 30;
+
+        // 1. Native `Mapped` backing (default on Unix), no live PTE table.
+        let mapped_ms = {
+            let bm = BytecodeMem::new(17, 30, &[]).expect("mapped");
+            let t0 = Instant::now();
+            for _ in 0..n_growths {
+                let va = bm
+                    .map_anon_any(lo, hi, chunk, page, PageProt::Rw)
+                    .expect("mapped map_anon_any");
+                bm.write_bytes(va, &[0x5a]).expect("touch mapped");
+            }
+            let elapsed = t0.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(bm.mapped(), lo + n_growths * chunk);
+            assert!(
+                bm.page_run_count() <= 4,
+                "contiguous growths must coalesce into O(1) runs, got {}",
+                bm.page_run_count()
+            );
+            elapsed
+        };
+
+        // 2. Native `Mapped` backing with live SoftMMU PTE table armed.
+        let pte_ms = {
+            let bm = BytecodeMem::new(17, 30, &[]).expect("mapped pte");
+            let _ = bm.live_pagestate();
+            let t1 = Instant::now();
+            for _ in 0..n_growths {
+                let va = bm
+                    .map_anon_any(lo, hi, chunk, page, PageProt::Rw)
+                    .expect("pte map_anon_any");
+                bm.write_bytes(va, &[0x5a]).expect("touch pte");
+            }
+            let elapsed = t1.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(bm.mapped(), lo + n_growths * chunk);
+            assert!(bm.page_run_count() <= 4);
+            elapsed
+        };
+
+        // 3. `Growable` backing (browser/heap style) with live SoftMMU PTE table armed.
+        let grow_ms = {
+            let g_region = Arc::new(Region::growable(1 << 17, page).expect("growable"));
+            let bm = BytecodeMem::new_over_region(g_region, 17, 30, &[]).expect("growable bm");
+            let _ = bm.live_pagestate();
+            let t2 = Instant::now();
+            let mut last_va = 0u64;
+            for _ in 0..n_growths {
+                let va = bm
+                    .map_anon_any(lo, hi, chunk, page, PageProt::Rw)
+                    .expect("growable map_anon_any");
+                bm.write_bytes(va, &[0x5a]).expect("touch growable");
+                last_va = va;
+            }
+            let elapsed = t2.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(bm.mapped(), lo + n_growths * chunk);
+            assert!(bm.page_run_count() <= 4);
+            // Reuse-after-unmap pin: a span below `prev_len` (and one straddling `prev_len`)
+            // MUST be zeroed cleanly even though `commit_anon_span` skips re-zeroing freshly
+            // grown tails.
+            bm.unmap_range(last_va, chunk).expect("unmap last span");
+            let remapped = bm
+                .map_anon_any(lo, hi, chunk + page, page, PageProt::Rw)
+                .expect("remap straddling prev_len");
+            assert_eq!(remapped, last_va);
+            let mut b = [0xffu8; 1];
+            bm.read_bytes(remapped, &mut b).expect("read remapped");
+            assert_eq!(b[0], 0, "reused Growable prefix must be zeroed");
+            elapsed
+        };
+
+        eprintln!(
+            "#2456 362x768KiB map_anon_any: mapped={mapped_ms:.2}ms ({:.1}us/op), mapped+pte={pte_ms:.2}ms ({:.1}us/op), growable+pte={grow_ms:.2}ms ({:.1}us/op)",
+            mapped_ms * 1e3 / n_growths as f64,
+            pte_ms * 1e3 / n_growths as f64,
+            grow_ms * 1e3 / n_growths as f64,
+        );
     }
 }

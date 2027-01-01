@@ -3891,8 +3891,20 @@ fn transfer_slice_into(
                     });
                 }
                 if dst < 31 {
+                    let page = crate::mem::page_size() as u64;
+                    let reserved_is_guard = ctx.guest.window.is_some_and(|w| {
+                        w.min_reserved >= page && w.min_reserved.is_multiple_of(page)
+                    });
                     let (f, kept) = eval_add_sub_reg(
-                        lhs_f, rhs_f, lhs_sym, rhs_sym, shift, amount, is_sub, is64,
+                        lhs_f,
+                        rhs_f,
+                        lhs_sym,
+                        rhs_sym,
+                        shift,
+                        amount,
+                        is_sub,
+                        is64,
+                        reserved_is_guard,
                     );
                     set_reg(state, &mut sym, &mut next_id, cset_pred, dst, f, kept);
                 }
@@ -3939,6 +3951,10 @@ fn transfer_slice_into(
                 }
                 let dst_sp = !sets_flags;
                 if dst < 31 || dst_sp {
+                    let page = crate::mem::page_size() as u64;
+                    let reserved_is_guard = ctx.guest.window.is_some_and(|w| {
+                        w.min_reserved >= page && w.min_reserved.is_multiple_of(page)
+                    });
                     let (f, kept) = eval_add_sub_reg(
                         lhs_f,
                         rhs_f,
@@ -3948,6 +3964,7 @@ fn transfer_slice_into(
                         0,
                         is_sub,
                         is64,
+                        reserved_is_guard,
                     );
                     set_reg(state, &mut sym, &mut next_id, cset_pred, dst, f, kept);
                 }
@@ -4685,6 +4702,7 @@ fn eval_add_sub_reg(
     amount: u8,
     is_sub: bool,
     is64: bool,
+    reserved_is_guard: bool,
 ) -> (Fact, Option<Sym>) {
     if !is64 {
         return (Fact::Bounded(1u64 << 32), None);
@@ -4724,6 +4742,9 @@ fn eval_add_sub_reg(
         (Fact::MemBase, idx) | (idx, Fact::MemBase) => match idx {
             Fact::DynConfined { margin, .. } => (Fact::DynWinPtr(margin), None),
             Fact::MemGuard => (Fact::DynWinPtr(crate::mem::trailing_guard() as u64), None),
+            Fact::MemReserved if reserved_is_guard => {
+                (Fact::DynWinPtr(crate::mem::trailing_guard() as u64), None)
+            }
             _ => (max_value(idx).map_or(Fact::Unknown, Fact::WinPtr), None),
         },
         (Fact::WinPtr(m), idx) | (idx, Fact::WinPtr(m)) => match idx {
@@ -4732,6 +4753,12 @@ fn eval_add_sub_reg(
                 Fact::DynWinPtr((crate::mem::trailing_guard() as u64) - m),
                 None,
             ),
+            Fact::MemReserved if reserved_is_guard && (crate::mem::trailing_guard() as u64) > m => {
+                (
+                    Fact::DynWinPtr((crate::mem::trailing_guard() as u64) - m),
+                    None,
+                )
+            }
             _ => (
                 max_value(idx)
                     .and_then(|k| m.checked_add(k))
@@ -4939,24 +4966,33 @@ fn eval_csel(
                 };
                 (v as u64).checked_sub(k)
             })?;
-            // Static constant limit (`BakedImmediate` or `br_table`):
-            if let Some(lim) = lim_op.konst {
-                let excl = if strict_lt { lim } else { lim.checked_add(1)? };
-                let bound = excl.checked_add(delta)?;
-                if let Fact::Const(g) = oob_fact {
-                    if g >= 0 {
-                        let gu = g as u64;
-                        return Some(if gu < bound {
-                            Fact::Bounded(bound)
-                        } else {
-                            Fact::Confined { bound, guard: gu }
-                        });
+            // Static constant limit (`BakedImmediate` or `br_table`). Skip when `x_op` is
+            // `MemReserved`/`DynLimit`: `min(K, MemReserved)` is DynamicVmCtx D63 confinement
+            // of constant address `K` (handled on the swapped pair below), not a static clamp.
+            if !matches!(x_op.fact, Fact::MemReserved | Fact::DynLimit(_)) {
+                if let Some(lim) = lim_op.konst {
+                    let excl = if strict_lt { lim } else { lim.checked_add(1)? };
+                    let bound = excl.checked_add(delta)?;
+                    if let Fact::Const(g) = oob_fact {
+                        if g >= 0 {
+                            let gu = g as u64;
+                            return Some(if gu < bound {
+                                Fact::Bounded(bound)
+                            } else {
+                                Fact::Confined { bound, guard: gu }
+                            });
+                        }
                     }
                 }
             }
             // Dynamic limit (`BoundMode::DynamicVmCtx`): `x < MemReserved` or `x < DynLimit(sub)`
-            // with `oob_fact == Fact::MemGuard`.
-            if is64 && cmp.is64 && oob_fact == Fact::MemGuard {
+            // with `oob_fact == Fact::MemGuard` (or `Fact::MemReserved` when `min_reserved`
+            // guarantees a page-aligned reservation `>= page_size`).
+            let reserved_is_guard = window
+                .is_some_and(|w| w.min_reserved >= page && w.min_reserved.is_multiple_of(page));
+            let oob_is_guard =
+                oob_fact == Fact::MemGuard || (reserved_is_guard && oob_fact == Fact::MemReserved);
+            if is64 && cmp.is64 && oob_is_guard {
                 let sub = match lim_op.fact {
                     Fact::MemReserved => Some(0u64),
                     Fact::DynLimit(s) => Some(s),
@@ -4966,10 +5002,7 @@ fn eval_csel(
                 // `mem_guard == mem_reserved` is immediately followed by `trailing_guard` bytes of
                 // `PROT_NONE`, so `x < mem_reserved ? x : mem_guard` has full `trailing_guard`
                 // reach (enabling D74 `CheckedBases` sharing under `DynamicVmCtx`, #3285).
-                let guard_at_reserved = lim_op.fact == Fact::MemReserved
-                    && window.is_some_and(|w| {
-                        w.min_reserved >= page && w.min_reserved.is_multiple_of(page)
-                    });
+                let guard_at_reserved = lim_op.fact == Fact::MemReserved && reserved_is_guard;
                 let margin = if guard_at_reserved && delta == 0 && strict_lt {
                     crate::mem::trailing_guard() as u64
                 } else if strict_lt {
@@ -5681,6 +5714,13 @@ fn check_mem_access(
             let bf = reg_fact(state, base, true);
             let idx_raw = reg_fact(state, index, false);
             let idx_eff = apply_extend(idx_raw, extend, shift);
+            let page = crate::mem::page_size() as u64;
+            let reserved_is_guard = ctx
+                .guest
+                .window
+                .is_some_and(|w| w.min_reserved >= page && w.min_reserved.is_multiple_of(page));
+            let is_guard =
+                |f: Fact| f == Fact::MemGuard || (reserved_is_guard && f == Fact::MemReserved);
             match bf {
                 Fact::MemBase => {
                     // Dynamic window access `[mem_base, idx]` (unshifted 64-bit `DynConfined` or
@@ -5690,7 +5730,7 @@ fn check_mem_access(
                             check_dyn_window_access(margin, 0, w, at, &ctx.guest, findings);
                             return;
                         }
-                        if idx_raw == Fact::MemGuard {
+                        if is_guard(idx_raw) {
                             check_dyn_window_access(
                                 crate::mem::trailing_guard() as u64,
                                 0,
@@ -5722,7 +5762,7 @@ fn check_mem_access(
                                     );
                                     return;
                                 }
-                                Fact::MemGuard => {
+                                f if is_guard(f) => {
                                     check_dyn_window_access(
                                         crate::mem::trailing_guard() as u64,
                                         disp,
@@ -5817,7 +5857,7 @@ fn check_mem_access(
                         check_dyn_window_access(margin, 0, w, at, &ctx.guest, findings);
                         return;
                     }
-                    if bf == Fact::MemGuard {
+                    if is_guard(bf) {
                         check_dyn_window_access(
                             crate::mem::trailing_guard() as u64,
                             0,
@@ -6485,6 +6525,37 @@ mod tests {
         assert!(
             has(&f, "unconfined indexed window access"),
             "clobbered slot_copies tie escaped rejection: {f:?}"
+        );
+
+        // 16. Direct `MemReserved` OOB guard without `umax` when `min_reserved` is a page-aligned
+        //     multiple `>= page_size` (#3578): accepted for `dyn_guest`, rejected when
+        //     `min_reserved == 0` (PIC / guest-JIT units).
+        let direct_guard = words_to_bytes(&[
+            0xF940_0C48, // ldr x8, [x2, #24]       (MemBase)
+            0xF940_1049, // ldr x9, [x2, #32]       (MemReserved)
+            0xEB09_009F, // cmp x4, x9
+            0x9A84_212A, // csel x10, x9, x4, hs    (OOB -> MemReserved directly)
+            0xF86A_6900, // ldr x0, [x8, x10]
+            0xD65F_03C0, // ret
+        ]);
+        let f_ok = check(&direct_guard, &[], Entry::Guest(&dyn_guest), frame0);
+        assert!(
+            f_ok.is_empty(),
+            "aarch64 direct MemReserved guard with page-aligned min_reserved rejected: {f_ok:?}"
+        );
+        let dyn_zero = Guest {
+            window: Some(WindowLayout {
+                mask: 0xffff,
+                guard_offset: 0x10000,
+                min_reserved: 0,
+                pages: 0,
+            }),
+            ..dyn_guest
+        };
+        let f_zero = check(&direct_guard, &[], Entry::Guest(&dyn_zero), frame0);
+        assert!(
+            has(&f_zero, "unconfined indexed window access"),
+            "aarch64 direct MemReserved guard with min_reserved == 0 escaped rejection: {f_zero:?}"
         );
     }
 
