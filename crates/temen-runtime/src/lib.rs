@@ -999,6 +999,7 @@ pub fn compile_cranelift_with_full_opts(
             code_dir,
             precomputed_digest,
             module_arc: None,
+            ..Default::default()
         },
     )
 }
@@ -1476,6 +1477,7 @@ impl CodeCache {
                         code_dir: self.disk_dir.as_ref(),
                         precomputed_digest: Some(digest),
                         module_arc: None,
+                        ..Default::default()
                     },
                 )
             },
@@ -1572,6 +1574,7 @@ impl CodeCache {
                         code_dir: self.disk_dir.as_ref(),
                         precomputed_digest: Some(digest),
                         module_arc,
+                        ..Default::default()
                     },
                 )
             },
@@ -1720,6 +1723,7 @@ pub fn run_cranelift(
                 code_dir: None,
                 precomputed_digest: None,
                 module_arc: None,
+                ..Default::default()
             },
         )?,
     };

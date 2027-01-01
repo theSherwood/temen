@@ -499,8 +499,180 @@ block 3 (v20: i64) {
     n_span: None,
 };
 
+/// `(i64 n) -> i64`: repeated 48-byte `mem.copy` between distinct slots in `[16384, 49152)` (#3010).
+/// Measures the JIT's bulk-memory copy lowering (`krt_mem_copy` vs inline small-copy, #3575) against
+/// Wasmtime's `memory.copy` on wasm32 and wasm64.
+const MEMCOPY_SMALL: Kernel = Kernel {
+    name: "memcopy_small",
+    ir: "\
+memory 16
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 0
+  v2 = i64.const 0
+  br 1(v0, v1, v2)
+}
+block 1 (v3: i64, v4: i64, v5: i64) {
+  v6 = i64.ge_s v5 v3
+  br_if v6 3(v4) 2(v3, v4, v5)
+}
+block 2 (v7: i64, v8: i64, v9: i64) {
+  v10 = i64.const 255
+  v11 = i64.and v9 v10
+  v12 = i64.const 64
+  v13 = i64.mul v11 v12
+  v14 = i64.const 16384
+  v15 = i64.add v13 v14
+  v16 = i64.const 32768
+  v17 = i64.add v13 v16
+  i64.store v15 v9
+  v18 = i64.const 48
+  mem.copy v17 v15 v18
+  v19 = i64.load v17
+  v20 = i64.add v8 v19
+  v21 = i64.const 1
+  v22 = i64.add v9 v21
+  br 1(v7, v20, v22)
+}
+block 3 (v23: i64) {
+  return v23
+}
+}
+",
+    wat32: r#"
+(module
+  (memory 1)
+  (func (export "run") (param $n i64) (result i64)
+    (local $acc i64) (local $i i64) (local $off i32) (local $src i32) (local $dst i32)
+    (block $done
+      (loop $loop
+        (br_if $done (i64.ge_s (local.get $i) (local.get $n)))
+        (local.set $off (i32.mul (i32.and (i32.wrap_i64 (local.get $i)) (i32.const 255)) (i32.const 64)))
+        (local.set $src (i32.add (local.get $off) (i32.const 16384)))
+        (local.set $dst (i32.add (local.get $off) (i32.const 32768)))
+        (i64.store (local.get $src) (local.get $i))
+        (memory.copy (local.get $dst) (local.get $src) (i32.const 48))
+        (local.set $acc (i64.add (local.get $acc) (i64.load (local.get $dst))))
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $loop)))
+    (local.get $acc)))
+"#,
+    wat64: Some(
+        r#"
+(module
+  (memory i64 1)
+  (func (export "run") (param $n i64) (result i64)
+    (local $acc i64) (local $i i64) (local $off i64) (local $src i64) (local $dst i64)
+    (block $done
+      (loop $loop
+        (br_if $done (i64.ge_s (local.get $i) (local.get $n)))
+        (local.set $off (i64.mul (i64.and (local.get $i) (i64.const 255)) (i64.const 64)))
+        (local.set $src (i64.add (local.get $off) (i64.const 16384)))
+        (local.set $dst (i64.add (local.get $off) (i64.const 32768)))
+        (i64.store (local.get $src) (local.get $i))
+        (memory.copy (local.get $dst) (local.get $src) (i64.const 48))
+        (local.set $acc (i64.add (local.get $acc) (i64.load (local.get $dst))))
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $loop)))
+    (local.get $acc)))
+"#,
+    ),
+    native: Some(native_memcopy_small),
+    n_span: None,
+};
+
+/// `(i64 n) -> i64`: repeated 48-byte `mem.fill` in `[16384, 32768)` (#3010).
+/// Measures the JIT's bulk-memory fill lowering (`krt_mem_fill` vs inline small-fill, #3575) against
+/// Wasmtime's `memory.fill` on wasm32 and wasm64.
+const MEMFILL_SMALL: Kernel = Kernel {
+    name: "memfill_small",
+    ir: "\
+memory 16
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 0
+  v2 = i64.const 0
+  br 1(v0, v1, v2)
+}
+block 1 (v3: i64, v4: i64, v5: i64) {
+  v6 = i64.ge_s v5 v3
+  br_if v6 3(v4) 2(v3, v4, v5)
+}
+block 2 (v7: i64, v8: i64, v9: i64) {
+  v10 = i64.const 255
+  v11 = i64.and v9 v10
+  v12 = i64.const 64
+  v13 = i64.mul v11 v12
+  v14 = i64.const 16384
+  v15 = i64.add v13 v14
+  v16 = i32.wrap_i64 v11
+  v17 = i64.const 48
+  mem.fill v15 v16 v17
+  v18 = i64.const 40
+  v19 = i64.add v15 v18
+  v20 = i64.load v19
+  v21 = i64.add v8 v20
+  v22 = i64.const 1
+  v23 = i64.add v9 v22
+  br 1(v7, v21, v23)
+}
+block 3 (v24: i64) {
+  return v24
+}
+}
+",
+    wat32: r#"
+(module
+  (memory 1)
+  (func (export "run") (param $n i64) (result i64)
+    (local $acc i64) (local $i i64) (local $b i32) (local $dst i32)
+    (block $done
+      (loop $loop
+        (br_if $done (i64.ge_s (local.get $i) (local.get $n)))
+        (local.set $b (i32.and (i32.wrap_i64 (local.get $i)) (i32.const 255)))
+        (local.set $dst (i32.add (i32.mul (local.get $b) (i32.const 64)) (i32.const 16384)))
+        (memory.fill (local.get $dst) (local.get $b) (i32.const 48))
+        (local.set $acc (i64.add (local.get $acc) (i64.load offset=40 (local.get $dst))))
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $loop)))
+    (local.get $acc)))
+"#,
+    wat64: Some(
+        r#"
+(module
+  (memory i64 1)
+  (func (export "run") (param $n i64) (result i64)
+    (local $acc i64) (local $i i64) (local $b i64) (local $dst i64)
+    (block $done
+      (loop $loop
+        (br_if $done (i64.ge_s (local.get $i) (local.get $n)))
+        (local.set $b (i64.and (local.get $i) (i64.const 255)))
+        (local.set $dst (i64.add (i64.mul (local.get $b) (i64.const 64)) (i64.const 16384)))
+        (memory.fill (local.get $dst) (i32.wrap_i64 (local.get $b)) (i64.const 48))
+        (local.set $acc (i64.add (local.get $acc) (i64.load offset=40 (local.get $dst))))
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $loop)))
+    (local.get $acc)))
+"#,
+    ),
+    native: Some(native_memfill_small),
+    n_span: None,
+};
+
 const KERNELS: &[Kernel] = &[
-    ALU, MEMSUM, SCATTER, SIMD, SIMD_MEM, FLOAT, CALLI, CALLI_POLY, CALL, FIB, CACHE,
+    ALU,
+    MEMSUM,
+    SCATTER,
+    MEMCOPY_SMALL,
+    MEMFILL_SMALL,
+    SIMD,
+    SIMD_MEM,
+    FLOAT,
+    CALLI,
+    CALLI_POLY,
+    CALL,
+    FIB,
+    CACHE,
 ];
 
 /// `(i64 n) -> i64`: like `memsum` but the store and the load go to **different, per-iter
@@ -1203,6 +1375,38 @@ fn native_memsum(n: i64) -> i64 {
         let slot = (i & 1023) as usize;
         mem[slot] = i;
         acc = acc.wrapping_add(black_box(mem[slot]));
+    }
+    black_box(&mem);
+    acc
+}
+
+/// Native twin of `MEMCOPY_SMALL`: 48-byte copy between distinct 64-byte slots per iteration.
+fn native_memcopy_small(n: i64) -> i64 {
+    let mut mem = vec![0u8; 65536];
+    let mut acc: i64 = 0;
+    for i in 0..n {
+        let off = ((i & 255) as usize) * 64;
+        let src = 16384 + off;
+        let dst = 32768 + off;
+        mem[src..src + 8].copy_from_slice(&i.to_le_bytes());
+        mem.copy_within(src..src + 48, dst);
+        let v = i64::from_le_bytes(mem[dst..dst + 8].try_into().unwrap());
+        acc = acc.wrapping_add(black_box(v));
+    }
+    black_box(&mem);
+    acc
+}
+
+/// Native twin of `MEMFILL_SMALL`: 48-byte fill of `(i & 255) as u8` per iteration.
+fn native_memfill_small(n: i64) -> i64 {
+    let mut mem = vec![0u8; 65536];
+    let mut acc: i64 = 0;
+    for i in 0..n {
+        let b = (i & 255) as u8;
+        let dst = 16384 + (b as usize) * 64;
+        mem[dst..dst + 48].fill(b);
+        let v = i64::from_le_bytes(mem[dst + 40..dst + 48].try_into().unwrap());
+        acc = acc.wrapping_add(black_box(v));
     }
     black_box(&mem);
     acc
@@ -2846,7 +3050,7 @@ fn parse_rows(rows: &[String]) -> std::collections::HashMap<String, BaseRow> {
 /// `true` if **no** ratio regressed past `tol` (a fractional increase, e.g. `0.25` = 25%). A
 /// missing baseline kernel is reported but not a regression; an unexpectedly *improved* ratio just
 /// prints `ok`. On a CPU the baseline has no section for, it only reports (#728).
-fn check_baseline(path: &str, results: &[(Resolved, Raw)], tol: f64) -> bool {
+fn check_baseline(path: &str, results: &[(Resolved, Raw)], tol: f64, require_cpu: bool) -> bool {
     let text =
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read baseline `{path}`: {e}"));
     let cpu = cpu_model();
@@ -2861,9 +3065,16 @@ fn check_baseline(path: &str, results: &[(Resolved, Raw)], tol: f64) -> bool {
         .into_iter()
         .find(|(c, _)| *c == cpu)
     else {
-        println!("No baseline for this CPU in {path} (cpu: {cpu}), so this run only reports.");
+        let msg = format!(
+            "No baseline for this CPU in {path} (cpu: {cpu}); \
+             regression check skipped (paste the section below into {path})."
+        );
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            println!("::warning title=Missing bench baseline for CPU::{msg}");
+        }
+        eprintln!("warning: {msg}");
         println!("{this_run}");
-        return true;
+        return !require_cpu;
     };
     let base = parse_rows(&base_rows);
     println!(
@@ -3074,6 +3285,7 @@ fn main() {
     // thunk) so the two can be compared head-to-head.
     let save = flag_value(&args, "--save-baseline");
     let check = flag_value(&args, "--check");
+    let require_cpu = args.iter().any(|a| a == "--require-cpu");
     let tol = flag_value(&args, "--tol")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.25);
@@ -3112,7 +3324,7 @@ fn main() {
     if let Some(path) = save {
         save_baseline(&path, &results);
     } else if let Some(path) = check {
-        if !check_baseline(&path, &results, tol) {
+        if !check_baseline(&path, &results, tol, require_cpu) {
             std::process::exit(1);
         }
     } else if csv {
@@ -3156,9 +3368,31 @@ mod tests {
     /// The committed baseline parses: every row sits in a CPU's section and has its six fields.
     #[test]
     fn the_committed_baseline_parses() {
-        for (_, rows) in parse_sections("baseline.txt", include_str!("../baseline.txt")) {
+        let sections = parse_sections("baseline.txt", include_str!("../baseline.txt"));
+        assert!(
+            sections
+                .iter()
+                .any(|(c, _)| c == "AMD EPYC 7763 64-Core Processor"),
+            "baseline.txt should carry the nightly runner's AMD EPYC 7763 section (#728)"
+        );
+        for (_, rows) in sections {
             parse_rows(&rows);
         }
+    }
+
+    /// #728: `--check` returns `true` (report-only with warning) when the host CPU is absent from
+    /// the baseline unless `--require-cpu` is set, in which case it fails closed.
+    #[test]
+    fn missing_cpu_respects_require_cpu_flag() {
+        let p = std::env::temp_dir().join(format!(
+            "temen_bench_missing_cpu_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&p, "cpu: Imaginary CPU 9999\nalu,1.0,1.0,1.0,1.0,1.0\n").unwrap();
+        let path = p.to_str().unwrap();
+        assert!(check_baseline(path, &[], 0.25, false));
+        assert!(!check_baseline(path, &[], 0.25, true));
+        let _ = std::fs::remove_file(&p);
     }
 
     /// #1134 regression guard: every resolvable kernel must **run on every tier without trapping**.

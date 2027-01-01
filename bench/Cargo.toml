@@ -18,10 +18,13 @@ path = "src/main.rs"
 
 [dependencies]
 temen-ir = { path = "../crates/temen-ir" }
+temen-encode = { path = "../crates/temen-encode" }
+temen-bytecode = { path = "../crates/temen-bytecode" }
 temen-text = { path = "../crates/temen-text" }
 temen-jit = { path = "../crates/temen-jit" }
 temen-kernel = { path = "../crates/temen-kernel" }
 temen-runtime = { path = "../crates/temen-runtime" }
+temen-fs = { path = "../crates/temen-fs" }
 # The reference interpreter — the `interp` lane: the *same* IR the JIT runs, executed by the
 # tree-walking oracle (`crates/temen/src/bin/bench.rs` tracks it too). Apples-to-apples with the JIT.
 temen-interp = { path = "../crates/temen-interp" }
