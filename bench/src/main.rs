@@ -1865,21 +1865,113 @@ fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -
             (op == 0).then_some(inc)
         }
     }
+    struct MsgSumCap {
+        region: std::sync::Arc<dyn temen_runtime::SharedBacking>,
+    }
+    impl MsgSumCap {
+        #[inline]
+        fn sum_msg_buf(&self, args: &[i64]) -> Result<i64, temen_runtime::temen_kernel::Trap> {
+            let off = args[0] as u64;
+            let len = (args[1] as usize).min(64);
+            let mut buf = [0u8; 64];
+            if !self.region.try_read_into(off, &mut buf[..len]) {
+                return Err(temen_runtime::temen_kernel::Trap::MemoryFault);
+            }
+            Ok(buf[..len].iter().map(|&b| b as i64).sum())
+        }
+    }
+    impl temen_runtime::CapHandler for MsgSumCap {
+        fn call(
+            &self,
+            _domain: temen_runtime::temen_kernel::DomainId,
+            _ctx: temen_runtime::temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            args: &[i64],
+            _mem: Option<&dyn temen_runtime::GuestMem>,
+        ) -> temen_runtime::temen_kernel::CapOutcome {
+            match self.sum_msg_buf(args) {
+                Ok(v) => temen_runtime::temen_kernel::CapOutcome::Ready(vec![v]),
+                Err(t) => temen_runtime::temen_kernel::CapOutcome::Trap(t),
+            }
+        }
+
+        fn call_ex(
+            &self,
+            _domain: temen_runtime::temen_kernel::DomainId,
+            _ctx: temen_runtime::temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            args: &[i64],
+            _mem: Option<&dyn temen_runtime::GuestMem>,
+        ) -> temen_runtime::CapResult {
+            match self.sum_msg_buf(args) {
+                Ok(v) => temen_runtime::CapResult::ready1(v),
+                Err(t) => temen_runtime::CapResult::Kernel(
+                    temen_runtime::temen_kernel::CapOutcome::Trap(t),
+                ),
+            }
+        }
+
+        fn handler_parks(&self, _handle: i32, _type_id: u32) -> temen_runtime::OpParks {
+            temen_runtime::OpParks::Never
+        }
+
+        #[inline]
+        fn supports_call_fast(&self) -> bool {
+            true
+        }
+
+        #[inline]
+        fn call_fast(
+            &self,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            a0: i64,
+            a1: i64,
+        ) -> Option<i64> {
+            self.sum_msg_buf(&[a0, a1]).ok()
+        }
+    }
     let handle = dispatch_host_handle();
-    assert_eq!(lead, [handle as i64], "a fresh host's first grant");
+    if !lead.is_empty() {
+        assert_eq!(lead, [handle as i64], "a fresh host's first grant");
+    }
     let eng = temen_runtime::compile_cranelift(m).expect("temen jit (dispatch) compile");
     let cfg = temen_runtime::RunConfig {
         caps: std::sync::Arc::new(DispatchCap),
-        initial_grants: vec![temen_runtime::InitialGrant {
-            name: "dispatch".into(),
-            kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
-                inner_handle: 0,
+        initial_grants: vec![
+            temen_runtime::InitialGrant {
+                name: "dispatch".into(),
+                kind: temen_runtime::GrantKind::Host {
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
+                    inner_handle: 0,
+                },
             },
-        }],
+            temen_runtime::InitialGrant {
+                name: "msg".into(),
+                kind: temen_runtime::GrantKind::HostVtableWithMsg {
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
+                    vtable: std::sync::Arc::new((
+                        vec!["sum".into()],
+                        vec![temen_ir::FuncType {
+                            params: vec![temen_ir::ValType::I64, temen_ir::ValType::I64],
+                            results: vec![temen_ir::ValType::I64],
+                        }],
+                    )),
+                    msg_size: 4096,
+                    make: std::sync::Arc::new(|region| std::sync::Arc::new(MsgSumCap { region })),
+                },
+            },
+        ],
         ..temen_runtime::RunConfig::default()
     };
-    let out = temen_runtime::run(eng, entry, &[handle as i64, n], cfg);
+    let mut args = lead.to_vec();
+    args.push(n);
+    let out = temen_runtime::run(eng, entry, &args, cfg);
     match temen_runtime::exit_values(&out.exit) {
         Some(s) => s[0],
         None => panic!("temen jit (dispatch) produced {:?}", out.exit),
@@ -1974,6 +2066,7 @@ fn resolve_kernels(from_wasm: bool) -> Vec<Resolved> {
     v.push(hostproc_kernel());
     v.push(hostbuf_kernel());
     v.push(hostbuf_proc_kernel());
+    v.push(hostbuf_msg_kernel());
 
     if from_wasm {
         // #2319 — a `Dispatch` kernel stays hand-written: it calls the host's granted procedure by
@@ -2229,6 +2322,54 @@ block 3 (v19: i64) {
         .into(),
         entry: 0,
         lead_args: vec![dispatch_host_handle() as i64],
+        wat32: hostbuf_kernel().wat32,
+        wat64: None,
+        mode: Mode::Dispatch,
+        native: None,
+        wasm32_bytes: None,
+        n_span: None,
+        interp_span: None,
+    }
+}
+
+/// Interface benchmark — **Universal B `<slot>.msg` crossing** (`#3577`): `call.import 0.sum`
+/// into a `GrantKind::HostVtableWithMsg` handler reading 64 bytes from its companion `<slot>.msg`
+/// `SharedRegion` (`mem = None`, least privilege), paired with Wasmtime's 64-byte `hostbuf` import.
+fn hostbuf_msg_kernel() -> Resolved {
+    Resolved {
+        name: "hostbuf_msg".into(),
+        ir: "\
+memory 16
+type 0 func (i64, i64) -> (i64)
+type 1 interface { sum: 0 }
+import 0 interface \"msg\" 1
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 0
+  v2 = i64.const 0
+  br 1(v0, v1, v2)
+}
+block 1 (v3: i64, v4: i64, v5: i64) {
+  v6 = i64.ge_s v5 v3
+  br_if v6 3(v4) 2(v3, v4, v5)
+}
+block 2 (v7: i64, v8: i64, v9: i64) {
+  v10 = i64.const 0
+  v11 = i64.const 64
+  v12 = call.import 0.sum (v10, v11)
+  v13 = i64.add v8 v12
+  v14 = i64.const 1
+  v15 = i64.add v9 v14
+  br 1(v7, v13, v15)
+}
+block 3 (v16: i64) {
+  return v16
+}
+}
+"
+        .into(),
+        entry: 0,
+        lead_args: Vec::new(),
         wat32: hostbuf_kernel().wat32,
         wat64: None,
         mode: Mode::Dispatch,

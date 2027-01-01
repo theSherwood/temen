@@ -228,41 +228,111 @@ unsafe fn ptr_atomic_cmpxchg(
     }
 }
 
+/// Bulk relaxed atomic copy out of `[0, len)` into `out`, zero-filling any tail past `len`.
+/// Uses aligned `AtomicU64` loads for the interior and `AtomicU8` for unaligned prefix/suffix
+/// bytes so concurrent guest data races remain UB-free while avoiding per-byte bounds checks.
+///
 /// # Safety
 /// `ptr` must point to a valid mapping of `[0, len)` bytes for the duration of the call.
 #[cfg(all(any(unix, windows), not(miri)))]
-unsafe fn ptr_read_into(ptr: *mut u8, len: usize, off: u64, out: &mut [u8]) {
-    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    let start = off as usize;
-    for (i, dst) in out.iter_mut().enumerate() {
-        let Some(idx) = start.checked_add(i) else {
-            *dst = 0;
-            continue;
-        };
-        if idx < len {
-            // SAFETY: `idx < len` and `ptr` maps `[0, len)` via relaxed byte atomic (defined
-            // even under concurrent guest data races).
-            *dst = unsafe { AtomicU8::from_ptr(ptr.add(idx)).load(Relaxed) };
-        } else {
-            *dst = 0;
-        }
-    }
+#[inline]
+pub unsafe fn atomic_read_from_ptr(ptr: *const u8, len: usize, off: u64, out: &mut [u8]) {
+    // SAFETY: caller upholds `[0, len)` readability; `ptr_read_into` only reads.
+    unsafe { ptr_read_into(ptr as *mut u8, len, off, out) }
 }
 
+/// Bulk relaxed atomic copy from `src` into `[0, len)`, dropping any bytes past `len`.
+///
 /// # Safety
 /// `ptr` must point to a valid writable mapping of `[0, len)` bytes for the duration of the call.
 #[cfg(all(any(unix, windows), not(miri)))]
+#[inline]
+pub unsafe fn atomic_write_to_ptr(ptr: *mut u8, len: usize, off: u64, src: &[u8]) {
+    // SAFETY: caller upholds `[0, len)` writability.
+    unsafe { ptr_write_from(ptr, len, off, src) }
+}
+
+/// # Safety
+/// `ptr` must point to a valid mapping of `[0, len)` bytes for the duration of the call.
+#[cfg(all(any(unix, windows), not(miri)))]
+#[inline]
+unsafe fn ptr_read_into(ptr: *mut u8, len: usize, off: u64, out: &mut [u8]) {
+    use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+    let Ok(start) = usize::try_from(off) else {
+        out.fill(0);
+        return;
+    };
+    if start >= len {
+        out.fill(0);
+        return;
+    }
+    let avail = len - start;
+    let n = out.len().min(avail);
+    let mut i = 0usize;
+    let base_addr = (ptr as usize).wrapping_add(start);
+    let align_prefix = (8 - (base_addr & 7)) & 7;
+    let prefix = align_prefix.min(n);
+    while i < prefix {
+        // SAFETY: `start + i < len` and `ptr` maps `[0, len)` via relaxed byte atomic.
+        out[i] = unsafe { AtomicU8::from_ptr(ptr.add(start + i)).load(Relaxed) };
+        i += 1;
+    }
+    let end_aligned = i + ((n - i) & !7);
+    while i < end_aligned {
+        // SAFETY: `ptr.add(start + i)` is 8-byte aligned and `[start + i, start + i + 8) <= len`.
+        // Relaxed 64-bit atomic load is defined even under concurrent guest data races.
+        let word = unsafe { AtomicU64::from_ptr(ptr.add(start + i).cast::<u64>()).load(Relaxed) };
+        out[i..i + 8].copy_from_slice(&word.to_ne_bytes());
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `start + i < len`.
+        out[i] = unsafe { AtomicU8::from_ptr(ptr.add(start + i)).load(Relaxed) };
+        i += 1;
+    }
+    if n < out.len() {
+        out[n..].fill(0);
+    }
+}
+
+/// Bulk relaxed atomic copy from `src` into `[0, len)`, dropping any bytes past `len`.
+/// Uses aligned `AtomicU64` stores for the interior and `AtomicU8` for unaligned prefix/suffix
+/// bytes so concurrent guest data races remain UB-free while avoiding per-byte bounds checks.
+///
+/// # Safety
+/// `ptr` must point to a valid writable mapping of `[0, len)` bytes for the duration of the call.
+#[cfg(all(any(unix, windows), not(miri)))]
+#[inline]
 unsafe fn ptr_write_from(ptr: *mut u8, len: usize, off: u64, src: &[u8]) {
-    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    let start = off as usize;
-    for (i, &b) in src.iter().enumerate() {
-        let Some(idx) = start.checked_add(i) else {
-            break;
-        };
-        if idx < len {
-            // SAFETY: `idx < len` and `ptr` maps `[0, len)` RW via relaxed byte atomic.
-            unsafe { AtomicU8::from_ptr(ptr.add(idx)).store(b, Relaxed) };
-        }
+    use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+    let Ok(start) = usize::try_from(off) else {
+        return;
+    };
+    if start >= len {
+        return;
+    }
+    let avail = len - start;
+    let n = src.len().min(avail);
+    let mut i = 0usize;
+    let base_addr = (ptr as usize).wrapping_add(start);
+    let align_prefix = (8 - (base_addr & 7)) & 7;
+    let prefix = align_prefix.min(n);
+    while i < prefix {
+        // SAFETY: `start + i < len` and `ptr` maps `[0, len)` RW via relaxed byte atomic.
+        unsafe { AtomicU8::from_ptr(ptr.add(start + i)).store(src[i], Relaxed) };
+        i += 1;
+    }
+    let end_aligned = i + ((n - i) & !7);
+    while i < end_aligned {
+        let word = u64::from_ne_bytes(src[i..i + 8].try_into().unwrap());
+        // SAFETY: `ptr.add(start + i)` is 8-byte aligned and `[start + i, start + i + 8) <= len`.
+        unsafe { AtomicU64::from_ptr(ptr.add(start + i).cast::<u64>()).store(word, Relaxed) };
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `start + i < len`.
+        unsafe { AtomicU8::from_ptr(ptr.add(start + i)).store(src[i], Relaxed) };
+        i += 1;
     }
 }
 
@@ -1169,5 +1239,44 @@ mod tests {
         drop(m);
         drop(f);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shared_mem_bulk_unaligned_and_oob() {
+        let len = 65536usize;
+        let m = SharedMem::try_new(len).expect("alloc shared mem");
+        let pattern: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(37).wrapping_add(13) & 0xff) as u8)
+            .collect();
+        m.write_from(0, &pattern);
+        let mut full = vec![0u8; len];
+        m.read_into(0, &mut full);
+        assert_eq!(full, pattern);
+
+        // Sweep unaligned offsets 0..16 and lengths 0..65 (including 0, 1..7, 8, 9..15, 16, 64).
+        for off in 0..16u64 {
+            for n in 0..=65usize {
+                let src: Vec<u8> = (0..n)
+                    .map(|j| ((off as usize + j).wrapping_mul(73) ^ 0x5a) as u8)
+                    .collect();
+                m.write_from(off, &src);
+                let mut got = vec![0xEEu8; n];
+                m.read_into(off, &mut got);
+                assert_eq!(got, src, "mismatch at off={off} n={n}");
+            }
+        }
+
+        // OOB tail straddling the end of the region must zero-fill out[avail..] and drop OOB writes.
+        let tail_off = (len - 11) as u64;
+        m.write_from(tail_off, &[0xCCu8; 24]);
+        let mut tail = [0xAAu8; 24];
+        m.read_into(tail_off, &mut tail);
+        assert_eq!(&tail[..11], &[0xCCu8; 11]);
+        assert_eq!(&tail[11..], &[0u8; 13]);
+
+        // Completely OOB offset must zero-fill the entire output buffer.
+        let mut oob = [0x77u8; 19];
+        m.read_into(len as u64 + 5, &mut oob);
+        assert_eq!(oob, [0u8; 19]);
     }
 }

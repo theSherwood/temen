@@ -216,6 +216,7 @@ impl Drop for CarrierGuard {
             }
         });
         CURRENT_CTX_FAST.with(|fast| fast.set((CarrierId(0), ContextId(0), ContextKind::Root)));
+        crate::powerbox::clear_host_msg_cache();
     }
 }
 
@@ -297,11 +298,20 @@ pub(crate) struct CraneliftBridge {
     pb_id: u64,
     domain_id: temen_kernel::DomainId,
     caps_has_fast: bool,
+    /// Snapshot of Universal B `CapKind::Host { msg: Some(_) }` import bindings captured at bridge
+    /// build (`#3577`): zero TLS, zero `RefCell`, zero `Arc::clone` while `powerbox.epoch()` stays
+    /// equal to `cached_import_msg_epoch`.
+    cached_import_msg_epoch: u64,
+    cached_import_msg: Option<Box<[Option<crate::powerbox::CachedImportMsg>]>>,
 }
 
 type DirectScalarFn = fn(i64, i64) -> i64;
 
-const FAST_SCALAR_CACHE_LEN: usize = 8;
+const FAST_SCALAR_CACHE_LEN: usize = 16;
+
+const FAST_KIND_CALL_FAST: u8 = 0;
+const FAST_KIND_CALL_EX: u8 = 1;
+const FAST_KIND_HOST_MSG: u8 = 2;
 
 #[repr(align(64))]
 struct FastScalarSlot {
@@ -311,6 +321,7 @@ struct FastScalarSlot {
     tid_op: Cell<u64>,
     direct: Cell<Option<DirectScalarFn>>,
     resolved: Cell<(i32, u32, u32)>,
+    kind: Cell<u8>,
 }
 
 impl FastScalarSlot {
@@ -322,6 +333,7 @@ impl FastScalarSlot {
             tid_op: Cell::new(0),
             direct: Cell::new(None),
             resolved: Cell::new((0, 0, 0)),
+            kind: Cell::new(FAST_KIND_CALL_FAST),
         }
     }
 }
@@ -329,22 +341,25 @@ impl FastScalarSlot {
 #[derive(Clone, Copy)]
 enum FastScalarHit {
     Direct(DirectScalarFn),
-    Resolved(i32, u32, u32),
+    CallFast(i32, u32, u32),
+    CallEx(i32, u32, u32),
+    HostMsg,
 }
 
 thread_local! {
-    /// Per-carrier 8-slot direct-mapped scalar cap cache (`#3442`, `#3413`, D45): keyed by
-    /// `(pb_id, powerbox.epoch(), handle_counts, tid_op)` so repeated and alternating hot scalar
-    /// host calls skip `HOT_CAP_MRU` / `CAP_FAST_CACHE` and (when `CapHandler::direct_scalar_fn`
-    /// returns `Some`) `dyn CapHandler` virtual dispatch, while invalidating immediately and
-    /// self-healing after any `powerbox.epoch()` bump (`#![forbid(unsafe_code)]`).
+    /// Per-carrier 16-slot direct-mapped host cap cache (`#3442`, `#3413`, `#3577`, D45): keyed by
+    /// `(pb_id, powerbox.epoch(), handle_counts, tid_op)` so repeated and alternating hot host
+    /// calls (`direct_scalar_fn`, `call_fast`, `call_ex`, and Universal B `CapKind::Host { msg: Some(_) }`)
+    /// skip `HOT_CAP_MRU` / `CAP_FAST_CACHE` and `powerbox.lock_read()` while invalidating
+    /// immediately after any `powerbox.epoch()` bump (`#![forbid(unsafe_code)]`).
     static FAST_SCALAR_CACHE: [FastScalarSlot; FAST_SCALAR_CACHE_LEN] =
         const { [const { FastScalarSlot::new() }; FAST_SCALAR_CACHE_LEN] };
 }
 
 #[inline(always)]
 const fn fast_scalar_idx(handle_counts: u64, tid_op: u64) -> usize {
-    ((handle_counts ^ tid_op.wrapping_mul(3)) as usize) & (FAST_SCALAR_CACHE_LEN - 1)
+    (((handle_counts ^ tid_op.wrapping_mul(3)) ^ (tid_op >> 32) ^ (tid_op >> 48)) as usize)
+        & (FAST_SCALAR_CACHE_LEN - 1)
 }
 
 #[inline]
@@ -355,6 +370,7 @@ fn fast_scalar_cache_put(
     tid_op: u64,
     direct: Option<DirectScalarFn>,
     resolved: (i32, u32, u32),
+    kind: u8,
 ) {
     let idx = fast_scalar_idx(handle_counts, tid_op);
     FAST_SCALAR_CACHE.with(|t| {
@@ -365,6 +381,7 @@ fn fast_scalar_cache_put(
         s.tid_op.set(tid_op);
         s.direct.set(direct);
         s.resolved.set(resolved);
+        s.kind.set(kind);
     });
 }
 
@@ -444,6 +461,11 @@ impl CraneliftBridge {
         let pb_id = world.powerbox.id();
         let domain_id = world.domain.id;
         let caps_has_fast = world.caps.supports_call_fast();
+        let (cached_import_msg_epoch, cached_import_msg) =
+            match crate::powerbox::snapshot_import_msg_bindings(&world) {
+                Some((ep, table)) => (ep, Some(table)),
+                None => (u64::MAX, None),
+            };
         CraneliftBridge {
             world,
             fuel_world,
@@ -455,7 +477,35 @@ impl CraneliftBridge {
             pb_id,
             domain_id,
             caps_has_fast,
+            cached_import_msg_epoch,
+            cached_import_msg,
         }
+    }
+
+    #[inline]
+    fn try_cached_import_msg(
+        &self,
+        cur_epoch: u64,
+        type_id: u32,
+        op: u32,
+        ctx: ContextId,
+        args: &[i64],
+    ) -> Option<CapResult> {
+        if type_id != temen_ir::CAP_IMPORT_TYPE_ID || cur_epoch != self.cached_import_msg_epoch {
+            return None;
+        }
+        let table = self.cached_import_msg.as_deref()?;
+        let entry = table.get((op & 0xFFFF) as usize)?.as_ref()?;
+        let &mapped = entry.remap.get((op >> 16) as usize)?;
+        Some(entry.handler.call_ex(
+            self.domain_id,
+            ctx,
+            entry.bound_handle,
+            entry.host_tid,
+            mapped,
+            args,
+            None,
+        ))
     }
 
     #[inline]
@@ -1698,6 +1748,52 @@ impl KernelBridge for CraneliftBridge {
                 carrier_tls,
             );
         }
+        if !self.world.has_external_powerbox && self.world.observe_stats.is_none() {
+            let cur_epoch = self.world.powerbox.epoch();
+            if let Some(res) = self.try_cached_import_msg(cur_epoch, type_id, op, ctx, args) {
+                match res {
+                    CapResult::Ready0 => {
+                        results.fill(0);
+                        return Ok(BridgeCapOutcome::Ready);
+                    }
+                    CapResult::Ready1(v) => {
+                        if let Some(r0) = results.first_mut() {
+                            *r0 = v;
+                            results[1..].fill(0);
+                        }
+                        return Ok(BridgeCapOutcome::Ready);
+                    }
+                    CapResult::Ready2(a, b) => {
+                        if let Some(r0) = results.first_mut() {
+                            *r0 = a;
+                        }
+                        if let Some(r1) = results.get_mut(1) {
+                            *r1 = b;
+                        }
+                        if results.len() > 2 {
+                            results[2..].fill(0);
+                        }
+                        return Ok(BridgeCapOutcome::Ready);
+                    }
+                    other => {
+                        return self.cap_call_slow(
+                            Some(SlowDispatchOutcome::Result(other)),
+                            carrier_id,
+                            ctx,
+                            kind,
+                            handle,
+                            type_id,
+                            op,
+                            args,
+                            results,
+                            upcall_depth,
+                            fuel,
+                            carrier_tls,
+                        );
+                    }
+                }
+            }
+        }
         let slow_mem;
         let mem_ref: Option<&dyn GuestMem> = if self.world.image_epoch() == self.cached_image_epoch
         {
@@ -1779,8 +1875,49 @@ impl KernelBridge for CraneliftBridge {
         a1: i64,
         a2: i64,
     ) -> temen_jit::kernel_engine::FastCapOutcome {
-        use temen_jit::kernel_engine::FastCapOutcome;
+        use temen_jit::kernel_engine::{
+            unpack_cap_handle_counts, unpack_cap_tid_op, FastCapOutcome,
+        };
         let cur_epoch = self.world.powerbox.epoch();
+        let (type_id, op) = unpack_cap_tid_op(tid_op);
+        if type_id == temen_ir::CAP_IMPORT_TYPE_ID && cur_epoch == self.cached_import_msg_epoch {
+            if let Some(ref table) = self.cached_import_msg {
+                if let Some(Some(entry)) = table.get((op & 0xFFFF) as usize) {
+                    if let Some(&mapped) = entry.remap.get((op >> 16) as usize) {
+                        let (_, nargs, _) = unpack_cap_handle_counts(handle_counts);
+                        if entry.has_fast && nargs <= 2 {
+                            if let Some(v) = entry.handler.call_fast(
+                                entry.bound_handle,
+                                entry.host_tid,
+                                mapped,
+                                a0,
+                                a1,
+                            ) {
+                                return FastCapOutcome::Ready(v);
+                            }
+                        }
+                        let (_, ctx, _) = current_carrier_ctx_and_kind();
+                        let args_buf = [a0, a1, a2];
+                        let args = &args_buf[..nargs.min(3)];
+                        return match entry.handler.call_ex(
+                            self.domain_id,
+                            ctx,
+                            entry.bound_handle,
+                            entry.host_tid,
+                            mapped,
+                            args,
+                            None,
+                        ) {
+                            CapResult::Ready1(v) | CapResult::Ready2(v, _) => {
+                                FastCapOutcome::Ready(v)
+                            }
+                            CapResult::Ready0 => FastCapOutcome::Ready(0),
+                            other => self.cap_call_fast_cold(other),
+                        };
+                    }
+                }
+            }
+        }
         let idx = fast_scalar_idx(handle_counts, tid_op);
         let hit = FAST_SCALAR_CACHE.with(|t| {
             let s = &t[idx];
@@ -1794,13 +1931,17 @@ impl KernelBridge for CraneliftBridge {
                     return Some(FastScalarHit::Direct(f));
                 }
                 let (ih, tid, op) = s.resolved.get();
-                return Some(FastScalarHit::Resolved(ih, tid, op));
+                return Some(match s.kind.get() {
+                    FAST_KIND_CALL_FAST => FastScalarHit::CallFast(ih, tid, op),
+                    FAST_KIND_CALL_EX => FastScalarHit::CallEx(ih, tid, op),
+                    _ => FastScalarHit::HostMsg,
+                });
             }
             None
         });
         match hit {
             Some(FastScalarHit::Direct(f)) => FastCapOutcome::Ready(f(a0, a1)),
-            Some(FastScalarHit::Resolved(inner_handle, host_tid, eff_op)) => {
+            Some(FastScalarHit::CallFast(inner_handle, host_tid, eff_op)) => {
                 if let Some(v) = self
                     .world
                     .caps
@@ -1811,13 +1952,59 @@ impl KernelBridge for CraneliftBridge {
                     self.cap_call_fast_miss(handle_counts, tid_op, a0, a1, a2)
                 }
             }
+            Some(FastScalarHit::CallEx(inner_handle, host_tid, eff_op)) => {
+                if self.world.image_epoch() != self.cached_image_epoch {
+                    return FastCapOutcome::Fallback;
+                }
+                let (_, ctx, _) = current_carrier_ctx_and_kind();
+                let (_, nargs, _) = unpack_cap_handle_counts(handle_counts);
+                let args_buf = [a0, a1, a2];
+                let args = &args_buf[..nargs.min(3)];
+                let mem_ref = self.cached_kmem.as_deref().map(|km| km as &dyn GuestMem);
+                match self.world.caps.call_ex(
+                    self.domain_id,
+                    ctx,
+                    inner_handle,
+                    host_tid,
+                    eff_op,
+                    args,
+                    mem_ref,
+                ) {
+                    CapResult::Ready1(v) | CapResult::Ready2(v, _) => FastCapOutcome::Ready(v),
+                    CapResult::Ready0 => FastCapOutcome::Ready(0),
+                    other => self.cap_call_fast_cold(other),
+                }
+            }
+            Some(FastScalarHit::HostMsg) => {
+                let (_, ctx, _) = current_carrier_ctx_and_kind();
+                let (handle, nargs, _) = unpack_cap_handle_counts(handle_counts);
+                let args_buf = [a0, a1, a2];
+                let args = &args_buf[..nargs.min(3)];
+                match crate::powerbox::dispatch_host_msg_cached(
+                    self.pb_id,
+                    cur_epoch,
+                    self.domain_id,
+                    ctx,
+                    handle,
+                    type_id,
+                    op,
+                    args,
+                ) {
+                    Some(CapResult::Ready1(v) | CapResult::Ready2(v, _)) => {
+                        FastCapOutcome::Ready(v)
+                    }
+                    Some(CapResult::Ready0) => FastCapOutcome::Ready(0),
+                    Some(other) => self.cap_call_fast_cold(other),
+                    None => self.cap_call_fast_miss(handle_counts, tid_op, a0, a1, a2),
+                }
+            }
             None => self.cap_call_fast_miss(handle_counts, tid_op, a0, a1, a2),
         }
     }
 
     #[inline]
     fn fast_dispatch(&self) -> Option<temen_jit::kernel_engine::FastBridgeDispatch> {
-        if self.world.has_external_powerbox {
+        if self.world.has_external_powerbox || self.world.observe_stats.is_some() {
             Some(temen_jit::kernel_engine::FastBridgeDispatch::slow())
         } else {
             Some(temen_jit::kernel_engine::fast_bridge_dispatch(self))
@@ -2030,68 +2217,134 @@ impl CraneliftBridge {
         let (handle, nargs, nresults) = unpack_cap_handle_counts(handle_counts);
         let (type_id, op) = unpack_cap_tid_op(tid_op);
         let cur_epoch = self.world.powerbox.epoch();
-        let Some((inner_handle, host_tid, eff_op)) =
+        if let Some((inner_handle, host_tid, eff_op)) =
             crate::powerbox::resolve_host_cap_fast(self.pb_id, cur_epoch, handle, type_id, op)
-        else {
-            return FastCapOutcome::Fallback;
-        };
-        if self.caps_has_fast && nargs <= 2 && (cur_epoch & 1) == 0 {
-            if nresults == 1 {
-                if let Some(f) = self
+        {
+            if self.caps_has_fast && nargs <= 2 && (cur_epoch & 1) == 0 {
+                if nresults == 1 {
+                    if let Some(f) =
+                        self.world
+                            .caps
+                            .direct_scalar_fn(inner_handle, host_tid, eff_op)
+                    {
+                        fast_scalar_cache_put(
+                            self.pb_id,
+                            cur_epoch,
+                            handle_counts,
+                            tid_op,
+                            Some(f),
+                            (inner_handle, host_tid, eff_op),
+                            FAST_KIND_CALL_FAST,
+                        );
+                        return FastCapOutcome::Ready(f(a0, a1));
+                    }
+                }
+                if let Some(v) = self
                     .world
                     .caps
-                    .direct_scalar_fn(inner_handle, host_tid, eff_op)
+                    .call_fast(inner_handle, host_tid, eff_op, a0, a1)
                 {
                     fast_scalar_cache_put(
                         self.pb_id,
                         cur_epoch,
                         handle_counts,
                         tid_op,
-                        Some(f),
+                        None,
                         (inner_handle, host_tid, eff_op),
+                        FAST_KIND_CALL_FAST,
                     );
-                    return FastCapOutcome::Ready(f(a0, a1));
+                    return FastCapOutcome::Ready(v);
                 }
             }
-            if let Some(v) = self
-                .world
-                .caps
-                .call_fast(inner_handle, host_tid, eff_op, a0, a1)
-            {
-                fast_scalar_cache_put(
-                    self.pb_id,
-                    cur_epoch,
-                    handle_counts,
-                    tid_op,
-                    None,
-                    (inner_handle, host_tid, eff_op),
-                );
+            if self.world.image_epoch() != self.cached_image_epoch {
+                return FastCapOutcome::Fallback;
+            }
+            let (_, ctx, _) = current_carrier_ctx_and_kind();
+            let args_buf = [a0, a1, a2];
+            let args = &args_buf[..nargs.min(3)];
+            let mem_ref = self.cached_kmem.as_deref().map(|km| km as &dyn GuestMem);
+            let res = self.world.caps.call_ex(
+                self.domain_id,
+                ctx,
+                inner_handle,
+                host_tid,
+                eff_op,
+                args,
+                mem_ref,
+            );
+            let ready_val = match res {
+                CapResult::Ready1(v) | CapResult::Ready2(v, _) => Some(v),
+                CapResult::Ready0 => Some(0),
+                _ => None,
+            };
+            if let Some(v) = ready_val {
+                if (cur_epoch & 1) == 0 && self.world.powerbox.epoch() == cur_epoch {
+                    fast_scalar_cache_put(
+                        self.pb_id,
+                        cur_epoch,
+                        handle_counts,
+                        tid_op,
+                        None,
+                        (inner_handle, host_tid, eff_op),
+                        FAST_KIND_CALL_EX,
+                    );
+                }
                 return FastCapOutcome::Ready(v);
             }
+            return self.cap_call_fast_cold(res);
         }
-        if self.world.image_epoch() != self.cached_image_epoch {
+
+        let Some(crate::powerbox::ResolvedHostMsg {
+            bound_handle,
+            host_tid,
+            eff_op,
+            mapped_op,
+            epoch: ep,
+            handler,
+        }) = crate::powerbox::resolve_host_msg_cap(&self.world, handle, type_id, op)
+        else {
             return FastCapOutcome::Fallback;
-        }
+        };
         let (_, ctx, _) = current_carrier_ctx_and_kind();
         let args_buf = [a0, a1, a2];
         let args = &args_buf[..nargs.min(3)];
-        let mem_ref = self.cached_kmem.as_deref().map(|km| km as &dyn GuestMem);
-        let res = self.world.caps.call_ex(
+        let res = handler.call_ex(
             self.domain_id,
             ctx,
-            inner_handle,
+            bound_handle,
             host_tid,
             eff_op,
             args,
-            mem_ref,
+            None,
         );
-        if let CapResult::Ready1(v) = res {
-            return FastCapOutcome::Ready(v);
-        }
-        if let CapResult::Ready0 = res {
-            return FastCapOutcome::Ready(0);
-        }
-        if let CapResult::Ready2(v, _) = res {
+        let ready_val = match res {
+            CapResult::Ready1(v) | CapResult::Ready2(v, _) => Some(v),
+            CapResult::Ready0 => Some(0),
+            _ => None,
+        };
+        if let Some(v) = ready_val {
+            if (ep & 1) == 0 && self.world.powerbox.epoch() == ep {
+                crate::powerbox::host_msg_cache_put(
+                    self.pb_id,
+                    ep,
+                    handle,
+                    type_id,
+                    op,
+                    bound_handle,
+                    host_tid,
+                    mapped_op,
+                    handler,
+                );
+                fast_scalar_cache_put(
+                    self.pb_id,
+                    ep,
+                    handle_counts,
+                    tid_op,
+                    None,
+                    (bound_handle, host_tid, eff_op),
+                    FAST_KIND_HOST_MSG,
+                );
+            }
             return FastCapOutcome::Ready(v);
         }
         self.cap_call_fast_cold(res)

@@ -2052,4 +2052,166 @@ block 3 (vh3: i32, vsum: i64) {
             "first domain's direct_scalar_fn must never be invoked by the second domain"
         );
     }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[test]
+    fn host_msg_fast_cache_invalidates_and_clears_on_exit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Two-op Universal B interface (3-arg op on `cap_call_fast` + 4-arg op on
+        // `dispatch_cap_call`) so both fast-path tiers are exercised, plus a second domain to
+        // prove `pb_id` isolation and `Arc::strong_count` check to prove `clear_host_msg_cache()`
+        // drops cached handler `Arc`s immediately when `run()` exits (`#3577`).
+        let src = r#"
+memory 16
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64, i64, i64, i64) -> (i64)
+type 2 interface { op3: 0, op4: 1 }
+import 0 interface "svc" 2
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 0
+  v1 = i64.const 0
+  br 1(v0, v1)
+}
+block 1 (v2: i64, v3: i64) {
+  v4 = i64.const 8
+  v5 = i64.ge_s v3 v4
+  br_if v5 3(v2) 2(v2, v3)
+}
+block 2 (v6: i64, v7: i64) {
+  v8 = i64.const 1
+  v9 = i64.const 2
+  v10 = call.import 0.op3 (v7, v8, v9)
+  v11 = call.import 0.op4 (v7, v8, v9, v10)
+  v12 = i64.add v6 v11
+  v13 = i64.add v7 v8
+  br 1(v12, v13)
+}
+block 3 (v14: i64) {
+  return v14
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+
+        struct CountingMsgCap {
+            bias: i64,
+            calls: Arc<AtomicUsize>,
+            _region: Arc<dyn SharedBacking>,
+        }
+        impl CapHandler for CountingMsgCap {
+            fn call(
+                &self,
+                _: DomainId,
+                _: ContextId,
+                _: i32,
+                _: u32,
+                op: u32,
+                args: &[i64],
+                mem: Option<&dyn GuestMem>,
+            ) -> CapOutcome {
+                assert!(mem.is_none(), "Universal B handler must never see GuestMem");
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let sum: i64 = args.iter().copied().sum::<i64>() + self.bias + i64::from(op);
+                CapOutcome::Ready(vec![sum])
+            }
+            fn call_ex(
+                &self,
+                _: DomainId,
+                _: ContextId,
+                _: i32,
+                _: u32,
+                op: u32,
+                args: &[i64],
+                mem: Option<&dyn GuestMem>,
+            ) -> CapResult {
+                assert!(mem.is_none(), "Universal B handler must never see GuestMem");
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let sum: i64 = args.iter().copied().sum::<i64>() + self.bias + i64::from(op);
+                CapResult::ready1(sum)
+            }
+            fn handler_parks(&self, _: i32, _: u32) -> OpParks {
+                OpParks::Never
+            }
+        }
+
+        let vtable = Arc::new((
+            vec!["op3".to_string(), "op4".to_string()],
+            vec![
+                temen_ir::FuncType {
+                    params: vec![temen_ir::ValType::I64; 3],
+                    results: vec![temen_ir::ValType::I64],
+                },
+                temen_ir::FuncType {
+                    params: vec![temen_ir::ValType::I64; 4],
+                    results: vec![temen_ir::ValType::I64],
+                },
+            ],
+        ));
+        let calls1 = Arc::new(AtomicUsize::new(0));
+        let calls1_c = Arc::clone(&calls1);
+        let cfg1 = RunConfig {
+            initial_grants: vec![InitialGrant {
+                name: "svc".into(),
+                kind: GrantKind::HostVtableWithMsg {
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
+                    vtable: Arc::clone(&vtable),
+                    msg_size: 4096,
+                    make: Arc::new(move |region| {
+                        Arc::new(CountingMsgCap {
+                            bias: 10,
+                            calls: Arc::clone(&calls1_c),
+                            _region: region,
+                        })
+                    }),
+                },
+            }],
+            durable_run: Some(false),
+            ..RunConfig::default()
+        };
+        let eng1 = compile_cranelift(&m).expect("compile");
+        let out1 = run(eng1, 0, &[], cfg1);
+        // Per iteration i in 0..8:
+        // op3(i, 1, 2) = i + 3 + 10 + 0 = i + 13
+        // op4(i, 1, 2, i + 13) = 2i + 16 + 10 + 1 = 2i + 27
+        // sum_{i=0..8} (2i + 27) = 2*28 + 8*27 = 56 + 216 = 272.
+        assert_eq!(out1.exit, ContextExit::Returned(vec![272]));
+        assert_eq!(calls1.load(Ordering::Relaxed), 16);
+        assert_eq!(
+            Arc::strong_count(&calls1),
+            1,
+            "HOST_MSG_CACHE must drop cached Universal B handler Arcs on run exit"
+        );
+
+        // Second domain with different bias on the same thread must not hit domain 1's entry.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let calls2_c = Arc::clone(&calls2);
+        let cfg2 = RunConfig {
+            initial_grants: vec![InitialGrant {
+                name: "svc".into(),
+                kind: GrantKind::HostVtableWithMsg {
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
+                    vtable,
+                    msg_size: 4096,
+                    make: Arc::new(move |region| {
+                        Arc::new(CountingMsgCap {
+                            bias: 100,
+                            calls: Arc::clone(&calls2_c),
+                            _region: region,
+                        })
+                    }),
+                },
+            }],
+            durable_run: Some(false),
+            ..RunConfig::default()
+        };
+        let eng2 = compile_cranelift(&m).expect("compile");
+        let out2 = run(eng2, 0, &[], cfg2);
+        // op3 = i + 103, op4 = 2i + 207 -> sum_{i=0..8} = 56 + 1656 = 1712.
+        assert_eq!(out2.exit, ContextExit::Returned(vec![1712]));
+        assert_eq!(calls1.load(Ordering::Relaxed), 16);
+        assert_eq!(calls2.load(Ordering::Relaxed), 16);
+        assert_eq!(Arc::strong_count(&calls2), 1);
+    }
 }

@@ -66,6 +66,29 @@ pub fn read_region_slice(region: &dyn SharedBacking, off: i64, len: i64) -> Resu
     Ok(buf)
 }
 
+/// Copy `[off, off + dst.len())` out of `region` into `dst` **once** (`#3568` copy-once rule).
+/// Negative `off` is `-EINVAL`; out-of-bounds or backing read fault is `-EFAULT`.
+pub fn read_region_into(region: &dyn SharedBacking, off: i64, dst: &mut [u8]) -> Result<(), i64> {
+    if off < 0 {
+        return Err(EINVAL);
+    }
+    let off_u = off as u64;
+    let len_u = dst.len() as u64;
+    if off_u
+        .checked_add(len_u)
+        .is_none_or(|end| end > region.len())
+    {
+        return Err(EFAULT);
+    }
+    if dst.is_empty() {
+        return Ok(());
+    }
+    if !region.try_read_into(off_u, dst) {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
 /// Write `bytes` into `region` starting at `off`. Negative `off` is `-EINVAL`; out-of-bounds or
 /// backing write fault is `-EFAULT`.
 pub fn write_region_slice(region: &dyn SharedBacking, off: i64, bytes: &[u8]) -> Result<(), i64> {
@@ -523,6 +546,9 @@ struct MemFsState {
     /// who pays for its files' bytes too: the domain the store was first granted to
     /// ([`MemFsHandle::bind`]). Until then, nobody: a store an embedder holds for itself.
     tables: HostCharge,
+    /// Reusable bounce buffer (capped at [`COPY_CHUNK`]) for `FS_WRITE` so repeated writes do not
+    /// allocate and zero a fresh `Vec<u8>` on every call (`#3577`).
+    io_scratch: Vec<u8>,
 }
 
 /// Normalize a vetted relative path to a canonical key: drop `.`/empty segments, join with `/`.
@@ -1042,6 +1068,7 @@ impl MemFsState {
             opendirs,
             crash,
             tables: HostCharge::default(),
+            io_scratch: Vec::new(),
         };
         st.tables.force(st.tables_cost());
         Ok(st)
@@ -1202,9 +1229,30 @@ impl MemFsState {
                 let Some(overlay) = o.data.as_overlay() else {
                     return EBADF;
                 };
-                let bytes = match read_region_slice(region, a(1), a(2)) {
-                    Ok(b) => b,
-                    Err(e) => return e,
+                let (off, len) = (a(1), a(2));
+                if off < 0 || len < 0 {
+                    return EINVAL;
+                }
+                let len_usize = match usize::try_from(len as u64) {
+                    Ok(n) => n,
+                    Err(_) => return EFAULT,
+                };
+                let owned_bytes;
+                let slice: &[u8] = if len_usize <= COPY_CHUNK {
+                    if self.io_scratch.len() < len_usize {
+                        self.io_scratch.resize(len_usize, 0);
+                    }
+                    if let Err(e) = read_region_into(region, off, &mut self.io_scratch[..len_usize])
+                    {
+                        return e;
+                    }
+                    &self.io_scratch[..len_usize]
+                } else {
+                    owned_bytes = match read_region_slice(region, off, len) {
+                        Ok(b) => b,
+                        Err(e) => return e,
+                    };
+                    &owned_bytes
                 };
                 let mut data = overlay.lock().unwrap_or_else(|e| e.into_inner());
                 if o.append {
@@ -1212,12 +1260,12 @@ impl MemFsState {
                 }
                 // POSIX: writing past EOF zero-fills the gap. #2306: a file the store's payer has
                 // no room to grow refuses the write, as a full disk would.
-                if !data.write_at(o.pos as u64, &bytes) {
+                if !data.write_at(o.pos as u64, slice) {
                     return ENOSPC;
                 }
                 drop(data);
-                o.pos += bytes.len();
-                bytes.len() as i64
+                o.pos += slice.len();
+                slice.len() as i64
             }
             FS_SEEK => {
                 let Some(Some(o)) = self.open.get_mut(a(0) as usize) else {
@@ -1789,6 +1837,24 @@ impl CapHandler for MemFsCapHandler {
             self.region.as_ref(),
         );
         CapOutcome::Ready(vec![r])
+    }
+
+    fn call_ex(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> temen_runtime::CapResult {
+        let r = self.st.lock().unwrap_or_else(|e| e.into_inner()).handle(
+            op,
+            args,
+            self.region.as_ref(),
+        );
+        temen_runtime::CapResult::ready1(r)
     }
 
     fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {

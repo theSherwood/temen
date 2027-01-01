@@ -285,6 +285,23 @@ where
     }
 }
 
+impl<F> ExecCapHandler<F>
+where
+    F: Fn(&mut JobTable, Vec<String>, Vec<u8>) -> i64 + Send + Sync + 'static,
+{
+    fn invoke(&self, op: u32, args: &[i64]) -> i64 {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if op != EXEC_RUN {
+            jobs.handle(op, args, self.region.as_ref())
+        } else {
+            match read_run_args(self.region.as_ref(), args) {
+                Ok((argv, stdin)) => (self.run)(&mut jobs, argv, stdin),
+                Err(e) => e,
+            }
+        }
+    }
+}
+
 impl<F> CapHandler for ExecCapHandler<F>
 where
     F: Fn(&mut JobTable, Vec<String>, Vec<u8>) -> i64 + Send + Sync + 'static,
@@ -299,16 +316,24 @@ where
         args: &[i64],
         _mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let ret = if op != EXEC_RUN {
-            jobs.handle(op, args, self.region.as_ref())
-        } else {
-            match read_run_args(self.region.as_ref(), args) {
-                Ok((argv, stdin)) => (self.run)(&mut jobs, argv, stdin),
-                Err(e) => e,
-            }
-        };
-        CapOutcome::Ready(vec![ret])
+        CapOutcome::Ready(vec![self.invoke(op, args)])
+    }
+
+    fn call_ex(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> temen_runtime::CapResult {
+        temen_runtime::CapResult::ready1(self.invoke(op, args))
+    }
+
+    fn handler_parks(&self, _handle: i32, _type_id: u32) -> temen_runtime::OpParks {
+        temen_runtime::OpParks::Never
     }
 
     fn bind_pool(&self, pool: CapPool) -> Result<(), i64> {

@@ -3532,6 +3532,271 @@ thread_local! {
     static CAP_FAST_CACHE: [Cell<CapCacheSlot>; CAP_CACHE_LEN] =
         const { [const { Cell::new(CapCacheSlot::EMPTY) }; CAP_CACHE_LEN] };
     static HOT_CAP_MRU: HotCapMru = const { HotCapMru::new() };
+    /// Per-carrier 16-slot cache for Universal B `CapKind::Host { msg: Some(binding) }` handlers
+    /// (`#3577`): keyed by `(pb_id, epoch, hot_cap_mru_key)` so repeated `fs`/`exec`/`<slot>.msg`
+    /// calls skip `powerbox.lock_read()` and `Arc::clone` while borrowing `&dyn CapHandler` via
+    /// `try_borrow()` (panic-free under nested `domain_exec`) and clearing on carrier/domain exit
+    /// so no handler `Arc` outlives a run.
+    static HOST_MSG_CACHE: RefCell<[HostMsgSlot; HOST_MSG_CACHE_LEN]> =
+        const { RefCell::new([const { HostMsgSlot::EMPTY }; HOST_MSG_CACHE_LEN]) };
+}
+
+const HOST_MSG_CACHE_LEN: usize = 16;
+
+struct HostMsgSlot {
+    pb_id: u64,
+    epoch: u64,
+    key: u64,
+    bound_handle: i32,
+    host_tid: u32,
+    /// Mapped op for `CAP_IMPORT_TYPE_ID`, or [`HOT_CAP_MRU_EXPLICIT_OP`] for explicit `call.cap`.
+    mapped_op: u32,
+    handler: Option<Arc<dyn CapHandler>>,
+}
+
+impl HostMsgSlot {
+    const EMPTY: Self = Self {
+        pb_id: 0,
+        epoch: 0,
+        key: 0,
+        bound_handle: 0,
+        host_tid: 0,
+        mapped_op: HOT_CAP_MRU_EXPLICIT_OP,
+        handler: None,
+    };
+}
+
+#[inline(always)]
+const fn host_msg_cache_idx(key: u64) -> usize {
+    let x = (key as usize) ^ ((key >> 16) as usize) ^ ((key >> 32) as usize);
+    x & (HOST_MSG_CACHE_LEN - 1)
+}
+
+/// Drop all cached Universal B handler `Arc`s on this thread (called on carrier exit and domain
+/// finish so host resources such as `HostFs` directory handles never outlive a run).
+pub(crate) fn clear_host_msg_cache() {
+    HOST_MSG_CACHE.with(|c| {
+        if let Ok(mut table) = c.try_borrow_mut() {
+            for slot in table.iter_mut() {
+                slot.pb_id = 0;
+                slot.handler = None;
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn host_msg_cache_put(
+    pb_id: u64,
+    epoch: u64,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+    bound_handle: i32,
+    host_tid: u32,
+    mapped_op: u32,
+    handler: Arc<dyn CapHandler>,
+) {
+    if (epoch & 1) != 0 {
+        return;
+    }
+    let key = hot_cap_mru_key(handle, type_id, op);
+    let idx = host_msg_cache_idx(key);
+    HOST_MSG_CACHE.with(|c| {
+        if let Ok(mut table) = c.try_borrow_mut() {
+            let s = &mut table[idx];
+            s.pb_id = pb_id;
+            s.epoch = epoch;
+            s.key = key;
+            s.bound_handle = bound_handle;
+            s.host_tid = host_tid;
+            s.mapped_op = mapped_op;
+            s.handler = Some(handler);
+        }
+    });
+}
+
+/// Lock-free, zero-`Arc::clone` dispatch for cached Universal B `CapKind::Host { msg: Some(_) }`
+/// capabilities (`#3577`), shared by Cranelift's `cap_call_fast` and [`dispatch_cap_call`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn dispatch_host_msg_cached(
+    pb_id: u64,
+    cur_epoch: u64,
+    domain_id: temen_kernel::DomainId,
+    ctx: ContextId,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+    args: &[i64],
+) -> Option<CapResult> {
+    let key = hot_cap_mru_key(handle, type_id, op);
+    let idx = host_msg_cache_idx(key);
+    HOST_MSG_CACHE.with(|c| {
+        let table = c.try_borrow().ok()?;
+        let s = &table[idx];
+        if ((s.pb_id ^ pb_id) | (s.epoch ^ cur_epoch) | (s.key ^ key)) == 0 {
+            if let Some(ref handler) = s.handler {
+                let eff_op = if s.mapped_op == HOT_CAP_MRU_EXPLICIT_OP {
+                    op
+                } else {
+                    s.mapped_op
+                };
+                return Some(handler.call_ex(
+                    domain_id,
+                    ctx,
+                    s.bound_handle,
+                    s.host_tid,
+                    eff_op,
+                    args,
+                    None,
+                ));
+            }
+        }
+        None
+    })
+}
+
+/// Resolved Universal B `CapKind::Host { msg: Some(binding) }` entry returned by
+/// [`resolve_host_msg_cap`].
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub(crate) struct ResolvedHostMsg {
+    pub(crate) bound_handle: i32,
+    pub(crate) host_tid: u32,
+    pub(crate) eff_op: u32,
+    pub(crate) mapped_op: u32,
+    pub(crate) epoch: u64,
+    pub(crate) handler: Arc<dyn CapHandler>,
+}
+
+/// Cold resolution of a Universal B `CapKind::Host { msg: Some(binding) }` capability for
+/// `CraneliftBridge::cap_call_fast_miss` (`#3577`).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+#[cold]
+#[inline(never)]
+pub(crate) fn resolve_host_msg_cap(
+    world: &DomainWorld,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+) -> Option<ResolvedHostMsg> {
+    if type_id == CAP_IMPORT_TYPE_ID {
+        let import_idx = (op & 0xFFFF) as usize;
+        let op_idx = (op >> 16) as usize;
+        let pb = world.powerbox.lock_read();
+        let ep = pb.epoch();
+        let (bound_handle, remap) = pb.import_bindings.get(import_idx)?.as_ref()?;
+        let &mapped = remap.get(op_idx)?;
+        let (_, entry) = pb.caps.get_live(*bound_handle)?;
+        if let CapKind::Host {
+            type_id: host_tid,
+            msg: Some(binding),
+            ..
+        } = &entry.kind
+        {
+            return Some(ResolvedHostMsg {
+                bound_handle: *bound_handle,
+                host_tid: *host_tid,
+                eff_op: mapped,
+                mapped_op: mapped,
+                epoch: ep,
+                handler: Arc::clone(&binding.handler),
+            });
+        }
+        return None;
+    }
+    if matches!(
+        type_id,
+        CAP_SELF_TYPE_ID
+            | CAP_ATTEST_TYPE_ID
+            | CAP_IMPORT_ATTACH_TYPE_ID
+            | CAP_DYN_TYPE_ID
+            | cap_id::INSTANTIATOR
+            | cap_id::CODE
+            | cap_id::JIT
+    ) {
+        return None;
+    }
+    let pb = world.powerbox.lock_read();
+    let ep = pb.epoch();
+    let (_, entry) = pb.caps.get_live(handle)?;
+    let non_builtin_generic =
+        type_id == cap_id::GUEST_IMPL_BASE && temen_ir::is_non_builtin_iface(entry.type_id);
+    if entry.type_id != type_id && !non_builtin_generic {
+        return None;
+    }
+    if let CapKind::Host {
+        type_id: host_tid,
+        msg: Some(binding),
+        ..
+    } = &entry.kind
+    {
+        return Some(ResolvedHostMsg {
+            bound_handle: handle,
+            host_tid: *host_tid,
+            eff_op: op,
+            mapped_op: HOT_CAP_MRU_EXPLICIT_OP,
+            epoch: ep,
+            handler: Arc::clone(&binding.handler),
+        });
+    }
+    None
+}
+
+/// Immutable per-domain snapshot of a Universal B `CapKind::Host { msg: Some(_) }` import slot
+/// held directly on `CraneliftBridge` (`#3577`): avoids TLS lookup, `RefCell` borrow, and
+/// `powerbox.lock_read()` on every `call.import` while `powerbox.epoch()` stays unchanged.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub(crate) struct CachedImportMsg {
+    pub(crate) bound_handle: i32,
+    pub(crate) host_tid: u32,
+    pub(crate) remap: Box<[u32]>,
+    pub(crate) handler: Arc<dyn CapHandler>,
+    pub(crate) has_fast: bool,
+}
+
+/// Snapshot Universal B `CapKind::Host { msg: Some(_) }` import bindings for `CraneliftBridge`.
+/// Returns `None` if no Universal B import bindings are present (zero allocation for compute /
+/// non-msg domains) or if a powerbox mutation is in flight.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub(crate) fn snapshot_import_msg_bindings(
+    world: &DomainWorld,
+) -> Option<(u64, Box<[Option<CachedImportMsg>]>)> {
+    let pb = world.powerbox.lock_read();
+    let ep = pb.epoch();
+    if (ep & 1) != 0 || pb.import_bindings.is_empty() {
+        return None;
+    }
+    let mut any = false;
+    let mut out = Vec::with_capacity(pb.import_bindings.len());
+    for slot in &pb.import_bindings {
+        let entry = slot.as_ref().and_then(|(h, remap)| {
+            let (_, cap) = pb.caps.get_live(*h)?;
+            if let CapKind::Host {
+                type_id,
+                msg: Some(binding),
+                ..
+            } = &cap.kind
+            {
+                let has_fast = binding.handler.supports_call_fast();
+                Some(CachedImportMsg {
+                    bound_handle: *h,
+                    host_tid: *type_id,
+                    remap: remap.clone().into_boxed_slice(),
+                    handler: Arc::clone(&binding.handler),
+                    has_fast,
+                })
+            } else {
+                None
+            }
+        });
+        if entry.is_some() {
+            any = true;
+        }
+        out.push(entry);
+    }
+    any.then(|| (ep, out.into_boxed_slice()))
 }
 
 #[inline(always)]
@@ -3856,6 +4121,18 @@ pub(crate) fn dispatch_cap_call(
             }
             return deliver_cap_result(world, res, nresults, out);
         }
+        if let Some(res) = dispatch_host_msg_cached(
+            pb_id,
+            cur_epoch,
+            world.domain.id,
+            ctx,
+            handle,
+            type_id,
+            op,
+            args,
+        ) {
+            return deliver_cap_result(world, res, nresults, out);
+        }
     }
     dispatch_cap_call_slow(
         world, carrier_id, ctx, kind, handle, type_id, op, args, nresults, out, fuel, tls,
@@ -3960,6 +4237,13 @@ fn dispatch_cap_call_slow_inner(
                 mapped_op: u32,
                 epoch: u64,
             },
+            HostMsg {
+                bound_handle: i32,
+                type_id: u32,
+                mapped_op: u32,
+                epoch: u64,
+                handler: Arc<dyn CapHandler>,
+            },
             Other {
                 bound_handle: i32,
                 cap_kind: CapKind,
@@ -3988,6 +4272,17 @@ fn dispatch_cap_call_slow_inner(
                             inner_handle: *inner_handle,
                             mapped_op: mapped,
                             epoch: ep,
+                        },
+                        CapKind::Host {
+                            type_id,
+                            msg: Some(binding),
+                            ..
+                        } => BoundLookup::HostMsg {
+                            bound_handle: *h,
+                            type_id: *type_id,
+                            mapped_op: mapped,
+                            epoch: ep,
+                            handler: Arc::clone(&binding.handler),
                         },
                         other => BoundLookup::Other {
                             bound_handle: *h,
@@ -4028,6 +4323,37 @@ fn dispatch_cap_call_slow_inner(
                     args,
                     mem,
                 ))
+            }
+            BoundLookup::HostMsg {
+                bound_handle,
+                type_id: host_tid,
+                mapped_op,
+                epoch,
+                handler,
+            } => {
+                let res = handler.call_ex(
+                    world.domain.id,
+                    ctx,
+                    bound_handle,
+                    host_tid,
+                    mapped_op,
+                    args,
+                    None,
+                );
+                if world.powerbox.epoch() == epoch {
+                    host_msg_cache_put(
+                        world.powerbox.id(),
+                        epoch,
+                        handle,
+                        type_id,
+                        op,
+                        bound_handle,
+                        host_tid,
+                        mapped_op,
+                        handler,
+                    );
+                }
+                SlowDispatchOutcome::Result(finish_host_cap_result(world, res))
             }
             BoundLookup::Other {
                 bound_handle,
@@ -4096,6 +4422,11 @@ fn dispatch_cap_call_slow_inner(
             inner_handle: i32,
             epoch: u64,
         },
+        HostMsg {
+            type_id: u32,
+            epoch: u64,
+            handler: Arc<dyn CapHandler>,
+        },
         Jit {
             table_idx: u32,
         },
@@ -4127,6 +4458,15 @@ fn dispatch_cap_call_slow_inner(
                                 type_id: *host_tid,
                                 inner_handle: *inner_handle,
                                 epoch: ep,
+                            },
+                            CapKind::Host {
+                                type_id: host_tid,
+                                msg: Some(binding),
+                                ..
+                            } => CapLookup::HostMsg {
+                                type_id: *host_tid,
+                                epoch: ep,
+                                handler: Arc::clone(&binding.handler),
                             },
                             CapKind::Jit { table_idx, .. } => CapLookup::Jit {
                                 table_idx: *table_idx,
@@ -4180,6 +4520,27 @@ fn dispatch_cap_call_slow_inner(
                 args,
                 mem,
             ))
+        }
+        CapLookup::HostMsg {
+            type_id: host_tid,
+            epoch,
+            handler,
+        } => {
+            let res = handler.call_ex(world.domain.id, ctx, handle, host_tid, op, args, None);
+            if cacheable_type_id && world.powerbox.epoch() == epoch {
+                host_msg_cache_put(
+                    world.powerbox.id(),
+                    epoch,
+                    handle,
+                    type_id,
+                    op,
+                    handle,
+                    host_tid,
+                    HOT_CAP_MRU_EXPLICIT_OP,
+                    handler,
+                );
+            }
+            SlowDispatchOutcome::Result(finish_host_cap_result(world, res))
         }
         CapLookup::Jit { table_idx } => {
             dispatch_jit_cap(world, handle, table_idx as usize, op, args, nresults)

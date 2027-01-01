@@ -16,7 +16,7 @@
 //!   benchmark dynamic bounds directly for Stage 4 compile-once PIC shared libraries.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -1534,6 +1534,13 @@ pub struct KernelMemory {
     demand_limit: AtomicU64,
     /// §2.2 demand-paged access table (`declared_pages + 1` bytes; sentinel = `PAGE_READ | PAGE_WRITE`).
     access_table: std::sync::OnceLock<Arc<[AtomicU8]>>,
+    /// True while `[null_guard, mapped)` is a single contiguous readable mapping on a single-carrier
+    /// domain (no `PROT_NONE` holes, no demand paging, no `SharedRegion` aliases, no sibling threads),
+    /// letting `read_bytes` bypass `sigsetjmp` (`mem::try_access`) safely (`#3577`).
+    flat_readable: AtomicBool,
+    /// True while `[null_guard, mapped)` is additionally all-writable (no RO segments, no dirty-page
+    /// write-protection), letting `write_bytes` bypass `mem::try_access` safely (`#3577`).
+    flat_writable: AtomicBool,
     state: Mutex<KernelMemState>,
 }
 
@@ -1543,6 +1550,15 @@ unsafe impl Send for KernelMemory {}
 unsafe impl Sync for KernelMemory {}
 
 impl KernelMemory {
+    /// Disable the flat-window fast path (`read_bytes`/`write_bytes` without `mem::try_access`).
+    /// Must be called before spawning any concurrent carrier/thread on this domain so concurrent
+    /// `vm.unmap`/`vm.protect` can never race with an unguarded host copy.
+    #[inline]
+    pub fn disable_flat_access(&self) {
+        self.flat_readable.store(false, Ordering::Release);
+        self.flat_writable.store(false, Ordering::Release);
+    }
+
     /// Allocate a hardware guard-paged window for `size_log2`, seed `initial_data`, apply
     /// read-only page protections, and install the Invariant 13 `POWERBOX_NULL_GUARD`.
     pub fn try_new(size_log2: u8, initial_data: &[KernelInitialData]) -> Option<Arc<KernelMemory>> {
@@ -1576,9 +1592,11 @@ impl KernelMemory {
         let npages = (initial_bytes as u64).div_ceil(p_u64) as usize;
         let mut prots = ProtTable::from_fill(npages, PageProt::Rw);
         let mut rw_floor = 0u64;
+        let mut has_ro = false;
         // Apply read-only protections on read-only data segments (page-aligned spans).
         for d in initial_data {
             if d.readonly && !d.bytes.is_empty() {
+                has_ro = true;
                 let aligned_off = d.offset & !(p_u64 - 1);
                 let end = d.offset.checked_add(d.bytes.len() as u64)?;
                 let aligned_len = (end - aligned_off).div_ceil(p_u64) * p_u64;
@@ -1619,6 +1637,8 @@ impl KernelMemory {
             rw_floor: AtomicU64::new(rw_floor),
             demand_limit: AtomicU64::new(0),
             access_table: std::sync::OnceLock::new(),
+            flat_readable: AtomicBool::new(true),
+            flat_writable: AtomicBool::new(!has_ro),
             state: Mutex::new(KernelMemState {
                 prots,
                 backed: BTreeMap::new(),
@@ -1640,6 +1660,8 @@ impl KernelMemory {
             rw_floor: AtomicU64::new(u64::MAX),
             demand_limit: AtomicU64::new(0),
             access_table: std::sync::OnceLock::new(),
+            flat_readable: AtomicBool::new(false),
+            flat_writable: AtomicBool::new(false),
             state: Mutex::new(KernelMemState {
                 prots: ProtTable::new(),
                 backed: BTreeMap::new(),
@@ -1711,6 +1733,7 @@ impl KernelMemory {
         let tracked_lim = mapped.min(wp.tracked_bytes());
         wp.clear_all_and_drain();
         wp.set_active(true);
+        self.flat_writable.store(false, Ordering::Release);
         let ok = self.protect_all_anon_rw_runs(&st, tracked_lim, Prot::Ro, Some(wp));
         wp.dirty().clear();
         if !ok || mapped > wp.tracked_bytes() {
@@ -1893,6 +1916,7 @@ impl KernelMemory {
         let initial_bytes = self.mapped();
         let npages = initial_bytes.div_ceil(page) as usize;
         self.rw_floor.store(u64::MAX, Ordering::Release);
+        self.disable_flat_access();
         if initial_bytes > 0 && !self.window.protect(0, initial_bytes, Prot::None) {
             return false;
         }
@@ -2149,6 +2173,7 @@ impl KernelMemory {
                 return Err(errno::EEXIST);
             }
         }
+        self.disable_flat_access();
         if prot == PageProt::None {
             self.wp_clear_range(first as usize, (last + 1) as usize);
             let cur_mapped = self.mapped();
@@ -2338,6 +2363,7 @@ impl KernelMemory {
             va_reservation_remove(&mut st.reservations, offset, span_len);
         }
         self.rw_floor.store(u64::MAX, Ordering::Release);
+        self.disable_flat_access();
         self.wp_clear_range(first as usize, (last + 1) as usize);
         self.window.unmap_to_none(offset, span_len)?;
         for pg in first..=last {
@@ -2381,6 +2407,20 @@ impl GuestMem for KernelMemory {
         if offset < self.null_guard || end > mapped || self.window.base().is_null() {
             return Err(Trap::MemoryFault);
         }
+        if self.flat_readable.load(Ordering::Acquire) {
+            // SAFETY: `flat_readable` guarantees `[null_guard, mapped)` is a single contiguous
+            // readable mapping on a single-carrier domain with no `PROT_NONE` holes or external
+            // file mappings; `atomic_read_from_ptr` uses aligned relaxed atomics (UB-free).
+            unsafe {
+                temen_mem::shared_mem::atomic_read_from_ptr(
+                    self.window.base(),
+                    mapped as usize,
+                    offset,
+                    out,
+                );
+            }
+            return Ok(());
+        }
         let w = self.access_window();
         // SAFETY: `offset + out.len() <= mapped <= reserved`; `try_access` catches unmapped
         // page faults cleanly as `false`.
@@ -2409,6 +2449,19 @@ impl GuestMem for KernelMemory {
             .ok_or(Trap::MemoryFault)?;
         if offset < self.null_guard || end > mapped || self.window.base().is_null() {
             return Err(Trap::MemoryFault);
+        }
+        if self.flat_writable.load(Ordering::Acquire) {
+            // SAFETY: `flat_writable` guarantees `[null_guard, mapped)` is a single contiguous
+            // RW mapping on a single-carrier domain with no RO segments or dirty-tracking WP.
+            unsafe {
+                temen_mem::shared_mem::atomic_write_to_ptr(
+                    self.window.base(),
+                    mapped as usize,
+                    offset,
+                    src,
+                );
+            }
+            return Ok(());
         }
         let w = self.access_window();
         // SAFETY: `offset + src.len() <= mapped <= reserved`; `try_access` catches RO/unmapped
@@ -2454,6 +2507,10 @@ impl GuestMem for KernelMemory {
                     return Err(Trap::MemoryFault);
                 }
             }
+        }
+        self.flat_writable.store(false, Ordering::Release);
+        if prot == PageProt::None {
+            self.flat_readable.store(false, Ordering::Release);
         }
         let hw = match prot {
             PageProt::None => Prot::None,
@@ -2649,6 +2706,7 @@ impl GuestMem for KernelMemory {
             PageProt::Ro => Prot::Ro,
             PageProt::None => Prot::None,
         };
+        self.disable_flat_access();
         if prot != PageProt::Rw {
             self.wp_clear_range(first as usize, (last + 1) as usize);
         }
@@ -2731,6 +2789,7 @@ impl GuestMem for KernelMemory {
                 }
             }
         }
+        self.disable_flat_access();
         if prot == PageProt::None {
             self.wp_clear_range(first as usize, (last + 1) as usize);
             let cur_mapped = self.mapped();
@@ -2838,6 +2897,7 @@ impl GuestMem for KernelMemory {
             backing.retain_write_mapping_pages(npages)?;
         }
         // Backed pages are never write-protect tracked; clear + drain before aliasing.
+        self.disable_flat_access();
         self.wp_clear_range(first as usize, (last + 1) as usize);
         if let Err(e) = self.window.map_shared(
             win_off,
@@ -2923,6 +2983,7 @@ impl GuestMem for KernelMemory {
         if writable {
             backing.retain_write_mapping_pages(total_npages)?;
         }
+        self.disable_flat_access();
         self.wp_clear_range(first as usize, (last + 1) as usize);
         for copy in 0..repeat {
             let copy_off = addr + u64::from(copy) * len;

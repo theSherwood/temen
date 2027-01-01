@@ -4631,6 +4631,7 @@ impl DomainWorld {
         before_notify: impl FnOnce(),
     ) {
         crate::powerbox::flush_carrier_deferred_handoffs(&self.waits);
+        crate::powerbox::clear_host_msg_cache();
         if let Some(obs) = self.runtime.observer() {
             obs.record_domain_finish(self, &exit);
         }
@@ -4871,6 +4872,15 @@ impl DomainWorld {
                 .then(|| guard.kernel_mem.clone())
                 .flatten(),
         )
+    }
+
+    /// Disable unguarded flat `read_bytes`/`write_bytes` before starting any concurrent carrier on
+    /// this domain so sibling `vm.unmap`/`vm.protect` can never race with a host copy (`#3577`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn disable_flat_mem_access(&self) {
+        if let Some(km) = self.kernel_mem_with_epoch().1 {
+            km.disable_flat_access();
+        }
     }
 
     /// Clone an owned `Arc<dyn GuestMem>` handle for the domain's memory (`None` if memoryless).
@@ -5433,6 +5443,8 @@ impl DomainWorld {
     }
 
     pub(crate) fn enter_spawned_carrier(self: &Arc<Self>) -> SpawnedCarrierGuard {
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        self.disable_flat_mem_access();
         self.runtime.carrier_wake_seq.fetch_add(1, Ordering::SeqCst);
         self.runtime
             .carrier_state
