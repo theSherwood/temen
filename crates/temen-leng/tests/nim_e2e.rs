@@ -4466,3 +4466,161 @@ block 0 (v0: i64, v1: i64, v2: i64) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// End-to-end gate for `temen-leng`'s `__vm_fiber_*` primitives (`VM_BUILTIN_LEAVES`), the
+/// `demos/nim_fibers` wrapper (`Task[T]`, `Generator[T]`, `ErrorCode` forwarding, transparent
+/// `nanosleep` kernel parking), and the `deps/spawn_fiber.nim` Nimony template plugin — including
+/// compile-time rejection of `var` parameter borrows passed into `spawn`.
+#[cfg(unix)]
+#[test]
+fn nim_fibers_demo_and_spawn_plugin_run_on_every_engine() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(path) = toolchain_path() else {
+        eprintln!("SKIP: nimony toolchain not found (set NIMONY_BIN/NIM_BIN or install on PATH)");
+        return;
+    };
+    let Some(libc) = guest_libc() else {
+        eprintln!("SKIP: browser/web/assets/pg_libc.temeno absent");
+        return;
+    };
+    let demo_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../temen-run/demos/nim_fibers");
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let work = std::env::temp_dir().join(format!(
+        "temen_nim_fibers_{}_{}",
+        std::process::id(),
+        CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work.join("deps")).expect("create work/deps");
+    for rel in ["temen_fibers.nim", "demo.nim", "deps/spawn_fiber.nim"] {
+        std::fs::copy(demo_dir.join(rel), work.join(rel))
+            .unwrap_or_else(|e| panic!("copy {rel}: {e}"));
+    }
+
+    // Stage a stub `temen-link` first on PATH to capture the `.c.nif` paths `nimony t` hands it.
+    let bin_dir = work.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create work/bin");
+    let args_log = work.join("temen_link.args");
+    let stub = bin_dir.join("temen-link");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\n\
+             set -e\n\
+             out=''\n\
+             for a in \"$@\"; do\n\
+               printf '%s\\n' \"$a\" >> '{}'\n\
+               case \"$a\" in -o:*) out=\"${{a#-o:}}\" ;; esac\n\
+             done\n\
+             [ -n \"$out\" ] && : > \"$out\"\n",
+            args_log.display()
+        ),
+    )
+    .expect("write stub temen-link");
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+    let test_path = format!("{}:{path}", bin_dir.display());
+
+    // 1) Compile demo.nim (which builds and runs `deps/spawn_fiber.nim`) via `nimony t` and link.
+    let out = Command::new("nimony")
+        .args(["t", "--novalidate", "--isMain", "demo.nim"])
+        .current_dir(&work)
+        .env("PATH", &test_path)
+        .output()
+        .expect("run nimony t demo.nim");
+    assert!(
+        out.status.success(),
+        "nimony t demo.nim failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = std::fs::read_to_string(&args_log).expect("read temen-link args");
+    let mods: Vec<(String, String)> = logged
+        .lines()
+        .filter(|line| line.ends_with(".c.nif"))
+        .map(|line| {
+            let p = std::path::Path::new(line);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                work.join(p)
+            };
+            let stem = full
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".c.nif"))
+                .expect("c.nif stem")
+                .to_string();
+            let text = std::fs::read_to_string(&full)
+                .unwrap_or_else(|e| panic!("read {}: {e}", full.display()));
+            (stem, text)
+        })
+        .collect();
+    assert!(!mods.is_empty(), "expected .c.nif inputs in {logged:?}");
+    let units: Vec<temen_leng::WholeModule> = mods
+        .iter()
+        .map(|(stem, src)| temen_leng::WholeModule { stem, src })
+        .collect();
+    let m = temen_leng::link_nim(
+        &units,
+        Edge::Caps,
+        Some(&libc),
+        &[],
+        temen_leng::Build::default(),
+    )
+    .expect("link demo.nim on Edge::Caps");
+    temen_verify::verify_module(&m).expect("verify linked demo.nim");
+    assert!(
+        m.funcs.iter().any(|f| f.uses_fibers()),
+        "demo.nim must emit real fiber ops"
+    );
+
+    let want = "\
+interleave=A:1,B:1,A:2,B:2,A:3,B:3\n\
+results=61,62\n\
+msg=Hello, Temen!\n\
+caught=ValueError\n\
+gen=20\n\
+parked=3,42\n\
+notify=0,-1\n";
+    let mut cfg = temen_run::RunConfig::default();
+    cfg.limits.fuel = Some(1 << 32);
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let ran = temen_run::instantiate(m.clone())
+            .expect("instantiate demo.nim")
+            .run(backend, &cfg)
+            .unwrap_or_else(|e| panic!("run demo.nim on {backend:?}: {e}"));
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            want,
+            "demo.nim stdout mismatch on {backend:?}"
+        );
+    }
+
+    // 2) Negative compile-time gate: `spawn` must reject passing a `var` alias into a fiber.
+    std::fs::write(
+        work.join("bad_var.nim"),
+        "import temen_fibers\n\
+         proc bump(x: var int): int =\n\
+           x += 1\n\
+           result = x\n\
+         var v = 10\n\
+         var t = spawn bump(v)\n\
+         discard try: await(t) except ErrorCode: 0\n",
+    )
+    .expect("write bad_var.nim");
+    let bad = Command::new("nimony")
+        .args(["check", "--novalidate", "bad_var.nim"])
+        .current_dir(&work)
+        .env("PATH", &path)
+        .output()
+        .expect("run nimony check bad_var.nim");
+    assert!(
+        !bad.status.success(),
+        "spawn must reject `var` parameter aliasing at compile time"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

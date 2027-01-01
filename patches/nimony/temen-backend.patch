@@ -38,7 +38,7 @@ A program's `{.link: "lib.temeno".}` libraries are passed as trailing inputs to 
 
 Applied to a COPY of the pinned sources at build time (`scripts/nim-toolchain.sh`), and to the
 submodule for the native build and then reverted (`scripts/ci/provision-nimony.sh`); the vendored
-`nimony/` submodule is never left modified. Against the submodule pin (fdd23d29). Drop it when
+`nimony/` submodule is never left modified. Against the submodule pin (aeb93541). Drop it when
 upstream nimony has a Temen backend — it is written to be upstreamed as is.
 diff --git a/lib/std/system/pow5.nim b/lib/std/system/pow5.nim
 index b007722f..e60bc34e 100644
@@ -316,8 +316,8 @@ index 6b81d92d..0e3668a7 100644
  import std/[dirs, paths]
  include ".." / lib / compat2
  
--import ".." / lib / [nifpools, bitabs, nifindexes, symparser]
-+import ".." / lib / [nifpools, bitabs, nifindexes, symparser, tooldirs]
+-import ".." / lib / [nifpools, bitabs, nifindexes, symparser, vfs]
++import ".." / lib / [nifpools, bitabs, nifindexes, symparser, vfs, tooldirs]
  import ".." / lib / [nifreader, nifchecksums]
  from ".." / lib / nifcoreparse import parse
  import ".." / models / [tags]
@@ -571,12 +571,12 @@ index f316587b..dca6c7a4 100644
    let exe = nimcachePath / backendDir / modname / exeName
    var exeAbs = ""
    try:
-@@ -1165,6 +1176,8 @@ func evalCacheDir*(c: SemContext): string =
+@@ -1177,6 +1188,8 @@ func evalCacheDir*(c: SemContext): string =
    ## building too: two modules evaluating at once both hexed a module they
    ## import, into the same `.x.nif`. Here only this module's nimsem writes,
    ## and it evaluates one expression at a time.
 +  if c.g.config.stdcachePath.len == 0:
 +    return c.g.config.nifcachePath
-   c.g.config.nifcachePath / c.thisModuleSuffix & ".eval"
+   evalCacheDir(c.g.config.nifcachePath, c.thisModuleSuffix)
  
- proc runEval*(c: var SemContext; dest: var TokenBuf; srcName: string; src: TokenBuf;
+ func evalOutputFile*(evalCache, srcName: string): string =
