@@ -19211,9 +19211,15 @@ block 5 () {
         use temen_ir::{Func, Inst, Memory, Terminator, ValType};
 
         let mut m = IrModule::default();
-        // 16 KiB window (4x 4 KiB pages on Linux, >= 1 page on 16 KiB hosts).
-        let win_log2 = ((mem::page_size() * 2).next_power_of_two().trailing_zeros()) as u8;
+        // 64 KiB window (>= 4x 16 KiB pages on macOS and 16x 4 KiB pages on Linux).
+        // `[0, null_guard)` is unmapped `PROT_NONE` per Invariant 13 (#1094); RW data lives in
+        // `[base_off, win_bytes)`.
+        let win_log2: u8 = 16;
         let win_bytes = 1usize << win_log2;
+        let page = mem::page_size();
+        let base_off = (temen_ir::module_null_guard() as usize).max(page);
+        let rw_len = win_bytes - base_off;
+        assert!(rw_len >= page * 2, "need at least two RW host pages");
         m.memory = Some(Memory {
             size_log2: win_log2,
         });
@@ -19292,15 +19298,17 @@ block 5 () {
         }
         temen_verify::verify_module(&m).expect("verify");
 
-        // Validate cross-compiled AArch64 machine code for both DynamicVmCtx and BakedImmediate.
-        let isa = make_aarch64_isa("aarch64-unknown-linux-gnu");
-        for mode in [BoundMode::DynamicVmCtx, BoundMode::BakedImmediate] {
-            let per_fn = check_module_aarch64(&m, &*isa, mode, false, true);
-            for (fi, errs) in per_fn.iter().enumerate() {
-                assert!(
-                    errs.is_empty(),
-                    "aarch64 rejected fn {fi} under {mode:?}: {errs:?}"
-                );
+        // Validate cross-compiled AArch64 machine code on both Linux and Apple Silicon triples.
+        for triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let isa = make_aarch64_isa(triple);
+            for mode in [BoundMode::DynamicVmCtx, BoundMode::BakedImmediate] {
+                let per_fn = check_module_aarch64(&m, &*isa, mode, false, true);
+                for (fi, errs) in per_fn.iter().enumerate() {
+                    assert!(
+                        errs.is_empty(),
+                        "{triple} rejected fn {fi} under {mode:?}: {errs:?}"
+                    );
+                }
             }
         }
 
@@ -19309,7 +19317,6 @@ block 5 () {
                 .map(|i| ((i.wrapping_mul(37)) ^ (i >> 3) ^ 0x5a) as u8)
                 .collect()
         };
-        let page = mem::page_size();
 
         for mode in [BoundMode::DynamicVmCtx, BoundMode::BakedImmediate] {
             let km = compile_kernel_module(&m, mode).expect("compile");
@@ -19331,43 +19338,51 @@ block 5 () {
                 .map(|_| ())
             };
             let reset = |data: &[u8]| {
-                // SAFETY: `mem_win` holds `win_bytes` mapped writable bytes.
+                // SAFETY: `[base_off, win_bytes)` is committed RW above the null guard.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(data.as_ptr(), mem_win.base(), win_bytes);
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        mem_win.base().add(base_off),
+                        rw_len,
+                    );
                 }
             };
             let snap = || -> Vec<u8> {
-                let mut out = vec![0u8; win_bytes];
-                // SAFETY: `mem_win` holds `win_bytes` mapped readable bytes.
+                let mut out = vec![0u8; rw_len];
+                // SAFETY: `[base_off, win_bytes)` is committed RW above the null guard.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(mem_win.base(), out.as_mut_ptr(), win_bytes);
+                    core::ptr::copy_nonoverlapping(
+                        mem_win.base().add(base_off),
+                        out.as_mut_ptr(),
+                        rw_len,
+                    );
                 }
                 out
             };
 
-            let init = seed_buf(win_bytes);
+            let init = seed_buf(rw_len);
+            let cross = base_off + page;
 
             // 1. Constant & dynamic MemCopy for len 0..=65, disjoint & overlapping & cross-page.
             for len in 0..=65usize {
                 let cases: &[(usize, usize)] = &[
-                    (128, 512),
-                    (129, 515),
-                    (256, 256), // self-copy
-                    (256 + 1, 256),
-                    (256 + 3, 256),
-                    (256 + 8, 256),
-                    (256 + 13, 256),
-                    (256, 256 + 1),
-                    (256, 256 + 7),
-                    (256, 256 + 13),
-                    (page - (len / 2).max(1), 512), // dst crosses host page
-                    (512, page - (len / 2).max(1)), // src crosses host page
+                    (base_off + 128, base_off + 512),
+                    (base_off + 129, base_off + 515),
+                    (base_off + 256, base_off + 256), // self-copy
+                    (base_off + 256 + 1, base_off + 256),
+                    (base_off + 256 + 3, base_off + 256),
+                    (base_off + 256 + 8, base_off + 256),
+                    (base_off + 256 + 13, base_off + 256),
+                    (base_off + 256, base_off + 256 + 1),
+                    (base_off + 256, base_off + 256 + 7),
+                    (base_off + 256, base_off + 256 + 13),
+                    (cross - (len / 2).max(1), base_off + 512), // dst crosses host page
+                    (base_off + 512, cross - (len / 2).max(1)), // src crosses host page
                 ];
                 for &(dst, src) in cases {
                     let mut expect = init.clone();
-                    expect.copy_within(src..src + len, dst);
+                    expect.copy_within((src - base_off)..(src - base_off + len), dst - base_off);
 
-                    // Constant-length function
                     reset(&init);
                     run_jit(const_copy_base + len as u32, &[dst as i64, src as i64])
                         .unwrap_or_else(|e| {
@@ -19379,7 +19394,6 @@ block 5 () {
                         "const copy mismatch len={len} dst={dst} src={src} mode={mode:?}"
                     );
 
-                    // Dynamic-length function
                     reset(&init);
                     run_jit(0, &[dst as i64, src as i64, len as i64]).unwrap_or_else(|e| {
                         panic!("dyn copy len={len} ({dst},{src}) {mode:?}: {e:?}")
@@ -19395,9 +19409,9 @@ block 5 () {
             // 2. Constant & dynamic MemFill for len 0..=65, intra-page & cross-page.
             for len in 0..=65usize {
                 let fill_byte = ((len * 19 + 7) & 0xff) as u8;
-                for &dst in &[128usize, 131, page - (len / 2).max(1)] {
+                for &dst in &[base_off + 128, base_off + 131, cross - (len / 2).max(1)] {
                     let mut expect = init.clone();
-                    expect[dst..dst + len].fill(fill_byte);
+                    expect[(dst - base_off)..(dst - base_off + len)].fill(fill_byte);
 
                     reset(&init);
                     run_jit(
@@ -19422,7 +19436,8 @@ block 5 () {
                 }
             }
 
-            // 3. Fault atomicity (I21 / #3004): OOB tail on src or dst must trap with ZERO writes.
+            // 3. Fault atomicity (I21 / #3004): OOB tail & null-guard accesses trap with ZERO writes.
+            let valid_rw = (base_off + 64) as i64;
             for len in [1usize, 7, 16, 32, 56, 64, 65] {
                 let oob_start = if len == 1 {
                     win_bytes
@@ -19432,7 +19447,7 @@ block 5 () {
                 // OOB dst (crosses window end): zero partial writes.
                 reset(&init);
                 assert_eq!(
-                    run_jit(const_copy_base + len as u32, &[oob_start as i64, 64]),
+                    run_jit(const_copy_base + len as u32, &[oob_start as i64, valid_rw]),
                     Err(Trap::MemoryFault)
                 );
                 assert_eq!(
@@ -19443,7 +19458,7 @@ block 5 () {
 
                 reset(&init);
                 assert_eq!(
-                    run_jit(0, &[oob_start as i64, 64, len as i64]),
+                    run_jit(0, &[oob_start as i64, valid_rw, len as i64]),
                     Err(Trap::MemoryFault)
                 );
                 assert_eq!(
@@ -19455,7 +19470,7 @@ block 5 () {
                 // OOB src (crosses window end): zero partial writes to dst.
                 reset(&init);
                 assert_eq!(
-                    run_jit(const_copy_base + len as u32, &[64, oob_start as i64]),
+                    run_jit(const_copy_base + len as u32, &[valid_rw, oob_start as i64]),
                     Err(Trap::MemoryFault)
                 );
                 assert_eq!(
@@ -19466,13 +19481,36 @@ block 5 () {
 
                 reset(&init);
                 assert_eq!(
-                    run_jit(0, &[64, oob_start as i64, len as i64]),
+                    run_jit(0, &[valid_rw, oob_start as i64, len as i64]),
                     Err(Trap::MemoryFault)
                 );
                 assert_eq!(
                     snap(),
                     init,
                     "dyn copy OOB src wrote partial bytes (len={len})"
+                );
+
+                // Null-guard src/dst (PROT_NONE): traps with zero partial writes.
+                reset(&init);
+                assert_eq!(
+                    run_jit(const_copy_base + len as u32, &[valid_rw, 64]),
+                    Err(Trap::MemoryFault)
+                );
+                assert_eq!(
+                    snap(),
+                    init,
+                    "const copy null-guard src wrote bytes (len={len})"
+                );
+
+                reset(&init);
+                assert_eq!(
+                    run_jit(0, &[64, valid_rw, len as i64]),
+                    Err(Trap::MemoryFault)
+                );
+                assert_eq!(
+                    snap(),
+                    init,
+                    "dyn copy null-guard dst wrote bytes (len={len})"
                 );
 
                 // OOB fill: zero partial writes.
