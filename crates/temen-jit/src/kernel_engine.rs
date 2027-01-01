@@ -1526,6 +1526,10 @@ pub struct KernelMemory {
     /// Monotonic cursor bumped whenever dirty pages are drained, cleared, or re-armed (`#3314`).
     dirty_epoch: AtomicU64,
     null_guard: u64,
+    /// Lowest byte offset above which all mapped pages in `[rw_floor, mapped)` are known
+    /// `PageProt::Rw` (`u64::MAX` once any page-map op other than contiguous `grow` mutates
+    /// protections, `#3583`).
+    rw_floor: AtomicU64,
     /// §2.2 demand-paged declared window byte limit (`0` when not demand-paged).
     demand_limit: AtomicU64,
     /// §2.2 demand-paged access table (`declared_pages + 1` bytes; sentinel = `PAGE_READ | PAGE_WRITE`).
@@ -1571,6 +1575,7 @@ impl KernelMemory {
         }
         let npages = (initial_bytes as u64).div_ceil(p_u64) as usize;
         let mut prots = ProtTable::from_fill(npages, PageProt::Rw);
+        let mut rw_floor = 0u64;
         // Apply read-only protections on read-only data segments (page-aligned spans).
         for d in initial_data {
             if d.readonly && !d.bytes.is_empty() {
@@ -1583,6 +1588,7 @@ impl KernelMemory {
                 let first_pg = aligned_off / p_u64;
                 let last_pg = ((aligned_off + aligned_len) / p_u64).min(npages as u64);
                 prots.set_range(first_pg, last_pg, PageProt::Ro);
+                rw_floor = rw_floor.max(aligned_off.saturating_add(aligned_len));
             }
         }
         // Invariant 13 (#1094): unconditionally unmap [0, POWERBOX_NULL_GUARD) when the window is
@@ -1598,6 +1604,7 @@ impl KernelMemory {
         } else {
             0
         };
+        rw_floor = rw_floor.max(null_guard);
         // Install the process-wide signal/VEH guard once at window creation so `read_bytes` and
         // `write_bytes` don't repeat `Once::call_once` on every host buffer access (`#3297`).
         mem::install_guard();
@@ -1609,6 +1616,7 @@ impl KernelMemory {
             map_version: AtomicU64::new(0),
             dirty_epoch: AtomicU64::new(0),
             null_guard,
+            rw_floor: AtomicU64::new(rw_floor),
             demand_limit: AtomicU64::new(0),
             access_table: std::sync::OnceLock::new(),
             state: Mutex::new(KernelMemState {
@@ -1629,6 +1637,7 @@ impl KernelMemory {
             map_version: AtomicU64::new(0),
             dirty_epoch: AtomicU64::new(0),
             null_guard: 0,
+            rw_floor: AtomicU64::new(u64::MAX),
             demand_limit: AtomicU64::new(0),
             access_table: std::sync::OnceLock::new(),
             state: Mutex::new(KernelMemState {
@@ -1764,6 +1773,11 @@ impl KernelMemory {
         if offset < self.null_guard || end > mapped {
             return Err(Trap::MemoryFault);
         }
+        // #3583: lock-free fast path when every page in `[rw_floor, mapped)` is known `PageProt::Rw`
+        // (the common case for heap/stack spans above `.rodata` when only contiguous `grow` ran).
+        if offset >= self.rw_floor.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let page = self.page_size();
         let first = (offset / page) as usize;
         let last = ((end - 1) / page) as usize;
@@ -1878,6 +1892,7 @@ impl KernelMemory {
         }
         let initial_bytes = self.mapped();
         let npages = initial_bytes.div_ceil(page) as usize;
+        self.rw_floor.store(u64::MAX, Ordering::Release);
         if initial_bytes > 0 && !self.window.protect(0, initial_bytes, Prot::None) {
             return false;
         }
@@ -1903,6 +1918,7 @@ impl KernelMemory {
         }
         let page = self.page_size();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.rw_floor.store(u64::MAX, Ordering::Release);
         let npages = demand_limit.div_ceil(page) as usize;
         let mut tbl: Vec<AtomicU8> = Vec::with_capacity(npages + 1);
         for pg in 0..npages {
@@ -1946,9 +1962,12 @@ impl KernelMemory {
         self.null_guard
     }
 
-    /// Mirror a page-protection update into the demand-paged access table (if enabled).
+    /// Mirror a page-protection update into the demand-paged access table (if enabled), and
+    /// invalidate `rw_floor` so `check_bulk_span` consults `prots` after any non-`grow` page-map
+    /// change (`#3583`).
     #[inline]
     fn sync_access_table(&self, first_pg: u64, last_pg: u64, prot: PageProt) {
+        self.rw_floor.store(u64::MAX, Ordering::Release);
         let Some(tbl) = self.access_table.get() else {
             return;
         };
@@ -2318,6 +2337,7 @@ impl KernelMemory {
         if release_reservation {
             va_reservation_remove(&mut st.reservations, offset, span_len);
         }
+        self.rw_floor.store(u64::MAX, Ordering::Release);
         self.wp_clear_range(first as usize, (last + 1) as usize);
         self.window.unmap_to_none(offset, span_len)?;
         for pg in first..=last {
@@ -2441,6 +2461,7 @@ impl GuestMem for KernelMemory {
             PageProt::Rw => Prot::Rw,
         };
         if prot != PageProt::Rw {
+            self.rw_floor.store(u64::MAX, Ordering::Release);
             self.wp_clear_range(first, last);
         }
         if prot == PageProt::None {
@@ -11899,14 +11920,27 @@ fn emit_mem_copy(
         return;
     }
 
-    // Dynamic-length small single-page non-backward-overlapping fast path (1..=64 bytes).
+    // Dynamic-length (or const > 64 B) single-page fast path (1..=INLINE_PAGE_MIN bytes),
+    // handling forward/disjoint copies with an `I8X16` SIMD loop and backward-overlapping copies
+    // (`0 < dst - src < len`) with backward `I8X16`/`I64`/`I8` loops (#3583).
     let saved = checked.points.clone();
     let is_zero = b.ins().icmp_imm(IntCC::Equal, len, 0);
     let check_fast = b.create_block();
-    let fast_word = b.create_block();
-    let word_body = b.create_block();
-    let fast_byte = b.create_block();
-    let byte_body = b.create_block();
+    let dispatch_dir = b.create_block();
+    let fwd_vec = b.create_block();
+    let fwd_vec_body = b.create_block();
+    let fwd_word = b.create_block();
+    let fwd_word_body = b.create_block();
+    let fwd_byte = b.create_block();
+    let fwd_byte_body = b.create_block();
+    let back_dispatch = b.create_block();
+    let back_check_word = b.create_block();
+    let back_vec = b.create_block();
+    let back_vec_body = b.create_block();
+    let back_word = b.create_block();
+    let back_word_body = b.create_block();
+    let back_byte = b.create_block();
+    let back_byte_body = b.create_block();
     let slow = b.create_block();
     let done = b.create_block();
     b.set_cold_block(slow);
@@ -11915,7 +11949,7 @@ fn emit_mem_copy(
     b.switch_to_block(check_fast);
     let len_ok = b
         .ins()
-        .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, INLINE_MEM_MAX as i64);
+        .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, INLINE_PAGE_MIN as i64);
     let dst_off = b.ins().band_imm(dst, (INLINE_PAGE_MIN - 1) as i64);
     let dst_end = b.ins().iadd(dst_off, len);
     let dst_ok = b.ins().icmp_imm(
@@ -11930,56 +11964,91 @@ fn emit_mem_copy(
         src_end,
         INLINE_PAGE_MIN as i64,
     );
-    let diff = b.ins().isub(dst, src);
-    let no_back_ovl = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, diff, len);
     let ok1 = b.ins().band(len_ok, dst_ok);
-    let ok2 = b.ins().band(src_ok, no_back_ovl);
-    let fast_ok = b.ins().band(ok1, ok2);
+    let fast_ok = b.ins().band(ok1, src_ok);
+    b.ins().brif(fast_ok, dispatch_dir, &[], slow, &[]);
+
+    b.switch_to_block(dispatch_dir);
+    let diff = b.ins().isub(dst, src);
+    let diff_lt_len = b.ins().icmp(IntCC::UnsignedLessThan, diff, len);
+    let diff_nz = b.ins().icmp_imm(IntCC::NotEqual, diff, 0);
+    let is_back_ovl = b.ins().band(diff_lt_len, diff_nz);
     b.ins().brif(
-        fast_ok,
-        fast_word,
-        &[dst.into(), src.into(), len.into()],
-        slow,
+        is_back_ovl,
+        back_dispatch,
         &[],
+        fwd_vec,
+        &[dst.into(), src.into(), len.into()],
     );
 
-    b.append_block_param(fast_word, I64);
-    b.append_block_param(fast_word, I64);
-    b.append_block_param(fast_word, I64);
-    b.switch_to_block(fast_word);
-    let cur_dst = b.block_params(fast_word)[0];
-    let cur_src = b.block_params(fast_word)[1];
-    let rem = b.block_params(fast_word)[2];
-    let has_word = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rem, 8);
+    // Forward / disjoint path: `I8X16` loop -> optional single `I64` -> `I8` tail.
+    b.append_block_param(fwd_vec, I64);
+    b.append_block_param(fwd_vec, I64);
+    b.append_block_param(fwd_vec, I64);
+    b.switch_to_block(fwd_vec);
+    let v_dst = b.block_params(fwd_vec)[0];
+    let v_src = b.block_params(fwd_vec)[1];
+    let v_rem = b.block_params(fwd_vec)[2];
+    let has_vec = b
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, v_rem, 16);
+    b.ins().brif(
+        has_vec,
+        fwd_vec_body,
+        &[],
+        fwd_word,
+        &[v_dst.into(), v_src.into(), v_rem.into()],
+    );
+
+    b.switch_to_block(fwd_vec_body);
+    let ps = emit_confine_shared_raw(b, lctx, v_src);
+    let vec = b.ins().load(I8X16, mem_flags(), ps, 0);
+    let pd = emit_confine_shared_raw(b, lctx, v_dst);
+    b.ins().store(mem_flags(), vec, pd, 0);
+    let nd = b.ins().iadd_imm(v_dst, 16);
+    let ns = b.ins().iadd_imm(v_src, 16);
+    let nr = b.ins().iadd_imm(v_rem, -16);
+    b.ins().jump(fwd_vec, &[nd.into(), ns.into(), nr.into()]);
+
+    b.append_block_param(fwd_word, I64);
+    b.append_block_param(fwd_word, I64);
+    b.append_block_param(fwd_word, I64);
+    b.switch_to_block(fwd_word);
+    let w_dst = b.block_params(fwd_word)[0];
+    let w_src = b.block_params(fwd_word)[1];
+    let w_rem = b.block_params(fwd_word)[2];
+    let has_word = b
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, w_rem, 8);
     b.ins().brif(
         has_word,
-        word_body,
+        fwd_word_body,
         &[],
-        fast_byte,
-        &[cur_dst.into(), cur_src.into(), rem.into()],
+        fwd_byte,
+        &[w_dst.into(), w_src.into(), w_rem.into()],
     );
 
-    b.switch_to_block(word_body);
-    let ps = emit_confine_shared_raw(b, lctx, cur_src);
+    b.switch_to_block(fwd_word_body);
+    let ps = emit_confine_shared_raw(b, lctx, w_src);
     let w = b.ins().load(I64, mem_flags(), ps, 0);
-    let pd = emit_confine_shared_raw(b, lctx, cur_dst);
+    let pd = emit_confine_shared_raw(b, lctx, w_dst);
     b.ins().store(mem_flags(), w, pd, 0);
-    let nd = b.ins().iadd_imm(cur_dst, 8);
-    let ns = b.ins().iadd_imm(cur_src, 8);
-    let nr = b.ins().iadd_imm(rem, -8);
-    b.ins().jump(fast_word, &[nd.into(), ns.into(), nr.into()]);
+    let nd = b.ins().iadd_imm(w_dst, 8);
+    let ns = b.ins().iadd_imm(w_src, 8);
+    let nr = b.ins().iadd_imm(w_rem, -8);
+    b.ins().jump(fwd_byte, &[nd.into(), ns.into(), nr.into()]);
 
-    b.append_block_param(fast_byte, I64);
-    b.append_block_param(fast_byte, I64);
-    b.append_block_param(fast_byte, I64);
-    b.switch_to_block(fast_byte);
-    let b_dst = b.block_params(fast_byte)[0];
-    let b_src = b.block_params(fast_byte)[1];
-    let b_rem = b.block_params(fast_byte)[2];
+    b.append_block_param(fwd_byte, I64);
+    b.append_block_param(fwd_byte, I64);
+    b.append_block_param(fwd_byte, I64);
+    b.switch_to_block(fwd_byte);
+    let b_dst = b.block_params(fwd_byte)[0];
+    let b_src = b.block_params(fwd_byte)[1];
+    let b_rem = b.block_params(fwd_byte)[2];
     let has_byte = b.ins().icmp_imm(IntCC::NotEqual, b_rem, 0);
-    b.ins().brif(has_byte, byte_body, &[], done, &[]);
+    b.ins().brif(has_byte, fwd_byte_body, &[], done, &[]);
 
-    b.switch_to_block(byte_body);
+    b.switch_to_block(fwd_byte_body);
     let ps = emit_confine_shared_raw(b, lctx, b_src);
     let byte = b.ins().load(I8, mem_flags(), ps, 0);
     let pd = emit_confine_shared_raw(b, lctx, b_dst);
@@ -11987,7 +12056,80 @@ fn emit_mem_copy(
     let nd = b.ins().iadd_imm(b_dst, 1);
     let ns = b.ins().iadd_imm(b_src, 1);
     let nr = b.ins().iadd_imm(b_rem, -1);
-    b.ins().jump(fast_byte, &[nd.into(), ns.into(), nr.into()]);
+    b.ins().jump(fwd_byte, &[nd.into(), ns.into(), nr.into()]);
+
+    // Backward-overlapping path (`0 < dst - src < len`): stride by 16 if `diff >= 16`, by 8 if
+    // `diff >= 8`, else byte-by-byte, indexing via `dst + (rem - step)` so `u64` never wraps.
+    b.switch_to_block(back_dispatch);
+    let diff_ge_16 = b
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, diff, 16);
+    b.ins()
+        .brif(diff_ge_16, back_vec, &[len.into()], back_check_word, &[]);
+
+    b.switch_to_block(back_check_word);
+    let diff_ge_8 = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, diff, 8);
+    b.ins().brif(
+        diff_ge_8,
+        back_word,
+        &[len.into()],
+        back_byte,
+        &[len.into()],
+    );
+
+    b.append_block_param(back_vec, I64);
+    b.switch_to_block(back_vec);
+    let bv_rem = b.block_params(back_vec)[0];
+    let has_bv = b
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, bv_rem, 16);
+    b.ins()
+        .brif(has_bv, back_vec_body, &[], back_word, &[bv_rem.into()]);
+
+    b.switch_to_block(back_vec_body);
+    let bv_off = b.ins().iadd_imm(bv_rem, -16);
+    let bv_s = b.ins().iadd(src, bv_off);
+    let bv_d = b.ins().iadd(dst, bv_off);
+    let ps = emit_confine_shared_raw(b, lctx, bv_s);
+    let vec = b.ins().load(I8X16, mem_flags(), ps, 0);
+    let pd = emit_confine_shared_raw(b, lctx, bv_d);
+    b.ins().store(mem_flags(), vec, pd, 0);
+    b.ins().jump(back_vec, &[bv_off.into()]);
+
+    b.append_block_param(back_word, I64);
+    b.switch_to_block(back_word);
+    let bw_rem = b.block_params(back_word)[0];
+    let has_bw = b
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, bw_rem, 8);
+    b.ins()
+        .brif(has_bw, back_word_body, &[], back_byte, &[bw_rem.into()]);
+
+    b.switch_to_block(back_word_body);
+    let bw_off = b.ins().iadd_imm(bw_rem, -8);
+    let bw_s = b.ins().iadd(src, bw_off);
+    let bw_d = b.ins().iadd(dst, bw_off);
+    let ps = emit_confine_shared_raw(b, lctx, bw_s);
+    let w = b.ins().load(I64, mem_flags(), ps, 0);
+    let pd = emit_confine_shared_raw(b, lctx, bw_d);
+    b.ins().store(mem_flags(), w, pd, 0);
+    b.ins().jump(back_word, &[bw_off.into()]);
+
+    b.append_block_param(back_byte, I64);
+    b.switch_to_block(back_byte);
+    let bb_rem = b.block_params(back_byte)[0];
+    let has_bb = b.ins().icmp_imm(IntCC::NotEqual, bb_rem, 0);
+    b.ins().brif(has_bb, back_byte_body, &[], done, &[]);
+
+    b.switch_to_block(back_byte_body);
+    let bb_off = b.ins().iadd_imm(bb_rem, -1);
+    let bb_s = b.ins().iadd(src, bb_off);
+    let bb_d = b.ins().iadd(dst, bb_off);
+    let ps = emit_confine_shared_raw(b, lctx, bb_s);
+    let byte = b.ins().load(I8, mem_flags(), ps, 0);
+    let pd = emit_confine_shared_raw(b, lctx, bb_d);
+    b.ins().store(mem_flags(), byte, pd, 0);
+    b.ins().jump(back_byte, &[bb_off.into()]);
 
     b.switch_to_block(slow);
     emit_mem_copy_slow(b, lctx, dst, src, len, None);
@@ -11997,7 +12139,7 @@ fn emit_mem_copy(
     checked.points = saved;
 }
 
-/// Inline small constant or single-page dynamic `Inst::MemFill` through `emit_confine` (#3575).
+/// Inline small constant or single-page dynamic `Inst::MemFill` through `emit_confine` (#3575, #3583).
 #[allow(clippy::too_many_arguments)]
 fn emit_mem_fill(
     b: &mut FunctionBuilder,
@@ -12072,11 +12214,14 @@ fn emit_mem_fill(
         return;
     }
 
-    // Dynamic-length small single-page fast path (1..=64 bytes).
+    // Dynamic-length (or const > 64 B) single-page fast path (1..=INLINE_PAGE_MIN bytes) using
+    // an `I8X16` SIMD loop + optional `I64` + `I8` tail (#3583).
     let saved = checked.points.clone();
     let is_zero = b.ins().icmp_imm(IntCC::Equal, len, 0);
     let check_fast = b.create_block();
     let fast_init = b.create_block();
+    let fast_vec = b.create_block();
+    let vec_body = b.create_block();
     let fast_word = b.create_block();
     let word_body = b.create_block();
     let fast_byte = b.create_block();
@@ -12089,7 +12234,7 @@ fn emit_mem_fill(
     b.switch_to_block(check_fast);
     let len_ok = b
         .ins()
-        .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, INLINE_MEM_MAX as i64);
+        .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, INLINE_PAGE_MIN as i64);
     let dst_off = b.ins().band_imm(dst, (INLINE_PAGE_MIN - 1) as i64);
     let dst_end = b.ins().iadd(dst_off, len);
     let dst_ok = b.ins().icmp_imm(
@@ -12101,9 +12246,33 @@ fn emit_mem_fill(
     b.ins().brif(fast_ok, fast_init, &[], slow, &[]);
 
     b.switch_to_block(fast_init);
+    let fill128 = emit_fill_value(b, val, 16);
     let fill64 = emit_fill_value(b, val, 8);
     let fill8 = b.ins().ireduce(I8, val);
-    b.ins().jump(fast_word, &[dst.into(), len.into()]);
+    b.ins().jump(fast_vec, &[dst.into(), len.into()]);
+
+    b.append_block_param(fast_vec, I64);
+    b.append_block_param(fast_vec, I64);
+    b.switch_to_block(fast_vec);
+    let v_dst = b.block_params(fast_vec)[0];
+    let v_rem = b.block_params(fast_vec)[1];
+    let has_vec = b
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, v_rem, 16);
+    b.ins().brif(
+        has_vec,
+        vec_body,
+        &[],
+        fast_word,
+        &[v_dst.into(), v_rem.into()],
+    );
+
+    b.switch_to_block(vec_body);
+    let pd = emit_confine_shared_raw(b, lctx, v_dst);
+    b.ins().store(mem_flags(), fill128, pd, 0);
+    let nd = b.ins().iadd_imm(v_dst, 16);
+    let nr = b.ins().iadd_imm(v_rem, -16);
+    b.ins().jump(fast_vec, &[nd.into(), nr.into()]);
 
     b.append_block_param(fast_word, I64);
     b.append_block_param(fast_word, I64);
@@ -12124,7 +12293,7 @@ fn emit_mem_fill(
     b.ins().store(mem_flags(), fill64, pd, 0);
     let nd = b.ins().iadd_imm(cur_dst, 8);
     let nr = b.ins().iadd_imm(rem, -8);
-    b.ins().jump(fast_word, &[nd.into(), nr.into()]);
+    b.ins().jump(fast_byte, &[nd.into(), nr.into()]);
 
     b.append_block_param(fast_byte, I64);
     b.append_block_param(fast_byte, I64);
@@ -19536,6 +19705,73 @@ block 5 () {
                     "dyn fill OOB dst wrote partial bytes (len={len})"
                 );
             }
+
+            // 4. #3583: Dynamic 65..=4096 B single-page SIMD forward, backward-overlapping (diff
+            //    in {1, 3, 7, 8, 12, 15, 16, 24, 37}), forward-overlapping, self-copy, and
+            //    cross-page copies/fills.
+            let p1 = base_off;
+            let p2 = base_off + 4096;
+            for len in [65usize, 127, 128, 255, 256, 513, 1024, 2047, 4096] {
+                let mut cases = vec![
+                    (p2, p1),              // exact single-page disjoint (up to 4096 B)
+                    (p1, p1),              // self-copy
+                    (cross - len / 2, p1), // cross-page dst
+                    (p1, cross - len / 2), // cross-page src
+                ];
+                if len <= 2048 {
+                    for diff in [1usize, 3, 7, 8, 12, 15, 16, 24, 37] {
+                        cases.push((p1 + diff, p1)); // backward overlap
+                        cases.push((p1, p1 + diff)); // forward overlap
+                    }
+                }
+                for (dst, src) in cases {
+                    let mut expect = init.clone();
+                    expect.copy_within((src - base_off)..(src - base_off + len), dst - base_off);
+                    reset(&init);
+                    run_jit(0, &[dst as i64, src as i64, len as i64]).unwrap_or_else(|e| {
+                        panic!("dyn copy #3583 len={len} ({dst},{src}) {mode:?}: {e:?}")
+                    });
+                    assert_eq!(
+                        snap(),
+                        expect,
+                        "dyn copy #3583 mismatch len={len} dst={dst} src={src} mode={mode:?}"
+                    );
+                }
+
+                let fill_byte = ((len * 13 + 3) & 0xff) as u8;
+                for dst in [p1, p2, cross - len / 2] {
+                    let mut expect = init.clone();
+                    expect[(dst - base_off)..(dst - base_off + len)].fill(fill_byte);
+                    reset(&init);
+                    run_jit(1, &[dst as i64, fill_byte as i64, len as i64]).unwrap_or_else(|e| {
+                        panic!("dyn fill #3583 len={len} dst={dst} {mode:?}: {e:?}")
+                    });
+                    assert_eq!(
+                        snap(),
+                        expect,
+                        "dyn fill #3583 mismatch len={len} dst={dst} mode={mode:?}"
+                    );
+                }
+            }
+
+            // Self-copy on PROT_NONE null guard must still fault even when dst == src.
+            assert_eq!(run_jit(0, &[64, 64, 128]), Err(Trap::MemoryFault));
+
+            // 5. #3583: `KernelMemory::check_bulk_span` lock-free `rw_floor` fast path &
+            //    invalidation after `protect_range`.
+            assert!(mem_win
+                .check_bulk_span(base_off as u64, rw_len as u64, true)
+                .is_ok());
+            assert!(mem_win.check_bulk_span(0, 64, false).is_err());
+            let ro_off = base_off as u64;
+            mem_win
+                .protect_range(ro_off, page as u64, PageProt::Ro)
+                .expect("protect Ro");
+            assert!(mem_win.check_bulk_span(ro_off, page as u64, false).is_ok());
+            assert!(mem_win.check_bulk_span(ro_off, page as u64, true).is_err());
+            assert!(mem_win
+                .check_bulk_span(ro_off + page as u64, page as u64, true)
+                .is_ok());
         }
     }
 }
