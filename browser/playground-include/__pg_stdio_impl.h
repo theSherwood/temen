@@ -27,7 +27,7 @@ __PG_FN void __pg_fwrite_raw(FILE *f, const char *p, size_t n) {
     if (f->memlenp) *f->memlenp = f->memlen;
   } else if (n) {
     if (f->fd > 2)
-      __vm_fs(__FS_WRITE, f->fd, (long)p, (long)n, 0); // file fd → the memfs
+      __pg_fs_write(f->fd, p, (long)n); // file fd → Universal B `fs`
     else
       write(f->fd, (char *)p, (long)n); // 0/1 → stdout, 2 → the stderr stream
   }
@@ -437,10 +437,10 @@ __PG_FN FILE *fopen(const char *path, const char *mode) {
   else if (mode[0] == 'a') flags = __FS_O_WRITE | __FS_O_CREATE | __FS_O_APPEND;
   for (const char *m = mode; *m; m++)
     if (*m == '+') flags |= __FS_O_READ | __FS_O_WRITE;
-  long fd = __vm_fs(__FS_OPEN, (long)path, __pg_slen(path), flags, 0);
+  long fd = __pg_fs_open(path, __pg_slen(path), flags);
   if (fd < 0) return 0; // -errno (e.g. ENOENT on a missing read, EACCES on an absolute path)
   FILE *f = (FILE *)malloc(sizeof(FILE));
-  if (!f) { __vm_fs(__FS_CLOSE, fd, 0, 0, 0); return 0; }
+  if (!f) { __pg_fs_close(fd); return 0; }
   f->fd = (int)fd; f->memp = 0; f->memlenp = 0; f->mem = 0; f->memcap = 0; f->memlen = 0;
   f->unget = 0;
   return f;
@@ -468,8 +468,8 @@ __PG_FN size_t fread(void *ptr, size_t sz, size_t nm, FILE *stream) {
     got = 1;
   }
   long r = want - got == 0 ? 0
-           : stream->fd > 2 ? __vm_fs(__FS_READ, stream->fd, (long)ptr + got, want - got, 0) // memfs
-                            : read(stream->fd, (char *)ptr + got, want - got);          // Stream
+           : stream->fd > 2 ? __pg_fs_read(stream->fd, (char *)ptr + got, want - got) // Universal B `fs`
+                            : read(stream->fd, (char *)ptr + got, want - got);        // Stream
   if (r > 0) got += r;
   return sz ? (size_t)got / sz : 0;
 }
@@ -477,19 +477,19 @@ __PG_FN size_t fread(void *ptr, size_t sz, size_t nm, FILE *stream) {
 // Reposition/report a file stream (no-op-ish on a memory stream). SEEK_SET/CUR/END == the cap's whence.
 __PG_FN int fseek(FILE *stream, long off, int whence) {
   if (!stream || stream->fd < 0) return -1;
-  return __vm_fs(__FS_SEEK, stream->fd, whence, off, 0) < 0 ? -1 : 0;
+  return __pg_fs_seek(stream->fd, whence, off) < 0 ? -1 : 0;
 }
 
 __PG_FN long ftell(FILE *stream) {
   if (!stream || stream->fd < 0) return -1;
-  return __vm_fs(__FS_SEEK, stream->fd, SEEK_CUR, 0, 0);
+  return __pg_fs_seek(stream->fd, SEEK_CUR, 0);
 }
 
 __PG_FN void rewind(FILE *stream) { fseek(stream, 0, SEEK_SET); }
 
 __PG_FN int fclose(FILE *stream) {
   if (!stream) return EOF;
-  if (stream->fd > 2) __vm_fs(__FS_CLOSE, stream->fd, 0, 0, 0); // close file fds; leave 0/1/2 open
+  if (stream->fd > 2) __pg_fs_close(stream->fd); // close file fds; leave 0/1/2 open
   // A memory stream's buffer belongs to the caller (handed back via memp) — don't free it here.
   return 0;
 }
@@ -505,7 +505,7 @@ __PG_FN int fgetc(FILE *stream) {
   }
   if (stream->fd < 0) return EOF;
   char c;
-  long r = stream->fd > 2 ? __vm_fs(__FS_READ, stream->fd, (long)&c, 1, 0) : read(stream->fd, &c, 1);
+  long r = stream->fd > 2 ? __pg_fs_read(stream->fd, &c, 1) : read(stream->fd, &c, 1);
   return r == 1 ? (unsigned char)c : EOF;
 }
 __PG_FN int getc(FILE *stream) { return fgetc(stream); }

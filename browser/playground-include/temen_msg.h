@@ -43,8 +43,8 @@ struct temen_msg_slot {
 /* Thread-safe one-time init: resolves `region_name`, discovers its byte length via
  * `__vm_region_len`, maps it via `__vm_region_map_any`, and partitions it into up to
  * `desired_slots` (clamped to [1, 31]) 64-byte-aligned slabs. Returns 0 on success, < 0 on error. */
-static int temen_msg_init(struct temen_msg_pool *p, const char *region_name, long name_len,
-                          int desired_slots) {
+static inline int temen_msg_init(struct temen_msg_pool *p, const char *region_name, long name_len,
+                                 int desired_slots) {
   int st = __vm_atomic_load32(&p->state);
   if (st == 2)
     return 0;
@@ -98,7 +98,7 @@ static int temen_msg_init(struct temen_msg_pool *p, const char *region_name, lon
 
 /* Non-blocking lock-free slab claim. Returns `idx >= 0` on success, or `idx = -1` if all slabs
  * are currently in use (or the pool is uninitialized). */
-static struct temen_msg_slot temen_msg_try_alloc(struct temen_msg_pool *p) {
+static inline struct temen_msg_slot temen_msg_try_alloc(struct temen_msg_pool *p) {
   struct temen_msg_slot out;
   out.ptr = (char *)0;
   out.off = 0;
@@ -130,7 +130,7 @@ static struct temen_msg_slot temen_msg_try_alloc(struct temen_msg_pool *p) {
 
 /* Blocking lock-free slab claim: parks via `__vm_wait32` if all slabs are busy until another
  * thread calls `temen_msg_free`. */
-static struct temen_msg_slot temen_msg_alloc(struct temen_msg_pool *p) {
+static inline struct temen_msg_slot temen_msg_alloc(struct temen_msg_pool *p) {
   struct temen_msg_slot out;
   out.ptr = (char *)0;
   out.off = 0;
@@ -151,7 +151,7 @@ static struct temen_msg_slot temen_msg_alloc(struct temen_msg_pool *p) {
 }
 
 /* Release a previously claimed slab and wake one parked waiter if any exist. */
-static void temen_msg_free(struct temen_msg_pool *p, struct temen_msg_slot s) {
+static inline void temen_msg_free(struct temen_msg_pool *p, struct temen_msg_slot s) {
   if (s.idx < 0 || s.idx >= p->nslots)
     return;
   unsigned int bit = 1u << (unsigned int)s.idx;

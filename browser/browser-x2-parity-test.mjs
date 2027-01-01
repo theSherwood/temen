@@ -158,26 +158,38 @@ block 0 () {
 }
 `;
 
-// An on-ramp program that writes "parallel\\n" to out.txt through \`vm_fs\` (open with
-// write|create|truncate, write, close) and returns the bytes written.
+// An on-ramp program that writes "parallel\\n" to out.txt through Universal B `fs` + `fs.msg`
+// (open with write|create|truncate, write, close) and returns the bytes written.
 const FS_SRC = `memory 16
-import 0 "vm_fs" (i64, i64, i64, i64) -> (i64)
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { open: 0, write: 0, close: 1 }
+import 0 interface "fs" 2
+data 34800 "fs.msg"
 data 34816 "out.txt"
 data 34832 "parallel\\n"
 func () -> (i64) {
 block 0 () {
-  vop = i64.const 0
+  vz = i64.const 0
+  vmp = i64.const 34800
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vz, vrlen, vprot)
   vpath = i64.const 34816
   vplen = i64.const 7
-  vflags = i64.const 26
-  vfd = call.import 0 (vop, vpath, vplen, vflags)
-  vopw = i64.const 2
+  mem.copy vbase vpath vplen
+  vwoff = i64.const 32
+  vwbuf = i64.add vbase vwoff
   vbuf = i64.const 34832
   vn = i64.const 9
-  vw = call.import 0 (vopw, vfd, vbuf, vn)
-  vopc = i64.const 4
-  vz = i64.const 0
-  vc = call.import 0 (vopc, vfd, vz, vz)
+  mem.copy vwbuf vbuf vn
+  vflags = i64.const 26
+  vfd = call.import 0.open (vz, vplen, vflags)
+  vw = call.import 0.write (vfd, vwoff, vn)
+  vc = call.import 0.close (vfd)
   return vw
   }
 }

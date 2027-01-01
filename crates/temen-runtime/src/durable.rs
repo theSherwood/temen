@@ -357,6 +357,7 @@ pub(crate) fn validate_durable_cut_with_options(
     // `LiveOffer` handles both cloned handles and distinct handles targeting the same passive
     // domain accurately (`#3375`).
     let mut passive_lo_refs: HashMap<usize, (Arc<LiveOffer>, WorldKey, usize)> = HashMap::new();
+    let mut seen_msg_bindings: HashSet<usize> = HashSet::new();
 
     #[allow(clippy::type_complexity)]
     let inspect_world = |w: &DomainWorld,
@@ -370,10 +371,10 @@ pub(crate) fn validate_durable_cut_with_options(
         (Arc<DomainWorld>, OfferPolicy, usize, bool),
     >,
                          pw_order: &mut Vec<WorldKey>,
-                         lo_map: &mut HashMap<usize, (Arc<LiveOffer>, WorldKey, usize)>|
+                         lo_map: &mut HashMap<usize, (Arc<LiveOffer>, WorldKey, usize)>,
+                         msg_bindings: &mut HashSet<usize>|
      -> Result<(), RuntimeSnapshotError> {
-        w.caps
-            .check_durable()
+        w.check_host_caps_durable()
             .map_err(RuntimeSnapshotError::NonDurable)?;
         let w_rt = Arc::as_ptr(&w.runtime) as usize;
         // Cut-internal `self.svc_notify` doorbell (`#3374`): allowed when backed by a
@@ -655,13 +656,24 @@ pub(crate) fn validate_durable_cut_with_options(
                     }
                 }
                 CapKind::RevokedOffer(_) => {}
-                CapKind::Host { type_id, .. }
+                CapKind::Host { type_id, msg, .. } => {
                     if temen_ir::is_non_builtin_iface(*type_id)
-                        && entry.label.as_deref().is_none_or(str::is_empty) =>
-                {
-                    return Err(RuntimeSnapshotError::NonDurable(
-                        "unnamed host capability handle",
-                    ));
+                        && entry.label.as_deref().is_none_or(str::is_empty)
+                    {
+                        return Err(RuntimeSnapshotError::NonDurable(
+                            "unnamed host capability handle",
+                        ));
+                    }
+                    // Universal B (`#3568`): each unique `HostMsgBinding` owns two internal `Arc`s
+                    // to its companion `RuntimeSharedRegion` (`binding.region` + `binding.handler`).
+                    if let Some(b) = msg {
+                        if msg_bindings.insert(Arc::as_ptr(b) as usize) {
+                            let e = regs
+                                .entry(b.region.region_id())
+                                .or_insert_with(|| (Arc::clone(&b.region), 0));
+                            e.1 += 2;
+                        }
+                    }
                 }
                 CapKind::HostObj(_) => {
                     return Err(RuntimeSnapshotError::NonDurable(
@@ -712,6 +724,7 @@ pub(crate) fn validate_durable_cut_with_options(
         &mut passive_worlds,
         &mut passive_order,
         &mut passive_lo_refs,
+        &mut seen_msg_bindings,
     )?;
     for ch in &child_worlds {
         inspect_world(
@@ -724,6 +737,7 @@ pub(crate) fn validate_durable_cut_with_options(
             &mut passive_worlds,
             &mut passive_order,
             &mut passive_lo_refs,
+            &mut seen_msg_bindings,
         )?;
     }
 
@@ -734,6 +748,13 @@ pub(crate) fn validate_durable_cut_with_options(
                 CapKind::SharedRegion { region: r, .. } | CapKind::RegionPost { region: r, .. } => {
                     if let Some(e) = regions.get_mut(&r.region_id()) {
                         e.1 += 1;
+                    }
+                }
+                CapKind::Host { msg: Some(b), .. } => {
+                    if seen_msg_bindings.insert(Arc::as_ptr(b) as usize) {
+                        if let Some(e) = regions.get_mut(&b.region.region_id()) {
+                            e.1 += 2;
+                        }
                     }
                 }
                 CapKind::PipeEnd(end) => {
@@ -804,6 +825,7 @@ pub(crate) fn validate_durable_cut_with_options(
                 &mut HashMap::new(),
                 &mut Vec::new(),
                 &mut HashMap::new(),
+                &mut seen_msg_bindings,
             )?;
             exclusive_passive_keys.insert(wk);
             passive_domains.push((Arc::clone(pw_world), *policy));
@@ -1188,7 +1210,7 @@ pub(crate) fn capture_domain_artifact(
         Vec::new()
     };
     let mut host_caps = if is_root {
-        world.caps.snapshot_host_caps()
+        world.snapshot_all_host_caps()
     } else {
         Vec::new()
     };

@@ -38,10 +38,15 @@ extern void *malloc(unsigned long);
 #ifdef TEMEN_GUEST
 /* ---- guest: a file-backed region, double-mapped through the fs capability -------------------- */
 extern int __vm_cap_resolve(const char *name, long len);
-extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
+extern long __vm_region_len(int r);
+extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
 extern long __vm_region_call(int h, int op, long a, long b, long c, long d);
 
-enum { FS_OPEN = 0, FS_MAP_REGION = 13 };
+const char __temen_iface__fs[] =
+    "fs { open: (i64, i64, i64) -> (i64); map_region: (i64, i64, i64) -> (i64) }";
+extern long __temen_op__fs__open(long path_off, long path_len, long flags);
+extern long __temen_op__fs__map_region(long fd, long file_off, long len);
+
 enum { SR_MAP = 0, SR_PAGE_SIZE = 3 };
 enum { CAP_O_READ = 1, CAP_O_WRITE = 2, CAP_O_CREATE = 16 };
 enum { CAP_PROT_READ = 1, CAP_PROT_WRITE = 2 };
@@ -55,14 +60,18 @@ static long cstrlen(const char *s) {
 /* Mint the region, ask it for the host's map granularity (`SR_PAGE_SIZE`, op 3), and alias one such
  * page over two adjacent window offsets. Reports the capacity actually used via `*cap_out`. */
 static char *ring_setup(unsigned *cap_out) {
-  int fs = __vm_cap_resolve("fs", 2);
-  if (fs < 0) return 0;
+  int msg = __vm_cap_resolve("fs.msg", 6);
+  if (msg < 0) return 0;
+  long msg_cap = __vm_region_len(msg);
+  long msg_base = msg_cap > 0 ? __vm_region_map_any(msg, 0, msg_cap, 3, 1) : -1;
+  if (msg_base < 0) return 0;
   const char *path = "ring.dat";
-  int fd = (int)__vm_host_call(fs, FS_OPEN, (long)path, cstrlen(path),
-                               CAP_O_READ | CAP_O_WRITE | CAP_O_CREATE, 0);
+  long plen = cstrlen(path);
+  memcpy((void *)msg_base, path, (unsigned long)plen);
+  int fd = (int)__temen_op__fs__open(0, plen, CAP_O_READ | CAP_O_WRITE | CAP_O_CREATE);
   if (fd < 0) return 0;
   /* Mint at the provisional max page (the region only needs to be ≥ the granularity we then map). */
-  long region = __vm_host_call(fs, FS_MAP_REGION, fd, 0, RING_MAX_PAGE, 0);
+  long region = __temen_op__fs__map_region(fd, 0, RING_MAX_PAGE);
   if (region < 0) return 0;
   long g = __vm_region_call((int)region, SR_PAGE_SIZE, 0, 0, 0, 0);
   if (g <= 0 || g > RING_MAX_PAGE) return 0;

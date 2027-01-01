@@ -5,7 +5,7 @@
 //! `Engine::Cranelift`).
 
 use temen_fs::MemFsHandle;
-use temen_ir::{cap_id, handles, Module};
+use temen_ir::{handles, Module};
 use temen_kernel::Limits;
 use temen_runtime::{
     compile_bytecode, compile_cranelift, exit_values, run, GrantKind, InitialGrant, RunConfig,
@@ -53,13 +53,7 @@ fn spawn_child_over_memfs(
                 lanes: u32::MAX,
             }),
         },
-        InitialGrant {
-            name: "fs".into(),
-            kind: GrantKind::Host {
-                type_id: cap_id::GUEST_IMPL_BASE,
-                inner_handle: 0,
-            },
-        },
+        handle.initial_grant("fs"),
     ];
     let args = [
         handles::pack(0, 1) as i32 as i64,
@@ -69,7 +63,6 @@ fn spawn_child_over_memfs(
     ];
     let cfg = RunConfig {
         mode,
-        caps: handle.cap_handler(),
         initial_grants: grants,
         ..RunConfig::default()
     };
@@ -92,23 +85,33 @@ fn read_back(handle: &MemFsHandle, key: &str) -> Vec<u8> {
 
 const WRITER: &str = r#"
 memory 16
-data 16384 "fs"
+data 16384 "fs.msg"
 data 16392 "out.bin"
 data 16416 "hello.nif"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { open: 0, write: 0, close: 1 }
+import 0 interface "fs" 2
 func (i64) -> (i64) {
 block 0 (vstarter: i64) {
-  vfp = i64.const 16384
-  vfl = i64.const 2
-  vfs = self.resolve vfp vfl
+  vmp = i64.const 16384
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vz = i64.const 0
+  vrlen = call.cap 4 2 () -> (i64) vmsg ()
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vmsg (vz, vrlen, vprot, vrep)
   vpath = i64.const 16392
   vplen = i64.const 7
+  mem.copy vbase vpath vplen
   vflags = i64.const 26
-  vzero = i64.const 0
-  vfd = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags, vzero)
+  vfd = call.import 0.open (vz, vplen, vflags)
   vbuf = i64.const 16416
   vblen = i64.const 9
-  vn = call.cap 268435456 2 (i64, i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen, vzero)
-  vc = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfd, vzero, vzero, vzero)
+  mem.copy vbase vbuf vblen
+  vn = call.import 0.write (vfd, vz, vblen)
+  vc = call.import 0.close (vfd)
   return vn
   }
 }
@@ -134,29 +137,39 @@ fn child_entry_writes_a_file_through_a_regranted_memfs() {
 
 const COPIER: &str = r#"
 memory 16
-data 16384 "fs"
+data 16384 "fs.msg"
 data 16392 "in.bin"
 data 16400 "out.bin"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { open: 0, read: 0, write: 0, close: 1 }
+import 0 interface "fs" 2
 func (i64) -> (i64) {
 block 0 (vstarter: i64) {
-  vfp = i64.const 16384
-  vfl = i64.const 2
-  vfs = self.resolve vfp vfl
-  vzero = i64.const 0
+  vmp = i64.const 16384
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vz = i64.const 0
+  vrlen = call.cap 4 2 () -> (i64) vmsg ()
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vmsg (vz, vrlen, vprot, vrep)
   vinp = i64.const 16392
   vinl = i64.const 6
+  mem.copy vbase vinp vinl
   vrd = i64.const 1
-  vfin = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (vinp, vinl, vrd, vzero)
-  vbuf = i64.const 16640
+  vfin = call.import 0.open (vz, vinl, vrd)
+  vo64 = i64.const 64
   vcap = i64.const 256
-  vn = call.cap 268435456 1 (i64, i64, i64, i64) -> (i64) vfs (vfin, vbuf, vcap, vzero)
+  vn = call.import 0.read (vfin, vo64, vcap)
   voutp = i64.const 16400
   voutl = i64.const 7
+  mem.copy vbase voutp voutl
   vwr = i64.const 26
-  vfout = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (voutp, voutl, vwr, vzero)
-  vw = call.cap 268435456 2 (i64, i64, i64, i64) -> (i64) vfs (vfout, vbuf, vn, vzero)
-  vc1 = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfin, vzero, vzero, vzero)
-  vc2 = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfout, vzero, vzero, vzero)
+  vfout = call.import 0.open (vz, voutl, vwr)
+  vw = call.import 0.write (vfout, vo64, vn)
+  vc1 = call.import 0.close (vfin)
+  vc2 = call.import 0.close (vfout)
   return vw
   }
 }

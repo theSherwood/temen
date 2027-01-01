@@ -43,7 +43,7 @@ echo "[2/4] llvm-link + opt (internalize,globaldce) ..."
 perl -0pi -e 's{^declare (void \@\S*__rust_no_alloc_shim_is_unstable\S*\(\))([^\n]*)$}
                {define $1$2 {\n  ret void\n}}gm' "$CACHE/linux_rv64.linked.ll"
 "$OPT" -S -passes=internalize,globaldce \
-  -internalize-public-api-list=main,tick \
+  -internalize-public-api-list=main,tick,__temen_iface__fs \
   "$CACHE/linux_rv64.linked.ll" -o "$CACHE/linux_rv64.legal.ll"
 
 echo "[2a/4] stub audit ..."

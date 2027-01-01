@@ -2357,7 +2357,7 @@ impl Powerbox {
 
         let req_ops = import_named_ops_from_types(im, types).ok_or(())?;
         // 1. Direct named offer or grouped `HostVtable` match (`names[im.name]`), or flat
-        //    single-op `Host` seam (`vm_fs`, DAP `hostCaps`) bound at base op 0.
+        //    single-op `Host` seam (DAP `hostCaps`) bound at base op 0.
         let mut bound = self.names.get(&im.name).copied().and_then(|h| {
             let (_, entry) = self.caps.get_live(h)?;
             if let Some(remap) = entry_covers_ops(entry, &req_ops) {
@@ -10196,6 +10196,36 @@ pub(crate) fn prepare_exec_image(
             new_pb.names.insert(name.clone(), new_h);
         }
     }
+    // Universal B (`#3570`): when `exec_module` / `pspawn` carries a `CapKind::Host { msg: Some(_) }`
+    // grant under `name` without an explicit `<name>.msg` entry, automatically carry its companion
+    // message region under `<name>.msg` so the new image can resolve `<name>.msg`.
+    let missing_msgs: Vec<(String, Arc<RuntimeSharedRegion>)> = new_pb
+        .names
+        .iter()
+        .filter_map(|(name, &h)| {
+            let msg_name = format!("{name}.msg");
+            if new_pb.names.contains_key(&msg_name) {
+                return None;
+            }
+            match new_pb.caps.get_live(h).map(|(_, e)| &e.kind) {
+                Some(CapKind::Host { msg: Some(b), .. }) => Some((msg_name, Arc::clone(&b.region))),
+                _ => None,
+            }
+        })
+        .collect();
+    for (msg_name, region) in missing_msgs {
+        if let Ok(mh) = new_pb.caps.issue(CapEntry {
+            type_id: cap_id::SHARED_REGION,
+            label: Some(msg_name.clone()),
+            kind: CapKind::SharedRegion {
+                region,
+                writable: true,
+            },
+            trust: TrustLabel::for_host_name(&msg_name),
+        }) {
+            new_pb.names.insert(msg_name, mh);
+        }
+    }
     if new_pb.bind_imports(&target_engine).is_err() {
         return Err(errno::EINVAL);
     }
@@ -10401,7 +10431,7 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
     // 2. Validate & build child image. Under POSIX `posix_spawn` semantics, once the personality
     //    staged the child process, an engine-level image refusal (corrupt image, missing
     //    `ModuleLoader`, invalid entry signature) yields a spawned child that exits `127`.
-    let prepared = match prepare_exec_image(
+    let mut prepared = match prepare_exec_image(
         parent,
         &source,
         args_blob.as_deref(),
@@ -10432,6 +10462,14 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
         }
     };
     let mem_bytes = prepared.image.initial_mem_bytes;
+    if fork_isolate_msg_regions(parent, &mut prepared.powerbox, budget).is_err() {
+        parent.budgets.refund_tasks(budget, 1);
+        parent.budgets.refund_mem(budget, mem_bytes);
+        if let Some(rb) = on_rollback {
+            rb();
+        }
+        return errno::ENOMEM;
+    }
     let needs_lane = match parent.runtime.mode {
         RunMode::Cooperative => false,
         RunMode::Parallel => true,

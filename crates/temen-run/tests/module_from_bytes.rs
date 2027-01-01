@@ -15,12 +15,11 @@
 //! code is host-owned and immutable, its data materializes into the child's own window, and the
 //! child's I/O is masked to that window.
 
-use temen_ir::{cap_id, handles, Data, Module};
+use temen_ir::{handles, Data, Module};
 use temen_kernel::{ContextExit, Limits};
 use temen_run::fs::MemFsHandle;
 use temen_runtime::{
-    compile_bytecode, compile_cranelift, run, CapRouter, GrantKind, InitialGrant, RunConfig,
-    RunMode,
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
 };
 use temen_text::parse_module;
 
@@ -67,27 +66,37 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {
 }
 "#;
 
-// The child (identical to `child_entry_fs.rs`'s WRITER): resolve `"fs"` by name, `open("out.bin",
+// The child (identical to `child_entry_fs.rs`'s WRITER): map `"fs.msg"`, `open("out.bin",
 // O_WRITE|O_CREATE|O_TRUNC = 26)`, `write` its 9-byte `"hello.nif"`, `close`, return the byte count.
 const WRITER: &str = r#"
 memory 16
-data 16384 "fs"
+data 16384 "fs.msg"
 data 16392 "out.bin"
 data 16416 "hello.nif"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { open: 0, write: 0, close: 1 }
+import 0 interface "fs" 2
 func (i64) -> (i64) {
 block 0 (vstarter: i64) {
-  vfp = i64.const 16384
-  vfl = i64.const 2
-  vfs = self.resolve vfp vfl
+  vmp = i64.const 16384
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vz = i64.const 0
+  vrlen = call.cap 4 2 () -> (i64) vmsg ()
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vmsg (vz, vrlen, vprot, vrep)
   vpath = i64.const 16392
   vplen = i64.const 7
+  mem.copy vbase vpath vplen
   vflags = i64.const 26
-  vzero = i64.const 0
-  vfd = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags, vzero)
+  vfd = call.import 0.open (vz, vplen, vflags)
   vbuf = i64.const 16416
   vblen = i64.const 9
-  vn = call.cap 268435456 2 (i64, i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen, vzero)
-  vc = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfd, vzero, vzero, vzero)
+  mem.copy vbase vbuf vblen
+  vn = call.import 0.write (vfd, vz, vblen)
+  vc = call.import 0.close (vfd)
   return vn
   }
 }
@@ -112,12 +121,10 @@ fn parent_with_child_bytes(child_bytes: &[u8]) -> Module {
 }
 
 /// Run [`PARENT`] over `child_bytes` with a native memfs granted as `"fs"`, a `ModuleLoader`, an
-/// `Instantiator`, and a `Budget` for the child's 64 KiB window.
+/// `Instantiator`, and a `Budget` for the child's 64 KiB window + isolated 64 KiB `fs.msg`.
 fn run_parent(child_bytes: &[u8], jit: bool) -> (i64, MemFsHandle) {
     let parent = parent_with_child_bytes(child_bytes);
     let handle = MemFsHandle::seeded(&[], &[]);
-    let mut router = CapRouter::new();
-    router.route_handle(cap_id::GUEST_IMPL_BASE, 1, handle.cap_handler());
     let eng = if jit {
         compile_cranelift(&parent).expect("compile jit")
     } else {
@@ -125,7 +132,6 @@ fn run_parent(child_bytes: &[u8], jit: bool) -> (i64, MemFsHandle) {
     };
     let cfg = RunConfig {
         mode: RunMode::Parallel,
-        caps: std::sync::Arc::new(router),
         initial_grants: vec![
             InitialGrant {
                 name: "inst".into(),
@@ -135,18 +141,12 @@ fn run_parent(child_bytes: &[u8], jit: bool) -> (i64, MemFsHandle) {
                 name: "loader".into(),
                 kind: GrantKind::ModuleLoader,
             },
-            InitialGrant {
-                name: "fs".into(),
-                kind: GrantKind::Host {
-                    type_id: cap_id::GUEST_IMPL_BASE,
-                    inner_handle: 1,
-                },
-            },
+            handle.initial_grant("fs"),
             InitialGrant {
                 name: "budget".into(),
                 kind: GrantKind::BudgetLimits(Limits {
                     fuel: u64::MAX,
-                    mem: 1 << 16,
+                    mem: 2 << 16,
                     tasks: u64::MAX,
                     lanes: u32::MAX,
                 }),
@@ -155,10 +155,11 @@ fn run_parent(child_bytes: &[u8], jit: bool) -> (i64, MemFsHandle) {
         ..RunConfig::default()
     };
     let h = |slot: u32| i64::from(handles::pack(slot, 1));
+    // `handle.initial_grant("fs")` occupies slots 2 ("fs") and 3 ("fs.msg"), so `budget` is slot 4.
     let out = run(
         eng,
         0,
-        &[h(0), h(1), h(2), child_bytes.len() as i64, h(3)],
+        &[h(0), h(1), h(2), child_bytes.len() as i64, h(4)],
         cfg,
     );
     match out.exit {

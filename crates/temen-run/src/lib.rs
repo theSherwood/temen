@@ -2085,6 +2085,12 @@ fn validate_powerbox_manifest(module: &Module) -> Result<(), String> {
     };
     let mut refusals = Vec::new();
     for (i, im) in module.imports.iter().enumerate() {
+        // Grouped interface imports (`import N interface "fs" T`, etc.) are bound by op name at
+        // run time (via `run_with_caps` or `Imports`) and fail closed in `Powerbox::bind_imports`
+        // if no matching grant is provided.
+        if matches!(im.shape, temen_ir::ImportShape::Interface(_)) {
+            continue;
+        }
         let Some((cap, _)) = granted.bind(&im.name) else {
             if im.mode == temen_ir::ImportMode::Required {
                 refusals.push(format!("no grant satisfies its import `{}`", im.name));

@@ -811,26 +811,39 @@ fn json_plan_mounts_shared_temen_fs_workspace_across_nodes() {
     let _g = PLAN_FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     temen_plan_reset();
 
-    // Node 0: opens "fruits.txt" via `fs` (op 0 = open, op 1 = read) and writes its bytes to `stdout`.
+    // Node 0: maps `fs.msg`, opens "fruits.txt" via grouped `fs`, reads into `fs.msg`, and writes
+    // the bytes to `stdout`.
     let cat_fs = r#"memory 16
-data 20480 "fs"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface { open: 0, read: 0 }
+import 0 interface "fs" 1
+data 20480 "fs.msg"
 data 20496 "stdout"
 data 20512 "fruits.txt"
 func () -> (i64) {
 block 0 () {
-  vfnp = i64.const 20480
-  vfnl = i64.const 2
-  vfs = self.resolve vfnp vfnl
+  vz = i64.const 0
+  vmp = i64.const 20480
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vz, vrlen, vprot)
   vonp = i64.const 20496
   vonl = i64.const 6
   vout = self.resolve vonp vonl
   vpp = i64.const 20512
   vpl = i64.const 10
+  mem.copy vbase vpp vpl
   vfl = i64.const 1
-  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpp, vpl, vfl)
-  vbuf = i64.const 24576
+  vfd = call.import 0.open (vz, vpl, vfl)
+  vroff = i64.const 64
   vcap = i64.const 256
-  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
+  vn = call.import 0.read (vfd, vroff, vcap)
+  vrbuf = i64.add vbase vroff
+  vbuf = i64.const 24576
+  mem.copy vbuf vrbuf vn
   vw = call.cap 0 1 (i64, i64) -> (i64) vout (vbuf, vn)
   return vw
   }
@@ -897,15 +910,23 @@ fn json_plan_runs_committed_hello_c_piped_with_fs_workspace() {
     temen_plan_reset();
     let hello = include_bytes!("../web/assets/hello_c.temen");
     let fs_upper = r#"memory 16
-data 20480 "fs"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 interface { open: 0, read: 0 }
+import 0 interface "fs" 1
+data 20480 "fs.msg"
 data 20496 "stdin"
 data 20512 "stdout"
 data 20528 "note.txt"
 func () -> (i64) {
 block 0 () {
-  vfnp = i64.const 20480
-  vfnl = i64.const 2
-  vfs = self.resolve vfnp vfnl
+  vz = i64.const 0
+  vmp = i64.const 20480
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vbase = i64.const 131072
+  vrlen = i64.const 65536
+  vprot = i32.const 3
+  vmr = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vbase, vz, vrlen, vprot)
   vinp = i64.const 20496
   vinl = i64.const 5
   vin = self.resolve vinp vinl
@@ -914,11 +935,15 @@ block 0 () {
   vout = self.resolve vonp vonl
   vpp = i64.const 20528
   vpl = i64.const 8
+  mem.copy vbase vpp vpl
   vfl = i64.const 1
-  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpp, vpl, vfl)
-  vbuf = i64.const 24576
+  vfd = call.import 0.open (vz, vpl, vfl)
+  vroff = i64.const 64
   vcap = i64.const 128
-  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
+  vn = call.import 0.read (vfd, vroff, vcap)
+  vrbuf = i64.add vbase vroff
+  vbuf = i64.const 24576
+  mem.copy vbuf vrbuf vn
   vw0 = call.cap 0 1 (i64, i64) -> (i64) vout (vbuf, vn)
   br 1(vin, vout, vw0)
   }

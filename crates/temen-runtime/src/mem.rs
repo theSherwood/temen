@@ -794,6 +794,17 @@ impl BytecodeMem {
                     return phys | flags;
                 }
             }
+            #[cfg(not(target_pointer_width = "32"))]
+            {
+                let off = (pg as u64).saturating_mul(page);
+                if let Ok(off32) = u32::try_from(off) {
+                    if let Some(phys) = fallback_base.checked_add(off32) {
+                        if (phys & mask) == 0 {
+                            return phys | flags;
+                        }
+                    }
+                }
+            }
             return 0;
         }
         let off = (pg as u64).saturating_mul(page);

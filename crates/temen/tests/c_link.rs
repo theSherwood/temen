@@ -1274,7 +1274,7 @@ fn emit_object_libc_printf_runs_byte_exact_under_powerbox() {
         assert!(
             matches!(
                 *cap,
-                "stream_write" | "stream_read" | "vm_fs" | "exit" | "vm_map" | "vm_page_size"
+                "stream_write" | "stream_read" | "fs" | "exit" | "vm_map" | "vm_page_size"
             ),
             "only powerbox + fs caps remain; unexpected import `{cap}` in {imports:?}"
         );
@@ -1399,7 +1399,7 @@ fn whole_cc1_links_against_emit_libc_with_only_powerbox_caps() {
         assert!(
             matches!(
                 *imp,
-                "stream_write" | "stream_read" | "vm_fs" | "exit" | "vm_map" | "vm_page_size"
+                "stream_write" | "stream_read" | "fs" | "exit" | "vm_map" | "vm_page_size"
             ),
             "every remaining import is a powerbox or fs cap; unexpected `{imp}` in {imports:?}"
         );
@@ -1466,18 +1466,13 @@ fn chibicc_ref() -> &'static Path {
 #[cfg(target_os = "linux")]
 fn cc1_imports(files: Vec<(String, Vec<u8>)>, dirs: Vec<String>) -> temen_run::Imports {
     use temen_run::HostCap;
-    // The fs seam: op-in-arg0 over one shared mem_fs store (fresh per host grant, deterministic seed).
-    let fs = HostCap::cap_handler(0, move || {
-        let handle = temen_run::fs::MemFsHandle::seeded(&files, &dirs);
-        temen_run::fs::vm_fs_cap_handler(&handle)
-    });
     temen_run::Imports::new()
         .provide("stream_write", HostCap::stdout())
         .provide("stream_read", HostCap::stdin())
         .provide("exit", HostCap::exit())
         .provide("vm_map", HostCap::memory(0))
         .provide("vm_page_size", HostCap::memory(3))
-        .provide("vm_fs", fs)
+        .provide("fs", temen_run::fs::mem_fs_seeded(files, dirs))
 }
 
 /// Run the linked cc1 (`args` = argv, `stdin` = the source for `chibicc -`) on bytecode **and**

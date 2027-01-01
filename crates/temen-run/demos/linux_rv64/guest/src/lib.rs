@@ -28,7 +28,16 @@ extern "C" {
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
     fn __vm_cap_resolve(name: *const u8, len: isize) -> i32;
     fn __vm_host_call(h: i32, op: i32, a: isize, b: isize, c: isize, d: isize) -> isize;
+    fn __vm_region_len(r: i32) -> isize;
+    fn __vm_region_map_any(r: i32, off: isize, len: isize, prot: i32, repeat: i32) -> isize;
+    fn __temen_op__fs__open(path_off: i64, path_len: i64, flags: i64) -> i64;
+    fn __temen_op__fs__read(fd: i64, buf_off: i64, len: i64) -> i64;
+    fn __temen_op__fs__close(fd: i64) -> i64;
 }
+
+#[no_mangle]
+pub static __temen_iface__fs: [u8; 93] =
+    *b"fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); close: (i64) -> (i64) }\0";
 
 struct MallocAlloc;
 
@@ -93,7 +102,8 @@ struct TemenCapHost {
     disp: i32,
     kbd: i32,
     mouse: i32,
-    fs: i32,
+    fs_msg_base: *mut u8,
+    fs_msg_cap: usize,
     rng_state: u64,
     boot_wall_ns: u64,
     pending_input: VecDeque<InputEvent>,
@@ -107,7 +117,22 @@ impl TemenCapHost {
         let disp = cap("display");
         let kbd = cap("keyboard");
         let mouse = cap("mouse");
-        let fs = cap("fs");
+        let fs_msg = cap("fs.msg");
+        let (fs_msg_base, fs_msg_cap) = if fs_msg >= 0 {
+            let cap_len = unsafe { __vm_region_len(fs_msg) };
+            let base = if cap_len > 0 {
+                unsafe { __vm_region_map_any(fs_msg, 0, cap_len, 3, 1) }
+            } else {
+                -1
+            };
+            if base >= 0 {
+                (base as *mut u8, cap_len as usize)
+            } else {
+                (core::ptr::null_mut(), 0)
+            }
+        } else {
+            (core::ptr::null_mut(), 0)
+        };
         let clock = cap("clock");
         let boot_wall_ns = if clock >= 0 {
             let v = unsafe { __vm_host_call(clock, 0, 0, 0, 0, 0) };
@@ -123,7 +148,8 @@ impl TemenCapHost {
             disp,
             kbd,
             mouse,
-            fs,
+            fs_msg_base,
+            fs_msg_cap,
             rng_state: 0x243F_6A88_85A3_08D3 ^ boot_wall_ns,
             boot_wall_ns,
             pending_input: VecDeque::new(),
@@ -133,43 +159,28 @@ impl TemenCapHost {
     }
 
     fn read_fs_file(&self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        if self.fs < 0 {
+        if self.fs_msg_base.is_null() || name.len() > self.fs_msg_cap {
             return None;
         }
-        let fd = unsafe {
-            __vm_host_call(
-                self.fs,
-                0,
-                name.as_ptr() as isize,
-                name.len() as isize,
-                0,
-                0,
-            )
-        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), self.fs_msg_base, name.len());
+        }
+        let fd = unsafe { __temen_op__fs__open(0, name.len() as i64, 1) };
         if fd < 0 {
             return None;
         }
         let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
         while out.len() < max_bytes {
-            let want = buf.len().min(max_bytes - out.len());
-            let n = unsafe {
-                __vm_host_call(
-                    self.fs,
-                    1,
-                    fd,
-                    buf.as_mut_ptr() as isize,
-                    want as isize,
-                    0,
-                )
-            };
+            let want = self.fs_msg_cap.min(max_bytes - out.len());
+            let n = unsafe { __temen_op__fs__read(fd, 0, want as i64) };
             if n <= 0 {
                 break;
             }
-            out.extend_from_slice(&buf[..n as usize]);
+            let chunk = unsafe { core::slice::from_raw_parts(self.fs_msg_base, n as usize) };
+            out.extend_from_slice(chunk);
         }
         unsafe {
-            __vm_host_call(self.fs, 4, fd, 0, 0, 0);
+            __temen_op__fs__close(fd);
         }
         Some(out)
     }

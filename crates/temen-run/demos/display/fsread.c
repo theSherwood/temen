@@ -17,6 +17,16 @@
  * (browser/tests/reactor_fs.rs). */
 extern int __vm_cap_resolve(const char *name, long len);
 extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
+extern long __vm_region_len(int r);
+extern long __vm_region_map_any(int r, long off, long len, int prot, int repeat);
+
+const char __temen_iface__fs[] =
+    "fs { open: (i64, i64, i64) -> (i64); read: (i64, i64, i64) -> (i64); "
+    "seek: (i64, i64, i64) -> (i64); close: (i64) -> (i64) }";
+extern long __temen_op__fs__open(long path_off, long path_len, long flags);
+extern long __temen_op__fs__read(long fd, long buf_off, long len);
+extern long __temen_op__fs__seek(long fd, long whence, long off);
+extern long __temen_op__fs__close(long fd);
 
 #define W 16
 #define H 16
@@ -24,23 +34,33 @@ extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
 
 static unsigned char fb[W * H * 4];
 static unsigned char data[CAP];
-static int disp, fs; /* resolved capability handles (stashed once, in _start → main) */
-static int len;      /* bytes actually read from "data.bin" */
+static int disp; /* resolved display handle (stashed once, in _start → main) */
+static int len;  /* bytes actually read from "data.bin" */
 
 int main(void) {
   disp = __vm_cap_resolve("display", 7);
-  fs = __vm_cap_resolve("fs", 2);
+  int msg = __vm_cap_resolve("fs.msg", 6);
   len = 0;
-  if (fs >= 0) {
-    static const char name[] = "data.bin";
-    long fd = __vm_host_call(fs, 0, (long)name, 8, 0, 0);
-    if (fd >= 0) {
-      long size = __vm_host_call(fs, 3, fd, 2, 0, 0); /* seek END → file size */
-      __vm_host_call(fs, 3, fd, 0, 0, 0);             /* seek back to start   */
-      if (size > CAP) size = CAP;
-      long n = __vm_host_call(fs, 1, fd, (long)data, size, 0); /* read the bytes in */
-      if (n > 0) len = (int)n;
-      __vm_host_call(fs, 4, fd, 0, 0, 0); /* close */
+  if (msg >= 0) {
+    long cap = __vm_region_len(msg);
+    long base = cap > 0 ? __vm_region_map_any(msg, 0, cap, 3, 1) : -1;
+    if (base >= 0) {
+      unsigned char *m = (unsigned char *)base;
+      static const char name[] = "data.bin";
+      for (int i = 0; i < 8; i++) m[i] = (unsigned char)name[i];
+      long fd = __temen_op__fs__open(0, 8, 1); /* O_READ */
+      if (fd >= 0) {
+        long size = __temen_op__fs__seek(fd, 2, 0); /* seek END → file size */
+        __temen_op__fs__seek(fd, 0, 0);             /* seek back to start   */
+        if (size > CAP) size = CAP;
+        if (size > cap) size = cap;
+        long n = __temen_op__fs__read(fd, 0, size); /* read into fs.msg */
+        if (n > 0) {
+          for (long i = 0; i < n; i++) data[i] = m[i];
+          len = (int)n;
+        }
+        __temen_op__fs__close(fd);
+      }
     }
   }
   return 0;

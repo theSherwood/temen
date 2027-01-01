@@ -447,52 +447,71 @@ fn driver_runs_a_real_temen_leng_compiled_program_as_an_exec_child() {
 // W4, the faithful `nifmake` hand-off: phases pass an intermediate **file** through a shared memfs.
 // ---------------------------------------------------------------------------
 
-/// Phase `gen`: create `mid` (O_CREATE|O_WRITE) and write "OK" into it.
+/// Phase `gen`: create `mid` (O_CREATE|O_WRITE) and write "OK" into it via Universal B `fs` + `fs.msg`.
 const GEN_PHASE: &str = "\
 memory 16
-data 16384 \"fs\"
-data 16388 \"mid\"
-data 16392 \"OK\"
+data 16384 \"fs.msg\"
+data 16392 \"mid\"
+data 16400 \"OK\"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { open: 0, write: 0, close: 1 }
+import 0 interface \"fs\" 2
 func 0 () -> (i64) {
 block 0 () {
-  vfp = i64.const 16384
-  vfl = i64.const 2
-  vfs = self.resolve vfp vfl
-  vpath = i64.const 16388
-  vplen = i64.const 3
-  vflags = i64.const 18
-  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags)
-  vbuf = i64.const 16392
-  vblen = i64.const 2
-  vn = call.cap 268435456 2 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen)
-  vcl = call.cap 268435456 4 (i64) -> (i64) vfs (vfd)
+  vmp = i64.const 16384
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
   vz = i64.const 0
+  vrlen = call.cap 4 2 () -> (i64) vmsg ()
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vmsg (vz, vrlen, vprot, vrep)
+  vpath = i64.const 16392
+  vplen = i64.const 3
+  mem.copy vbase vpath vplen
+  vflags = i64.const 18
+  vfd = call.import 0.open (vz, vplen, vflags)
+  vbuf = i64.const 16400
+  vblen = i64.const 2
+  mem.copy vbase vbuf vblen
+  vn = call.import 0.write (vfd, vz, vblen)
+  vcl = call.import 0.close (vfd)
   return vz
   }
 }
 export 0 func \"_start\" 0
 ";
 
-/// Phase `use`: open `mid` (O_READ), read it into a buffer, echo it to stdout, exit with the count.
+/// Phase `use`: open `mid` (O_READ), read it via `fs.msg`, echo it to stdout, exit with the count.
 const USE_PHASE: &str = "\
 memory 16
-data 16384 \"fs\"
-data 16388 \"mid\"
-import 0 \"write\" (i64, i64) -> (i64)
+data 16384 \"fs.msg\"
+data 16392 \"mid\"
+type 0 func (i64, i64, i64) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { open: 0, read: 0, close: 1 }
+import 0 interface \"fs\" 2
+import 1 \"write\" (i64, i64) -> (i64)
 func 0 () -> (i64) {
 block 0 () {
-  vfp = i64.const 16384
-  vfl = i64.const 2
-  vfs = self.resolve vfp vfl
-  vpath = i64.const 16388
+  vmp = i64.const 16384
+  vml = i64.const 6
+  vmsg = self.resolve vmp vml
+  vz = i64.const 0
+  vrlen = call.cap 4 2 () -> (i64) vmsg ()
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vbase = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vmsg (vz, vrlen, vprot, vrep)
+  vpath = i64.const 16392
   vplen = i64.const 3
+  mem.copy vbase vpath vplen
   vflags = i64.const 1
-  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags)
-  vbuf = i64.const 16448
+  vfd = call.import 0.open (vz, vplen, vflags)
   vcap = i64.const 32
-  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
-  vw = call.import 0 (vbuf, vn)
-  vcl = call.cap 268435456 4 (i64) -> (i64) vfs (vfd)
+  vn = call.import 0.read (vfd, vz, vcap)
+  vw = call.import 1 (vbase, vn)
+  vcl = call.import 0.close (vfd)
   return vn
   }
 }

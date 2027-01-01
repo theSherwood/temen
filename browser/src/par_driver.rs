@@ -82,7 +82,7 @@ struct ParIoCfg {
     cfg: std::sync::Mutex<Option<temen_runtime::RunConfig>>,
     pb: std::sync::Arc<temen_runtime::StdPowerbox>,
     hub: Option<std::sync::Arc<temen_runtime::DeclaredCapHub>>,
-    vm_fs: Option<temen_fs::MemFsHandle>,
+    fs: Option<temen_fs::MemFsHandle>,
     /// The `Stream(Out)` handle — the root's single entry arg. `None` for the **on-ramp** recipe
     /// ([`temen_par_powerbox_onramp`]): its entry is the paramless manifest `_start`.
     out: Option<i32>,
@@ -503,7 +503,7 @@ pub extern "C" fn temen_par_powerbox_io() -> i32 {
         cfg: std::sync::Mutex::new(Some(cfg)),
         pb,
         hub: None,
-        vm_fs: None,
+        fs: None,
         out: Some(out),
         frame: Default::default(),
         caps: Vec::new(),
@@ -622,7 +622,7 @@ pub extern "C" fn temen_par_powerbox_onramp(
         cfg: std::sync::Mutex::new(Some(rt.cfg)),
         pb: rt.pb,
         hub: Some(hub),
-        vm_fs: rt.vm_fs,
+        fs: rt.fs,
         out: None,
         frame,
         caps,
@@ -698,7 +698,7 @@ pub extern "C" fn temen_par_powerbox_warm(
         cfg: std::sync::Mutex::new(Some(rt.cfg)),
         pb: rt.pb,
         hub: Some(hub),
-        vm_fs: rt.vm_fs,
+        fs: rt.fs,
         out: None,
         frame,
         caps,
@@ -2480,7 +2480,7 @@ pub extern "C" fn temen_x2_run() -> i32 {
     // The files the run ended with, read as the pump's are ([`temen_coop_fs_image`]).
     let fs = io
         .as_deref()
-        .and_then(|io| io.vm_fs.as_ref().map(|h| h.image()))
+        .and_then(|io| io.fs.as_ref().map(|h| h.image()))
         .unwrap_or_default();
     let framebuffer = io
         .as_deref()
@@ -2749,7 +2749,7 @@ mod tests {
                 cfg: std::sync::Mutex::new(None),
                 pb,
                 hub: None,
-                vm_fs: None,
+                fs: None,
                 out: Some(1),
                 frame: Default::default(),
                 caps: Vec::new(),

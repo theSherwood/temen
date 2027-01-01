@@ -133,6 +133,7 @@ struct ImageCensus {
     host_call: bool,
     host_ops: Vec<(u32, u32)>,
     parks: bool,
+    import_attach: bool,
     concurrency: bool,
     futex: bool,
     stream_read: bool,
@@ -157,6 +158,9 @@ impl ImageCensus {
             for b in &f.blocks {
                 for i in f.insts_of(b) {
                     c.parks |= Self::may_park(f, i);
+                    if matches!(i, Inst::ImportAttach { .. }) {
+                        c.import_attach = true;
+                    }
                     if let Inst::CapCall { idx, .. } = i {
                         let call = f.cap_call(*idx);
                         let (type_id, op) = (call.type_id, call.op);
@@ -183,6 +187,7 @@ impl ImageCensus {
                 let c = f.cap_call(*idx);
                 match c.type_id {
                     cap_id::STREAM => c.op > 2,
+                    cap_id::SHARED_REGION => c.op == 8 || c.op > 9,
                     cap_id::INSTANTIATOR => c.op > 6,
                     cap_id::BUDGET => c.op > 3,
                     cap_id::ADDRESS_SPACE
@@ -241,7 +246,7 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
         return Parks::Otherwise;
     }
     for (imp, slot) in m.imports.iter().zip(pb.import_bindings.iter()) {
-        if imp.mode == temen_ir::ImportMode::Rebindable {
+        if imp.mode == temen_ir::ImportMode::Rebindable && census.import_attach {
             return Parks::Otherwise;
         }
         let Some((handle, ops)) = slot.as_ref() else {

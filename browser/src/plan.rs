@@ -18,13 +18,13 @@ use std::sync::Arc;
 use temen_ir::{cap_id, Module};
 use temen_kernel::{ContextExit, Limits, Trap};
 use temen_runtime::{
-    compile_bytecode, CapHandler, CapRouter, CoopPump, Engine, GrantKind, InitialGrant, RunConfig,
-    RunMode, StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
+    compile_bytecode, CapHandler, CoopPump, Engine, GrantKind, InitialGrant, RunConfig, RunMode,
+    StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
 };
 
 use crate::{
-    host_slice, set_last_exit_code, set_last_status, stash_err, stash_out, ONRAMP_CAP_FS,
-    ONRAMP_CAP_VM_FS, STATUS_DECODE_ERR, STATUS_EXIT, STATUS_OK, STATUS_TRAP, STATUS_UNSUPPORTED,
+    host_slice, set_last_exit_code, set_last_status, stash_err, stash_out, STATUS_DECODE_ERR,
+    STATUS_EXIT, STATUS_OK, STATUS_TRAP, STATUS_UNSUPPORTED,
 };
 
 /// The single canonical JSON plan schema version (`INVARIANTS.md` #13: one live form).
@@ -818,8 +818,14 @@ impl Plan {
     ) -> Vec<i64> {
         debug_assert_eq!(modules.len(), self.nodes.len());
         debug_assert_eq!(cap_handles.len(), self.caps.len());
+        let mut next_slot: u32 = cfg
+            .initial_grants
+            .iter()
+            .map(|g| grant_slot_count(&g.kind))
+            .sum();
         let mut push = |kind: GrantKind| -> i32 {
-            let slot = cfg.initial_grants.len() as u32;
+            let slot = next_slot;
+            next_slot += grant_slot_count(&kind);
             cfg.initial_grants.push(InitialGrant {
                 name: String::new(),
                 kind,
@@ -845,6 +851,16 @@ impl Plan {
             .chain(cap_handles.iter().copied())
             .map(i64::from)
             .collect()
+    }
+}
+
+/// Number of root capability table slots materialized by one [`InitialGrant`].
+/// `HostVtableWithMsg` materializes both `<slot>` and its companion `<slot>.msg` `SharedRegion`.
+fn grant_slot_count(kind: &GrantKind) -> u32 {
+    match kind {
+        GrantKind::HostVtableWithMsg { .. } => 2,
+        GrantKind::WithTrust { inner, .. } => grant_slot_count(inner),
+        _ => 1,
     }
 }
 
@@ -1137,8 +1153,7 @@ pub extern "C" fn temen_plan_run(
     }
 
     let pb = StdPowerbox::new(stdin);
-    let needs_fs = doc.plan.caps.iter().any(|c| c == "fs" || c == "vm_fs");
-    let caps_handler: Arc<dyn CapHandler> = if needs_fs {
+    let fs_handle = if doc.plan.caps.iter().any(|c| c == "fs") {
         // SAFETY: single-threaded browser wasm.
         let staged_ws = unsafe { &*core::ptr::addr_of!(PLAN_WORKSPACE) };
         let (mut files, mut dirs) = if let Some(img) = staged_ws.as_deref() {
@@ -1166,60 +1181,53 @@ pub extern "C" fn temen_plan_run(
                 files.push((path.clone(), bytes.clone()));
             }
         }
-        let fs_handle = temen_fs::MemFsHandle::seeded(&files, &dirs);
-        let mut router = CapRouter::new();
-        router.with_fallback(Arc::clone(&pb) as Arc<dyn CapHandler>);
-        if doc.plan.caps.iter().any(|c| c == "fs") {
-            router.route_handle(
-                cap_id::GUEST_IMPL_BASE,
-                ONRAMP_CAP_FS,
-                fs_handle.cap_handler(),
-            );
-        }
-        if doc.plan.caps.iter().any(|c| c == "vm_fs") {
-            router.route_handle(
-                cap_id::GUEST_IMPL_BASE,
-                ONRAMP_CAP_VM_FS,
-                temen_fs::vm_fs_cap_handler(&fs_handle),
-            );
-        }
-        Arc::new(router)
+        Some(temen_fs::MemFsHandle::seeded(&files, &dirs))
     } else {
-        Arc::clone(&pb) as Arc<dyn CapHandler>
+        None
     };
+    let caps_handler: Arc<dyn CapHandler> = Arc::clone(&pb) as Arc<dyn CapHandler>;
 
     let mut initial_grants = Vec::with_capacity(doc.plan.caps.len());
     let mut cap_handles = Vec::with_capacity(doc.plan.caps.len());
+    let mut next_slot: u32 = 0;
     for name in &doc.plan.caps {
-        let kind = match name.as_str() {
-            "stdout" => GrantKind::Host {
-                type_id: cap_id::STREAM,
-                inner_handle: STD_HANDLE_STDOUT,
+        let grant = match name.as_str() {
+            "stdout" => InitialGrant {
+                name: name.clone(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
             },
-            "stdin" => GrantKind::Host {
-                type_id: cap_id::STREAM,
-                inner_handle: STD_HANDLE_STDIN,
+            "stdin" => InitialGrant {
+                name: name.clone(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDIN,
+                },
             },
-            "stderr" => GrantKind::Host {
-                type_id: cap_id::STREAM,
-                inner_handle: STD_HANDLE_STDERR,
+            "stderr" => InitialGrant {
+                name: name.clone(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDERR,
+                },
             },
-            "exit" => GrantKind::Host {
-                type_id: cap_id::EXIT,
-                inner_handle: STD_HANDLE_EXIT,
+            "exit" => InitialGrant {
+                name: name.clone(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::EXIT,
+                    inner_handle: STD_HANDLE_EXIT,
+                },
             },
-            "memory" | "addrspace" => GrantKind::AddressSpace {
-                base: 0,
-                size: u64::MAX,
+            "memory" | "addrspace" => InitialGrant {
+                name: name.clone(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
             },
-            "fs" => GrantKind::Host {
-                type_id: cap_id::GUEST_IMPL_BASE,
-                inner_handle: ONRAMP_CAP_FS,
-            },
-            "vm_fs" => GrantKind::Host {
-                type_id: cap_id::GUEST_IMPL_BASE,
-                inner_handle: ONRAMP_CAP_VM_FS,
-            },
+            "fs" => fs_handle.as_ref().expect("fs_handle").initial_grant("fs"),
             other => {
                 stash_out(Vec::new());
                 stash_err(format!("unknown root capability {other:?}").into_bytes());
@@ -1227,11 +1235,9 @@ pub extern "C" fn temen_plan_run(
                 return 0;
             }
         };
-        let slot = initial_grants.len() as u32;
-        initial_grants.push(InitialGrant {
-            name: name.clone(),
-            kind,
-        });
+        let slot = next_slot;
+        next_slot += grant_slot_count(&grant.kind);
+        initial_grants.push(grant);
         cap_handles.push(temen_ir::handles::pack(slot, 1));
     }
 

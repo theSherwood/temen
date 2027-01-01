@@ -59,9 +59,15 @@ fn module_declaring(imports: &[&str]) -> String {
          type 2 func (i32) -> ()\n\
          type 3 func (i64, i64, i32) -> (i64)\n\
          type 4 func () -> (i64)\n\
-         type 5 func (i64, i64) -> (i32)\n",
+         type 5 func (i64, i64) -> (i32)\n\
+         type 6 func (i64, i64, i64) -> (i64)\n\
+         type 7 interface { open: 6, read: 6, write: 6 }\n",
     );
     for (i, name) in imports.iter().enumerate() {
+        if *name == "fs" {
+            s.push_str(&format!("import {i} interface \"fs\" 7\n"));
+            continue;
+        }
         let ty = match *name {
             "read" | "write" | "stderr" => 1,
             "exit" => 2,
@@ -80,11 +86,11 @@ fn module_declaring(imports: &[&str]) -> String {
 fn the_onramp_powerbox_names_are_served_and_an_embedder_name_is_not() {
     let _g = FFI_LOCK.lock().unwrap();
     // `read`/`write`/`exit`/`vm_map`/`vm_page_size` come from `onramp_cap_resolver`'s table and
-    // `vm_fs` from the memfs seam `grant_onramp_caps` special-cases — the two halves of the grant
-    // the report asks the binder about. `fb_poll` is c_interpret's own host-completed cap: temen has
-    // never heard of it, which is exactly why it reports `0` rather than failing.
+    // `fs` from the Universal B memfs grant — the two halves of the grant the report asks the
+    // binder about. `fb_poll` is c_interpret's own host-completed cap: temen has never heard of
+    // it, which is exactly why it reports `0` rather than failing.
     let (rc, lines) = text(&module_declaring(&[
-        "vm_fs",
+        "fs",
         "read",
         "write",
         "exit",
@@ -97,7 +103,7 @@ fn the_onramp_powerbox_names_are_served_and_an_embedder_name_is_not() {
     assert_eq!(
         lines,
         vec![
-            "1\tvm_fs",
+            "1\tfs",
             "1\tread",
             "1\twrite",
             "1\texit",
