@@ -77,7 +77,9 @@ echo "[4/5] a program built on Temen by nimony's own toolchain"
 # is what makes every artifact comparable byte for byte.
 P="$W/prog"
 mkdir -p "$P"
-cp -r "$N/bin" "$N/lib" "$P/"
+# Upstream nimony (`std/system/openarrays`) compiles the `inarray` template plugin, which imports
+# `src/nimony/lib/plugins.nim` and validates natively against `doc/tags.md`.
+cp -r "$N/bin" "$N/lib" "$N/src" "$N/doc" "$P/"
 cat >"$P/prog.nim" <<'NIM'
 import std/[strutils, syncio]
 proc lengths(s: string): int =

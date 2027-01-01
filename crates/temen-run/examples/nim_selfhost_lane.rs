@@ -287,14 +287,25 @@ fn run_program(
 /// own phases are built by classic Nim, a different compiler whose hash tables iterate in a
 /// different order, and hexer's output shows it (#1753).
 fn expect_native(posix: &temen_posix::Posix, cache: &str) {
+    // Nimony builds `{.plugin.}` helpers (e.g. `std/deps/inarray`) in `<stem>_d/` and validates
+    // them in `<stem>_v/`. Native builds them for the host (`--native` + validator) while the
+    // in-guest lane builds them for Temen (`t`, no validator), so those scratch trees intentionally
+    // differ while the program's own (and CTFE's) artifacts must still match byte for byte.
+    let is_plugin_scratch = |rel: &str| {
+        rel.split_once('/')
+            .is_some_and(|(dir, _)| dir.ends_with("_d") || dir.ends_with("_v"))
+    };
     let mut theirs: Vec<(String, Vec<u8>)> = Vec::new();
     collect(Path::new(cache), "", &mut theirs);
     let ours = |rel: &str| match rel.strip_prefix("c/") {
         Some(rest) => format!("t/{rest}"),
         None => rel.to_string(),
     };
-    let theirs: std::collections::HashMap<String, Vec<u8>> =
-        theirs.into_iter().map(|(rel, b)| (ours(&rel), b)).collect();
+    let theirs: std::collections::HashMap<String, Vec<u8>> = theirs
+        .into_iter()
+        .filter(|(rel, _)| !is_plugin_scratch(rel))
+        .map(|(rel, b)| (ours(&rel), b))
+        .collect();
     let mut compared: Vec<String> = theirs
         .keys()
         .filter(|rel| {
@@ -309,7 +320,7 @@ fn expect_native(posix: &temen_posix::Posix, cache: &str) {
             .file_names()
             .iter()
             .filter_map(|n| n.strip_prefix(cache))
-            .filter(|rel| rel.ends_with(".p.nif"))
+            .filter(|rel| !is_plugin_scratch(rel) && rel.ends_with(".p.nif"))
             .map(|rel| rel.to_string()),
     );
     compared.sort();
