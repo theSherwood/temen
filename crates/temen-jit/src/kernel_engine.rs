@@ -10752,9 +10752,18 @@ fn lower_func(
         let mr_ssa = bind_entry(&mut b, mem_reserved);
         // Both `mem_reserved` and `page_size` are powers of two, so the trailing `PROT_NONE` guard
         // offset `round_up(mem_reserved, page_size)` equals `umax(mem_reserved, page_size)`.
-        let page_v = b.ins().iconst(I64, mem::page_size() as i64);
-        let mem_guard = b.ins().umax(mem_reserved, page_v);
-        let mg_ssa = bind_entry(&mut b, mem_guard);
+        // When `min_reserved` already guarantees a page-aligned reservation `>= page_size` (every
+        // standard window; `min_reserved == 0` for PIC libraries and guest-JIT units), `mem_guard`
+        // is identically `mem_reserved` — eliding `umax` from the prologue and saving a live
+        // register across calls.
+        let page = mem::page_size() as u64;
+        let mg_ssa = if min_reserved >= page && min_reserved.is_multiple_of(page) {
+            mr_ssa
+        } else {
+            let page_v = b.ins().iconst(I64, page as i64);
+            let mem_guard = b.ins().umax(mem_reserved, page_v);
+            bind_entry(&mut b, mem_guard)
+        };
 
         for &need in &mem_needs {
             let sub = need - 1;
@@ -15057,31 +15066,17 @@ fn lower_term(
             default,
         } => {
             let target_edges = lctx.f.edges(*targets);
-            let mut tramps = Vec::with_capacity(target_edges.len());
-            for &(t_blk, t_args) in target_edges {
-                let tb = b.create_block();
-                tramps.push((tb, t_blk, lctx.f.vals(t_args)));
-            }
-            let def_b = b.create_block();
-            let def_call = b.func.dfg.block_call(def_b, &[]);
-            let entries: Vec<_> = tramps
-                .iter()
-                .map(|&(tb, _, _)| b.func.dfg.block_call(tb, &[]))
-                .collect();
-            let jt = JumpTableData::new(def_call, &entries);
-            let jt_ref = b.create_jump_table(jt);
-            b.ins().br_table(v(*idx), jt_ref);
-
-            for (tb, t_blk, t_args) in tramps {
-                b.switch_to_block(tb);
-                let ea = edge_args(t_blk, t_args);
+            let def_vals = lctx.f.vals(default.1);
+            let emit_edge = |b: &mut FunctionBuilder, t_blk: u32, t_args: temen_ir::ValSpan| {
+                let arg_vals = lctx.f.vals(t_args);
+                let ea = edge_args(t_blk, arg_vals);
                 if t_blk <= cur_blk {
                     emit_safepoint_jump(
                         b,
                         lctx,
                         Some(FreezeSite::BackEdge {
                             target: t_blk,
-                            edge_args: t_args,
+                            edge_args: arg_vals,
                             vals,
                             block_vals,
                         }),
@@ -15091,25 +15086,75 @@ fn lower_term(
                 } else {
                     b.ins().jump(cb(t_blk), &ea);
                 }
+            };
+            // Tables with <= 2 distinct non-default indices lower to direct `icmp_imm` + `brif`
+            // branches instead of an indirect jump table, avoiding BTB mispredictions and rodata
+            // table loads on 2-way switches (e.g. `match peek() { b'+' => .., b'-' => .., _ => .. }`)
+            // while keeping 3+ arm tables on Cranelift's jump-table lowering (#3578).
+            let mut non_default: [(usize, u32, temen_ir::ValSpan); 2] =
+                [(0, 0, temen_ir::ValSpan { start: 0, len: 0 }); 2];
+            let mut non_default_len = 0usize;
+            let mut small = target_edges.len() <= (i32::MAX as usize);
+            if small {
+                for (i, &(t_blk, t_args)) in target_edges.iter().enumerate() {
+                    if t_blk != default.0 || lctx.f.vals(t_args) != def_vals {
+                        if non_default_len < non_default.len() {
+                            non_default[non_default_len] = (i, t_blk, t_args);
+                            non_default_len += 1;
+                        } else {
+                            small = false;
+                            break;
+                        }
+                    }
+                }
             }
-            let def_args = lctx.f.vals(default.1);
-            b.switch_to_block(def_b);
-            let def_ea = edge_args(default.0, def_args);
-            if default.0 <= cur_blk {
-                emit_safepoint_jump(
-                    b,
-                    lctx,
-                    Some(FreezeSite::BackEdge {
-                        target: default.0,
-                        edge_args: def_args,
-                        vals,
-                        block_vals,
-                    }),
-                    cb(default.0),
-                    &def_ea,
-                );
+            if small {
+                if non_default_len == 0 {
+                    emit_edge(b, default.0, default.1);
+                } else {
+                    let idx_v = v(*idx);
+                    let mut tramps = Vec::with_capacity(non_default_len);
+                    for &(arm_idx, t_blk, t_args) in &non_default[..non_default_len] {
+                        let eq = b.ins().icmp_imm(IntCC::Equal, idx_v, arm_idx as i64);
+                        let next_b = b.create_block();
+                        if t_blk <= cur_blk {
+                            let hit_b = b.create_block();
+                            b.ins().brif(eq, hit_b, &[], next_b, &[]);
+                            tramps.push((hit_b, t_blk, t_args));
+                        } else {
+                            let ea = edge_args(t_blk, lctx.f.vals(t_args));
+                            b.ins().brif(eq, cb(t_blk), &ea, next_b, &[]);
+                        }
+                        b.switch_to_block(next_b);
+                    }
+                    emit_edge(b, default.0, default.1);
+                    for (hit_b, t_blk, t_args) in tramps {
+                        b.switch_to_block(hit_b);
+                        emit_edge(b, t_blk, t_args);
+                    }
+                }
             } else {
-                b.ins().jump(cb(default.0), &def_ea);
+                let mut tramps = Vec::with_capacity(target_edges.len());
+                for &(t_blk, t_args) in target_edges {
+                    let tb = b.create_block();
+                    tramps.push((tb, t_blk, t_args));
+                }
+                let def_b = b.create_block();
+                let def_call = b.func.dfg.block_call(def_b, &[]);
+                let entries: Vec<_> = tramps
+                    .iter()
+                    .map(|&(tb, _, _)| b.func.dfg.block_call(tb, &[]))
+                    .collect();
+                let jt = JumpTableData::new(def_call, &entries);
+                let jt_ref = b.create_jump_table(jt);
+                b.ins().br_table(v(*idx), jt_ref);
+
+                for (tb, t_blk, t_args) in tramps {
+                    b.switch_to_block(tb);
+                    emit_edge(b, t_blk, t_args);
+                }
+                b.switch_to_block(def_b);
+                emit_edge(b, default.0, default.1);
             }
         }
         Terminator::Return(rvals) => {
@@ -16417,6 +16462,29 @@ block 2 (vacc: i64) {
   return vacc
 }
 }
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  br 1 (vn, vz, vz)
+}
+block 1 (vn: i64, vi: i64, vacc: i64) {
+  v1 = i64.const 1
+  vi1 = i64.add vi v1
+  vacc1 = i64.add vacc vi1
+  vdone = i64.ge_s vi1 vn
+  ; 3 distinct non-default arms -> exercises Cranelift's jump-table `br_table` lowering.
+  br_table vdone [1 (vn, vi1, vacc1), 3 (vacc1), 4 (vacc1)] 2 (vacc1)
+}
+block 2 (vacc: i64) {
+  return vacc
+}
+block 3 (vacc: i64) {
+  return vacc
+}
+block 4 (vacc: i64) {
+  return vacc
+}
+}
 "#;
         let m = temen_text::parse_module(src).expect("parse");
         temen_verify::verify_module(&m).expect("verify");
@@ -16427,7 +16495,7 @@ block 2 (vacc: i64) {
         // Cross multiple `SAFEPOINT_POLL_STRIDE` refills (`40_000` iterations).
         let n = 40_000i64;
         let expected = n * (n + 1) / 2;
-        for entry in [0u32, 1u32] {
+        for entry in [0u32, 1u32, 2u32] {
             let budget = 100_000u64;
             let mut fuel = FuelCell::metered(budget);
             let out = compiled

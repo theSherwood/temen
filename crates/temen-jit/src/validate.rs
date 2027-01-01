@@ -3261,7 +3261,14 @@ pub(crate) mod x86 {
         let fact = |r: Option<u8>| r.map(|x| state.regs[x as usize & 15]);
         let (base_f, index_f) = (fact(m.base), fact(m.index));
         let guard_cap = crate::mem::trailing_guard() as u64;
-        let cap = match (base_f, index_f, m.scale) {
+        let page = crate::mem::page_size() as u64;
+        let reserved_is_guard =
+            window.is_some_and(|w| w.min_reserved >= page && w.min_reserved.is_multiple_of(page));
+        let norm_guard = |f: Option<Fact>| match f {
+            Some(Fact::MemReserved) if reserved_is_guard => Some(Fact::MemGuard),
+            other => other,
+        };
+        let cap = match (norm_guard(base_f), norm_guard(index_f), m.scale) {
             (Some(Fact::DynWinPtr(rem)), None, _) => rem,
             (Some(Fact::MemBase), Some(Fact::DynConfined { margin, .. }), 1)
             | (Some(Fact::DynConfined { margin, .. }), Some(Fact::MemBase), 1) => {
@@ -5286,18 +5293,22 @@ pub(crate) mod x86 {
         for (var, bound, lt, le) in [(f.lhs, f.rhs, 0x2u8, 0x6u8), (f.rhs, f.lhs, 0x7, 0x3)] {
             let taken = [(lt, false), (le, true)];
             let (ge, gt) = (lt ^ 1, le ^ 1);
-            // 1. Static D63 / br_table clamp against constant bound `k`.
-            if let (Some(v), Some(k)) = (var.sym, bound.konst) {
-                if let (Some(c), Some(guard)) = (src.and_then(|s| above(s, v)), konst(old)) {
-                    let incl = taken.iter().find(|&&(x, _)| x == cc).map(|&(_, i)| i);
-                    if let Some(bound) = incl.and_then(|i| limit(k, c, i)) {
-                        return Fact::Confined { bound, guard };
+            // 1. Static D63 / br_table clamp against constant bound `k`. Skip when `var` is
+            //    `MemReserved`/`DynLimit`: `min(K, MemReserved)` is DynamicVmCtx D63 confinement
+            //    of constant address `K` (Rule 4 on the swapped pair), not a static clamp.
+            if !matches!(var.fact, Fact::MemReserved | Fact::DynLimit(_)) {
+                if let (Some(v), Some(k)) = (var.sym, bound.konst) {
+                    if let (Some(c), Some(guard)) = (src.and_then(|s| above(s, v)), konst(old)) {
+                        let incl = taken.iter().find(|&&(x, _)| x == cc).map(|&(_, i)| i);
+                        if let Some(bound) = incl.and_then(|i| limit(k, c, i)) {
+                            return Fact::Confined { bound, guard };
+                        }
                     }
-                }
-                if let (Some(c), Some(guard)) = (above(dst, v), konst(src_fact)) {
-                    let incl = taken.iter().find(|&&(x, _)| x ^ 1 == cc).map(|&(_, i)| i);
-                    if let Some(bound) = incl.and_then(|i| limit(k, c, i)) {
-                        return Fact::Confined { bound, guard };
+                    if let (Some(c), Some(guard)) = (above(dst, v), konst(src_fact)) {
+                        let incl = taken.iter().find(|&&(x, _)| x ^ 1 == cc).map(|&(_, i)| i);
+                        if let Some(bound) = incl.and_then(|i| limit(k, c, i)) {
+                            return Fact::Confined { bound, guard };
+                        }
                     }
                 }
             }
@@ -5372,11 +5383,13 @@ pub(crate) mod x86 {
                 // When runtime `mem_reserved` is guaranteed a page-aligned multiple `>= page_size`,
                 // `mem_guard == mem_reserved` is immediately followed by `trailing_guard` bytes of
                 // `PROT_NONE`, so `v < mem_reserved ? v : mem_guard` has full `trailing_guard`
-                // reach (enabling D74 `CheckedBases` sharing under `DynamicVmCtx`, #3285).
-                let guard_at_reserved = bound.fact == Fact::MemReserved
-                    && window.is_some_and(|w| {
-                        w.min_reserved >= page && w.min_reserved.is_multiple_of(page)
-                    });
+                // reach (enabling D74 `CheckedBases` sharing under `DynamicVmCtx`, #3285), and
+                // `MemReserved` itself is valid as the OOB guard target without an explicit `umax`.
+                let reserved_is_guard = window
+                    .is_some_and(|w| w.min_reserved >= page && w.min_reserved.is_multiple_of(page));
+                let is_mem_guard =
+                    |f: Fact| f == Fact::MemGuard || (reserved_is_guard && f == Fact::MemReserved);
+                let guard_at_reserved = bound.fact == Fact::MemReserved && reserved_is_guard;
                 let dyn_margin = |c: u64, incl: bool| -> Option<u64> {
                     if guard_at_reserved && c == 0 && !incl {
                         return Some(crate::mem::trailing_guard() as u64);
@@ -5389,7 +5402,7 @@ pub(crate) mod x86 {
                     (m >= 1).then_some(m)
                 };
                 if let Some(c) = above_var(src, src_fact) {
-                    if old == Fact::MemGuard {
+                    if is_mem_guard(old) {
                         let incl = taken
                             .iter()
                             .find(|&&(x, _)| x == cc)
@@ -5404,7 +5417,7 @@ pub(crate) mod x86 {
                     }
                 }
                 if let Some(c) = above_var(Some(dst), old) {
-                    if src_fact == Fact::MemGuard {
+                    if is_mem_guard(src_fact) {
                         let incl = taken
                             .iter()
                             .find(|&&(x, _)| x ^ 1 == cc)
@@ -13458,6 +13471,64 @@ pub(crate) mod x86 {
             assert!(
                 has(&f_sub, "exceeds proven margin"),
                 "DynamicVmCtx CheckedBases with sub-page min_reserved was accepted: {f_sub:?}"
+            );
+
+            // Positive 3 / Negative 3: direct `MemReserved` OOB guard without `umax` when
+            // `min_reserved` guarantees a page-aligned reservation `>= page_size` (#3578).
+            let direct_guard = [
+                0x48,
+                0x8b,
+                0x77,
+                ke::OFF_MEM_BASE as u8, // mov rsi, [rdi + OFF_MEM_BASE]
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_MEM_RESERVED as u8, // mov rdx, [rdi + OFF_MEM_RESERVED]
+                0x49,
+                0x39,
+                0xd0, // cmp r8, rdx           (r8 vs MemReserved)
+                0x4c,
+                0x0f,
+                0x43,
+                0xc2, // cmovae r8, rdx        (OOB -> MemReserved directly)
+                0x4a,
+                0x8d,
+                0x0c,
+                0x06, // lea rcx, [rsi + r8]   (rcx = DynWinPtr)
+                0x48,
+                0x8b,
+                0x41,
+                0x40, // mov rax, [rcx + 0x40]
+                0xc3, // ret
+            ];
+            let f_direct_ok = check(&direct_guard, &[], Entry::Guest(&kg_64k), Frame::UNKNOWN);
+            assert!(
+                f_direct_ok.is_empty(),
+                "direct MemReserved guard with page-aligned min_reserved rejected: {f_direct_ok:?}"
+            );
+            let f_direct_sub = check(
+                &direct_guard,
+                &[],
+                Entry::Guest(&kg_subpage),
+                Frame::UNKNOWN,
+            );
+            assert!(
+                !f_direct_sub.is_empty(),
+                "direct MemReserved guard with sub-page min_reserved was accepted!"
+            );
+            let kg_zero = Guest {
+                window: Some(WindowLayout {
+                    mask: 0xffff,
+                    guard_offset: 0x1_0000,
+                    min_reserved: 0,
+                    pages: 0,
+                }),
+                ..kg_64k
+            };
+            let f_direct_zero = check(&direct_guard, &[], Entry::Guest(&kg_zero), Frame::UNKNOWN);
+            assert!(
+                !f_direct_zero.is_empty(),
+                "direct MemReserved guard with min_reserved == 0 was accepted!"
             );
         }
 
