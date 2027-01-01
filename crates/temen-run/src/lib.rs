@@ -300,6 +300,12 @@ fn build_args_blob(args: &[&[u8]], env: &[&[u8]]) -> Result<Vec<u8>, String> {
 /// `TEMEN_MEM`, `TEMEN_CHANNEL` and `TEMEN_SPAWN`, and forwards its post-`--` arguments through here;
 /// an embedder supplies its own policy (reading process env is the CLI's job, not the library's).
 /// `run_powerbox(m, stdin)` is exactly `run_powerbox_cfg(m, stdin, &[], &[], Limits::default())`.
+///
+/// **No load-time `temen-opt` by default (`#1391`):** this entry point executes `module` as-is
+/// without running `temen_opt::optimize_module` or `optimize_linked`. On LLVM `-O2` guests,
+/// load-time optimization adds 22%–50% (`optimize_linked(Default)`) to 19×–43× (`optimize_module`)
+/// cold-start cost for ~1% Cranelift JIT gain. Run `temen-opt` AOT at link/build time (or after
+/// [`specialize_module`]) and re-verify once rather than per execution.
 pub fn run_powerbox_cfg(
     module: &Module,
     stdin: &[u8],
@@ -2121,6 +2127,10 @@ fn validate_powerbox_manifest(module: &Module) -> Result<(), String> {
 /// Returns an `Err` (fail-closed) if the module declares imports without the powerbox entry
 /// shape, a required import fails [`validate_powerbox_manifest`], or verification fails — exactly
 /// the gates a frontend's output must pass before it can run.
+///
+/// Instantiation intentionally does **not** run `temen-opt` (`#1391`): optimization belongs AOT at
+/// link/build time (via `temen_opt::optimize_linked` / `optimize_module` + [`verify_module`]),
+/// keeping cold-start latency low on already-optimized LLVM modules and browser/CLI loads.
 pub fn instantiate(module: Module) -> Result<Instance, String> {
     if is_named_powerbox_entry(&module) {
         validate_powerbox_manifest(&module)?;

@@ -498,6 +498,39 @@ The first ablation surfaced concrete next steps, tracked here so they aren't los
   own GVN/CSE/LICM, scalar passes are ~JIT-run-time-neutral; the higher-leverage host-JIT wins are the
   cross-boundary transforms Cranelift *cannot* see — inlining (Phase 3) and memory passes (Phase 4).
 
+### Cost vs. benefit & why normal run paths stay unoptimized (`#1391`)
+
+`bench/src/bin/opt_cost.rs` measures `optimize_linked(Default)`, `optimize_linked(Speed)`, and
+`optimize_module` (plus re-verify + JIT/bytecode compile) across the committed `.temen` assets and
+four executable workloads separating LLVM `-O2` guests from unoptimized/helper-heavy frontends:
+
+| Asset / Workload | Origin | `raw` JIT compile / run | `linked(def)` | `linked(spd)` | `opt_module` |
+|---|---|---|---|---|---|
+| `uxn` (9.9k insts) | LLVM `-O2` | `48.2 ms` compile | `20.0 + 39.1 = 59.0 ms` (`1.22×`) | `33.2 + 58.2 = 91.4 ms` (`1.90×`) | `2,016.5 + 37.5 = 2,054 ms` (`42.6×`) |
+| `linux_rv64` (29.9k) | LLVM `-O2` | `224.2 ms` compile | `100.8 + 225.8 = 326.6 ms` (`1.46×`) | `370.0 + 525.9 = 895.9 ms` (`4.00×`) | `4,047.1 + 257.0 = 4,304 ms` (`19.2×`) |
+| `chibicc` (41.3k) | LLVM `-O2` | `294.0 ms` compile | `115.8 + 291.9 = 407.6 ms` (`1.39×`) | `3,336 + 2,666 = 6,002 ms` (`20.4×`) | `8,009.9 + 331.1 = 8,341 ms` (`28.4×`) |
+| `lua_snapshot` (52.8k) | LLVM `-O2` | `354.0 ms` compile | `168.1 + 349.3 = 517.4 ms` (`1.46×`) | `3,667 + 943 = 4,611 ms` (`13.0×`) | `>240 s` (`>678×`, superlinear) |
+| `temen-leng` (90.8k) | Nim/leng | `656.4 ms` compile | `358.1 + 629.6 = 987.7 ms` (`1.50×`) | `56.9 s + 7.0 s = 64.0 s` (`97.4×`) | `>240 s` (`>365×`, superlinear) |
+| `parse_llvm` (239) | LLVM `-O2` | `454.7 ns` JIT / `13.55 µs` BC | `1.02×` JIT / `1.13×` BC | `1.02×` JIT / `1.11×` BC | `1.01×` JIT / `1.18×` BC |
+| `unopt_loop` (20) | Unopt IR | `4.34 ns` JIT / `133.7 ns` BC | `3.70×` JIT / `2.43×` BC (`0 ms`) | `3.71×` JIT / `2.43×` BC (`0 ms`) | `3.69×` JIT / `2.67×` BC (`0 ms`) |
+| `jacl_add_small` (22) | Tagged helper | `5.13 ns` JIT / `143.4 ns` BC | `1.15×` JIT / `1.49×` BC | `1.89×` JIT / `1.45×` BC (`0.7 ms`) | `1.80×` JIT / `1.83×` BC (`0 ms`) |
+| `jacl_add_full` (33) | 7-blk helper | `6.91 ns` JIT / `216.9 ns` BC | `1.08×` JIT / `1.47×` BC | `2.15×` JIT / `1.72×` BC (`0.6 ms`) | `1.08×` JIT / `1.52×` BC (callee 26 > 24) |
+
+**Decision (`#1391`):**
+1. **Normal run paths (`temen_run::run_powerbox_cfg`, `instantiate`, `instantiate_wire`, `browser/`)
+   deliberately do NOT run `temen-opt` at load time.** On already-optimized LLVM `-O2` modules,
+   Cranelift's own `opt_level=speed` leaves only ~1–2% steady-state JIT headroom while load-time
+   `optimize_module` costs 19×–43× (up to >240 s on 53k+ inst VM dispatch functions — minutes to
+   hours to amortize), and even `optimize_linked(Default)` adds +22%–50% cold-start latency.
+2. **Optimization belongs AOT at link/build time (or after `temen-peval` specialization)** so the
+   cost is paid once, never per load:
+   - Unoptimized / helper-heavy / dynamic-language frontends (e.g., `temen-leng`, `jacl`-style
+     tagged arithmetic) get **1.89×–3.71× JIT** and **1.45×–2.67× bytecode** speedups from AOT
+     `optimize_linked(LinkOpt::Speed)` (with `inline_round`'s budget floored at `max_callee` so
+     small self-contained modules are not starved of inlining an eligible multi-block callee).
+   - Browser/bytecode-only deployments of LLVM `-O2` guests can optionally run AOT
+     `optimize_linked(Default)` for `+11%–18%` bytecode speedup at linear link cost.
+
 ### Enhancements (tracked, not gating)
 
 - [x] **Multi-block-callee inlining.** Landed (`inline_multi_block_call`). A callee with internal

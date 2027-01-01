@@ -2502,9 +2502,10 @@ pub const LINKED_SPEED_MAX_CALLEE: usize = 96;
 pub const LINKED_SPEED_MAX_CALLER: usize = 8_192;
 
 /// One round of [`optimize_linked`]'s inlining: direct callees of at most `max_callee` instructions,
-/// until half the program's size has been spliced, into callers of at most `max_caller`. At the
-/// default's limit the budget only bounds a pathological cycle; at a speed link's it also bounds how
-/// much the program grows.
+/// until half the program's size — floored at `max_callee` so small self-contained modules are not
+/// starved of inlining an eligible callee (#1391) — has been spliced, into callers of at most
+/// `max_caller`. At the default's limit the budget only bounds a pathological cycle; at a speed
+/// link's it also bounds how much the program grows.
 fn inline_round(m: &Module, max_callee: usize, max_caller: usize) -> Module {
     let size: usize = m
         .funcs
@@ -2514,7 +2515,7 @@ fn inline_round(m: &Module, max_callee: usize, max_caller: usize) -> Module {
         .sum();
     let limits = interproc::InlineLimits {
         max_callee,
-        budget: size / 2,
+        budget: (size / 2).max(max_callee),
         max_caller,
     };
     interproc::inline_calls_with(m, limits)
@@ -3152,5 +3153,66 @@ mod pic_reloc_tests {
         assert_eq!(out.data_funcrefs, orig_funcrefs);
         assert_eq!(out.tls, orig_tls);
         m.data_ptrs.clear();
+    }
+
+    #[test]
+    fn optimize_linked_speed_inlines_eligible_callee_in_small_module_1391() {
+        use temen_ir::{BinOp, CmpOp, IntTy};
+        // Small module (~28 insts total) calling a 26-inst multi-block callee (<= 96, > 28/2).
+        // Previously `budget: size / 2` (14) starved `LinkOpt::Speed` from inlining it at all.
+        let mut caller = Func::new(vec![ValType::I64], vec![ValType::I64]);
+        let c = caller.call(1, &[0]);
+        let ret = caller.ret(&[1]);
+        caller.push_block(0, &[ValType::I64], &[c], ret);
+
+        let mut callee = Func::new(vec![ValType::I64], vec![ValType::I64]);
+        // Build a 3-block callee with 26 pure instructions (fits LINKED_SPEED_MAX_CALLEE = 96).
+        let mut b0_insts = vec![Inst::ConstI64(1)];
+        let mut prev = 0u32;
+        for _ in 0..24 {
+            b0_insts.push(Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: prev,
+                b: 1,
+            });
+            prev = b0_insts.len() as u32;
+        }
+        let cond = Inst::IntCmp {
+            ty: IntTy::I64,
+            op: CmpOp::Eq,
+            a: prev,
+            b: 1,
+        };
+        let cond_v = (b0_insts.len() + 1) as u32;
+        b0_insts.push(cond);
+        let br = callee.br_if(cond_v, 1, &[prev], 2, &[prev]);
+        callee.push_block(0, &[ValType::I64], &b0_insts, br);
+        let r1 = callee.ret(&[0]);
+        callee.push_block(0, &[ValType::I64], &[], r1);
+        let r2 = callee.ret(&[0]);
+        callee.push_block(0, &[ValType::I64], &[], r2);
+
+        let m = Module {
+            funcs: vec![caller, callee],
+            exports: vec![Export {
+                name: "entry".into(),
+                func: 0,
+            }],
+            ..Module::default()
+        };
+        temen_verify::verify_module(&m).expect("input verifies");
+        let out = optimize_linked(&m, LinkOpt::Speed);
+        temen_verify::verify_module(&out).expect("output verifies");
+        let has_call = out.funcs[0].blocks.iter().any(|b| {
+            out.funcs[0]
+                .insts_of(b)
+                .iter()
+                .any(|i| matches!(i, Inst::Call { .. }))
+        });
+        assert!(
+            !has_call,
+            "LinkOpt::Speed must inline a 26-inst multi-block callee even in a small module"
+        );
     }
 }
