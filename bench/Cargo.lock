@@ -1545,6 +1545,9 @@ name = "temen-bench-vs-wasmtime"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "temen-bytecode",
+ "temen-encode",
+ "temen-fs",
  "temen-interp",
  "temen-ir",
  "temen-jit",
