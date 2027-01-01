@@ -103,7 +103,7 @@ if [ ! -e "$C/built" ]; then
   # stays.
   for p in nifler2/nifler2 nimony/nimsem lengc/shoggoth/shoggoth nimony/nimony; do
     n="$(basename "$p")"
-    build "native-$n" nimony c --isMain --nimcache:"$C/native-$n" "src/$p.nim"
+    build "native-$n" env PATH="$N/bin:$PATH" nimony c --isMain --nimcache:"$C/native-$n" "src/$p.nim"
   done
   await_builds
   for n in nifler2 nimsem shoggoth nimony; do
