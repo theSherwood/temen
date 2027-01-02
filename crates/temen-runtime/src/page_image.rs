@@ -1146,10 +1146,10 @@ mod tests {
     use super::*;
     use temen_mem::{host_page_size, Region, RmwOp};
 
-    fn make_mem(initial_log2: u8, reserved_log2: u8, growable: bool) -> Arc<BytecodeMem> {
+    fn make_mem(initial_log2: u8, reserved_log2: u8, sparse_paged: bool) -> Arc<BytecodeMem> {
         let page = host_page_size();
-        let region = if growable {
-            Arc::new(Region::growable(1u64 << initial_log2, page).expect("growable"))
+        let region = if sparse_paged {
+            Arc::new(Region::sparse_paged(1u64 << reserved_log2, page).expect("sparse_paged"))
         } else {
             Arc::new(Region::new(1u64 << reserved_log2, page))
         };

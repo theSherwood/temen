@@ -519,9 +519,20 @@ impl OracleMem {
         self.check_prot_span(sbase, len, false)?;
         let dbase = self.confine_span(dst, len)?;
         self.check_prot_span(dbase, len, true)?;
-        let buf: Vec<u8> = (0..len).map(|k| self.byte(sbase + k)).collect();
-        for (k, b) in buf.into_iter().enumerate() {
-            self.set_byte(dbase + k as u64, b);
+        if dbase == sbase {
+            return Ok(());
+        }
+        // `#2976`: direction-aware overlap-safe copy with zero host heap allocation.
+        if dbase < sbase {
+            for k in 0..len {
+                let b = self.byte(sbase + k);
+                self.set_byte(dbase + k, b);
+            }
+        } else {
+            for k in (0..len).rev() {
+                let b = self.byte(sbase + k);
+                self.set_byte(dbase + k, b);
+            }
         }
         Ok(())
     }
@@ -857,10 +868,11 @@ fn eval_module(
     let mut edge_buf: Vec<Reg> = Vec::new();
     let mut ret_buf: Vec<Reg> = Vec::new();
     let mut tls: i64 = 0;
-    let mut next_setjmp_token: u64 = 1;
+    let mut next_setjmp_token: u64 = temen_ir::SETJMP_INITIAL_TOKEN;
 
     'frames: loop {
         let top = frames.len() - 1;
+        let outer_setjmps: usize = frames[..top].iter().map(|f| f.setjmps.len()).sum();
         let func_idx = frames[top].func as usize;
         let func = funcs.get(func_idx).ok_or(Trap::Malformed)?;
         if starts_cache[func_idx].is_empty() {
@@ -909,7 +921,13 @@ fn eval_module(
                         tls = get_i64(&frame.vals, *val)?;
                     }
                     Inst::SetJmp { buf } => {
-                        eval_setjmp(frame, mem.as_mut(), &mut next_setjmp_token, *buf)?;
+                        eval_setjmp(
+                            frame,
+                            outer_setjmps,
+                            mem.as_mut(),
+                            &mut next_setjmp_token,
+                            *buf,
+                        )?;
                     }
                     Inst::MemoryNotify { addr, .. } => {
                         let a = get_i64(&frame.vals, *addr)? as u64;
@@ -1116,13 +1134,17 @@ fn eval_longjmp(
 #[inline(never)]
 fn eval_setjmp(
     frame: &mut Frame,
+    outer_setjmps: usize,
     mem: Option<&mut OracleMem>,
     next_setjmp_token: &mut u64,
     buf: ValIdx,
 ) -> Result<(), Trap> {
+    if outer_setjmps + frame.setjmps.len() >= temen_ir::MAX_SETJMPS {
+        return Err(Trap::StackOverflow);
+    }
     let buf_addr = get_i64(&frame.vals, buf)? as u64;
     let token = *next_setjmp_token;
-    *next_setjmp_token = token.wrapping_add(1);
+    *next_setjmp_token = token.wrapping_add(1).max(1);
     mem.ok_or(Trap::Malformed)?
         .store(buf_addr, 0, StoreOp::I64, Value::I64(token as i64))?;
     let result_idx = frame.vals.len();

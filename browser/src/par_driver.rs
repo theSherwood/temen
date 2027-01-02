@@ -1958,18 +1958,21 @@ fn child_window(size_log2: u8) -> Option<std::sync::Arc<temen_mem::Region>> {
 /// `-ENOMEM` on host OOM, and full SoftMMU `SharedRegion` aliasing without minting a separate
 /// `WebAssembly.Memory`. Rejects declared windows `>= 4 GiB` (`WASM32_MAX`) cleanly.
 pub(crate) fn root_window(initial: u64) -> Option<std::sync::Arc<temen_mem::Region>> {
+    let reserved = (1u64 << temen_ir::DEFAULT_RESERVED_LOG2).max(initial);
     #[cfg(target_arch = "wasm32")]
     {
         if initial >= temen_mem::wasm_foreign::WASM32_MAX {
             return None;
         }
-        let reserved = (1u64 << temen_ir::DEFAULT_RESERVED_LOG2).max(initial);
         temen_mem::Region::sparse_paged(reserved, temen_mem::host_page_size())
             .map(std::sync::Arc::new)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        temen_mem::Region::growable(initial, temen_mem::host_page_size()).map(std::sync::Arc::new)
+        Some(std::sync::Arc::new(temen_mem::Region::new(
+            reserved,
+            temen_mem::host_page_size(),
+        )))
     }
 }
 

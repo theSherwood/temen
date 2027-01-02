@@ -63,6 +63,15 @@ pub const CAP_IMPORT_TYPE_ID: u32 = u32::MAX - 2;
 /// past what any interface needs (a syscall takes seven words).
 pub const CAP_MAX_ARITY: usize = 16;
 
+/// Maximum live `setjmp` checkpoints per Context activation stack across every engine
+/// (`OpOracle`, `Engine::Bytecode`, `Engine::Cranelift`) and snapshot thaw (`#2938`,
+/// `INVARIANTS.md` #9 / #15). Exceeding this cap traps `Trap::StackOverflow`.
+pub const MAX_SETJMPS: usize = 1024;
+
+/// Initial per-Context `setjmp` token counter shared across every engine so post-run memory is
+/// deterministic and zero cross-domain counter state leaks into guest memory (`#3042`).
+pub const SETJMP_INITIAL_TOKEN: u64 = 0x5E71_0001;
+
 /// Reserved pseudo-`type_id` for **`import.attach`** (IMPORTS.md phase 2): rebinding a
 /// [`ImportMode::Rebindable`] import slot to a capability the domain already holds. Dispatched like
 /// [`CAP_IMPORT_TYPE_ID`] — the `op` carries the import index, the single argument the handle value

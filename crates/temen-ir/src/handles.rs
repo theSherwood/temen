@@ -175,15 +175,66 @@ impl<T> Table<T> {
     }
 
     /// Pin `entry` live at `slot`, under the counter the slot already has: a thaw re-filing an entry
-    /// a freeze recorded there, so the handle the guest holds resolves as before the cut. Grows the
-    /// table to reach `slot`. Panics past [`SLOTS`] (a codec bug, not guest-reachable).
-    pub fn pin(&mut self, slot: usize, entry: T) {
-        self.slot_mut(slot).entry = Some(entry);
+    /// a freeze recorded there, so the handle the guest holds resolves as before the cut.
+    ///
+    /// Fails closed (`Err(entry)`) if `slot >= SLOTS`, if the slot's masked generation is `0`
+    /// (generation 0 is never issued — handle `0` reads as "none", `#2919`), or if `slot` already
+    /// holds a live entry.
+    pub fn pin(&mut self, slot: usize, entry: T) -> Result<(), T> {
+        if slot >= SLOTS {
+            return Err(entry);
+        }
+        let s = self.slot_mut(slot);
+        if s.generation & GEN_MASK == 0 || s.entry.is_some() {
+            return Err(entry);
+        }
+        s.entry = Some(entry);
+        Ok(())
     }
 
-    /// `slot` itself, the table grown to reach it. Panics past [`SLOTS`].
-    pub fn slot_mut(&mut self, slot: usize) -> &mut Slot<T> {
-        assert!(slot < SLOTS, "handle slot {slot} past the table");
+    /// Pin `entry` live at `slot` with at least `gen` as its generation counter, returning the
+    /// packed handle. Fails closed (`Err(entry)`) if `slot >= SLOTS`, `gen & GEN_MASK == 0`, or
+    /// `slot` already holds a live entry (`#2919`).
+    pub fn pin_with_gen(&mut self, slot: usize, gen: u32, entry: T) -> Result<i32, T> {
+        if slot >= SLOTS || gen & GEN_MASK == 0 {
+            return Err(entry);
+        }
+        let s = self.slot_mut(slot);
+        if s.entry.is_some() {
+            return Err(entry);
+        }
+        let next_gen = s.generation.max(gen);
+        if next_gen & GEN_MASK == 0 {
+            return Err(entry);
+        }
+        s.generation = next_gen;
+        s.entry = Some(entry);
+        Ok(pack(slot as u32, s.generation))
+    }
+
+    /// Mark an empty `slot` as spent at `gen` (advancing its generation past `gen`, never landing
+    /// on masked generation `0`), so post-thaw calls on the old handle classify as [`Named::Spent`].
+    /// Returns `false` if `slot >= SLOTS`, `gen & GEN_MASK == 0`, or `slot` currently holds a live
+    /// entry.
+    pub fn mark_spent(&mut self, slot: usize, gen: u32) -> bool {
+        if slot >= SLOTS || gen & GEN_MASK == 0 {
+            return false;
+        }
+        let s = self.slot_mut(slot);
+        if s.entry.is_some() {
+            return false;
+        }
+        let mut next = s.generation.max(gen.wrapping_add(1));
+        if next & GEN_MASK == 0 {
+            next = next.wrapping_add(1);
+        }
+        s.generation = next;
+        true
+    }
+
+    /// `slot` itself, the table grown to reach it. Callers validate `slot < SLOTS`.
+    fn slot_mut(&mut self, slot: usize) -> &mut Slot<T> {
+        debug_assert!(slot < SLOTS, "handle slot {slot} past the table");
         if self.slots.len() <= slot {
             self.slots.resize_with(slot + 1, Slot::default);
         }
@@ -310,12 +361,36 @@ mod tests {
         assert_eq!(gens, vec![1, 1, 1]);
         // The thaw: counters back, the live entry pinned at its slot.
         let mut thawed = Table::from_generations(&gens);
-        thawed.pin(0, 'a');
+        assert_eq!(thawed.pin(0, 'a'), Ok(()));
         assert_eq!(thawed.name(a), Named::Live(0));
         assert_eq!(thawed.name(b), Named::Spent);
         assert_eq!(thawed.name(c), Named::Spent);
         // The next issue gives the handle the uninterrupted run would have.
         assert_eq!(thawed.issue('d'), t.issue('d'));
+    }
+
+    #[test]
+    fn pin_rejects_gen_zero_oob_and_live_overwrite_2919() {
+        let mut t: Table<char> = Table::new();
+        // Fresh slot has generation 0: pin must fail closed and never create a gen-0 live entry.
+        assert_eq!(t.pin(0, 'a'), Err('a'));
+        assert_eq!(t.name(0), Named::Forged);
+        assert_eq!(t.pin_with_gen(0, 0, 'a'), Err('a'));
+        assert_eq!(t.pin_with_gen(0, GEN_MASK + 1, 'a'), Err('a'));
+        // Out-of-bounds slot fails closed instead of panicking.
+        assert_eq!(t.pin(SLOTS, 'a'), Err('a'));
+        assert_eq!(t.pin_with_gen(SLOTS, 1, 'a'), Err('a'));
+        // Valid pin_with_gen succeeds and prevents silent overwrite.
+        let h = t.pin_with_gen(2, 3, 'x').unwrap();
+        assert_eq!(h, pack(2, 3));
+        assert_eq!(t.name(h), Named::Live(2));
+        assert_eq!(t.pin(2, 'y'), Err('y'));
+        assert_eq!(t.pin_with_gen(2, 4, 'y'), Err('y'));
+        assert_eq!(t.get(2), Some(&'x'));
+        // mark_spent refuses live slots and marks empty slots spent without landing on gen 0.
+        assert!(!t.mark_spent(2, 3));
+        assert!(t.mark_spent(5, GEN_MASK));
+        assert_eq!(t.name(pack(5, GEN_MASK)), Named::Spent);
     }
 
     #[test]

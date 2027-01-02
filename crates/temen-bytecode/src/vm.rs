@@ -400,15 +400,42 @@ impl<'a> MemView<'a> {
 
     #[inline]
     fn copy_within_raw(&self, region: &Region, d: u64, s: u64, n: u64) -> Result<(), MemErr> {
+        if n == 0 || d == s {
+            return Ok(());
+        }
         if self.backed_pages.is_none() && self.backed_flat.is_empty() {
             region.copy_within(d, s, n);
             return Ok(());
         }
-        // Snapshot source first so overlapping aliases across two mappings of the same
-        // `SharedRegion` preserve exact `memmove` semantics.
-        let mut tmp = vec![0u8; n as usize];
-        self.read_bytes_raw(region, s, &mut tmp)?;
-        self.write_bytes_raw(region, d, &tmp)
+        // `#2976`: bound host memory to a fixed 4 KiB stack buffer rather than allocating `n`
+        // bytes per guest `mem.copy`. Small copies (<= 4 KiB) snapshot the entire source first
+        // before writing; larger copies walk forward when `d < s` and backward when `d > s`,
+        // matching `krt_mem_copy`'s `memmove` direction.
+        let mut buf = [0u8; 4096];
+        if n <= buf.len() as u64 {
+            let k = n as usize;
+            self.read_bytes_raw(region, s, &mut buf[..k])?;
+            return self.write_bytes_raw(region, d, &buf[..k]);
+        }
+        if d < s {
+            let mut off = 0u64;
+            while off < n {
+                let k = ((n - off) as usize).min(buf.len());
+                self.read_bytes_raw(region, s + off, &mut buf[..k])?;
+                self.write_bytes_raw(region, d + off, &buf[..k])?;
+                off += k as u64;
+            }
+        } else {
+            let mut rem = n;
+            while rem > 0 {
+                let k = (rem as usize).min(buf.len());
+                let off = rem - k as u64;
+                self.read_bytes_raw(region, s + off, &mut buf[..k])?;
+                self.write_bytes_raw(region, d + off, &buf[..k])?;
+                rem = off;
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1349,7 +1376,7 @@ impl ExecState {
             entry_pending_safepoint: true,
             pending: None,
             setjmps: Vec::new(),
-            next_setjmp_token: 0x5E71_0001,
+            next_setjmp_token: temen_ir::SETJMP_INITIAL_TOKEN,
             scratch_moves: Vec::new(),
             upcall_frames: Vec::new(),
             tierup: None,
@@ -1797,7 +1824,7 @@ impl ExecState {
         s.entry_pending_safepoint = false;
         s.pending = None;
         s.setjmps.clear();
-        s.next_setjmp_token = 0x5E71_0001;
+        s.next_setjmp_token = temen_ir::SETJMP_INITIAL_TOKEN;
         s.scratch_moves.clear();
         s.upcall_frames.clear();
         s.tierup = None;
@@ -4366,6 +4393,9 @@ fn step_cold_op(
 
         // ---- Intra-Context setjmp/longjmp ----
         BcOp::SetJmp { dst, buf } => {
+            if state.setjmps.len() >= MAX_SETJMPS {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::StackOverflow)));
+            }
             let (region, eff) = mem_try!(mem.check_write(r!(buf).u64(), 0, 8));
             let token = state.next_setjmp_token;
             state.next_setjmp_token = state.next_setjmp_token.wrapping_add(1).max(1);

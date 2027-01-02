@@ -42,8 +42,8 @@ pub const MAX_FRAME_DEPTH: usize = 4096;
 /// Maximum non-zero register values accepted in one [`FrameSnap`] or [`SetJmpSnap`] (DoS guard).
 pub const MAX_FRAME_VALUES: usize = 65_536;
 
-/// Maximum `setjmp` checkpoints accepted in one [`ContextFramesSnap`] (DoS guard).
-pub const MAX_SETJMPS: usize = 1024;
+/// Maximum `setjmp` checkpoints accepted in one [`ContextFramesSnap`] (DoS guard, `#2938`).
+pub use temen_ir::MAX_SETJMPS;
 
 /// Maximum host-captured contexts accepted in `TAG_FRAMES` (DoS guard).
 pub const MAX_CONTEXT_FRAMES: usize = 4096;

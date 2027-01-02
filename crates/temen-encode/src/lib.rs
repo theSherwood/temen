@@ -3324,8 +3324,8 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
     for _ in 0..nimports {
         let name = read_sym_str(&mut c)?;
         let shape = match c.byte()? {
-            0 => temen_ir::ImportShape::Func(c.uleb()? as u32),
-            1 => temen_ir::ImportShape::Interface(c.uleb()? as u32),
+            0 => temen_ir::ImportShape::Func(c.idx()?),
+            1 => temen_ir::ImportShape::Interface(c.idx()?),
             b => return Err(DecodeError::BadImportShape(b)),
         };
         // v4: the binding mode byte (0 = required, 1 = rebindable); anything else fails closed.
@@ -3341,7 +3341,7 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
     let mut exports = Vec::new();
     for _ in 0..nexports {
         let name = read_sym_str(&mut c)?;
-        let func = c.uleb()? as FuncIdx;
+        let func: FuncIdx = c.idx()?;
         exports.push(Export { name, func });
     }
     // Object-only data-export section (v9; v20 interned SymId), mirroring the encoder.
@@ -3369,7 +3369,7 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
                 let mut elems = Vec::new();
                 for _ in 0..nelems {
                     let name = read_sym_str(&mut c)?;
-                    let ty = c.uleb()? as u32;
+                    let ty = c.idx()?;
                     elems.push(temen_ir::IfaceOp { name, ty });
                 }
                 temen_ir::TypeEntry::Interface(elems)
@@ -3382,11 +3382,11 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
     let mut impl_exports = Vec::new();
     for _ in 0..nimpl {
         let name = read_sym_str(&mut c)?;
-        let interface = c.uleb()? as u32;
+        let interface = c.idx()?;
         let nops = c.count()?;
         let mut ops = Vec::new();
         for _ in 0..nops {
-            ops.push(c.uleb()? as FuncIdx);
+            ops.push(c.idx()?);
         }
         let threaded = match c.uleb()? {
             0 => false,
@@ -3677,9 +3677,13 @@ fn decode_debug_info(c: &mut Cursor) -> Result<DebugInfo, DecodeError> {
         };
     }
     // The library files (#2341), present only when there are any (see `encode_debug_info`).
+    // Reject a zero-count tail (`#2923`) so empty `lib_files` has one canonical encoding (omitted).
     let mut lib_files = Vec::new();
     if !c.at_end() {
         let n = c.count()?;
+        if n == 0 {
+            return Err(DecodeError::TrailingBytes);
+        }
         for _ in 0..n {
             lib_files.push(c.idx()?);
         }
@@ -6134,5 +6138,95 @@ mod body_length_tests {
         let mut bad_tbl = wire.clone();
         bad_tbl[18] = bad_tbl[18].wrapping_add(1);
         assert_eq!(scan_unit(&bad_tbl).err(), Some(DecodeError::BadSymTable));
+    }
+
+    #[test]
+    fn reject_overflowing_module_indices_and_empty_lib_files_2923() {
+        // Construct a minimal module with import (Func & Interface), export, interface type,
+        // impl_export, and empty lib_files debug tail, then mutate each u32 index to > u32::MAX.
+        let mut f = Func::new(vec![], vec![]);
+        let t = f.ret(&[]);
+        f.push_block(0, &[], &[], t);
+        let mut m = module(vec![f]);
+        m.types.push(temen_ir::TypeEntry::Func(temen_ir::FuncType {
+            params: vec![],
+            results: vec![],
+        }));
+        m.types
+            .push(temen_ir::TypeEntry::Interface(vec![temen_ir::IfaceOp {
+                name: String::from("op0"),
+                ty: 0,
+            }]));
+        m.imports.push(Import {
+            name: String::from("imp_fn"),
+            shape: temen_ir::ImportShape::Func(0),
+            mode: temen_ir::ImportMode::Required,
+        });
+        m.imports.push(Import {
+            name: String::from("imp_if"),
+            shape: temen_ir::ImportShape::Interface(1),
+            mode: temen_ir::ImportMode::Required,
+        });
+        m.exports.push(Export {
+            name: String::from("exp0"),
+            func: 0,
+        });
+        m.impl_exports.push(temen_ir::ImplExport {
+            name: String::from("impl0"),
+            interface: 1,
+            ops: vec![0],
+            threaded: false,
+        });
+        let base_wire = encode_module(&m);
+        assert_eq!(decode_module(&base_wire).unwrap(), m);
+
+        // Helper: encode a u64 > u32::MAX (0x1_0000_0000) in ULEB128 = [0x80, 0x80, 0x80, 0x80, 0x10].
+        let big_uleb = [0x80u8, 0x80, 0x80, 0x80, 0x10];
+        // Locate each single-byte index in the encoded sections by matching its surrounding bytes
+        // and splicing in `big_uleb`:
+        // 1. ImportShape::Func(0) -> [0, 0, 0] (tag 0, idx 0, mode 0)
+        // 2. ImportShape::Interface(1) -> [1, 1, 0] (tag 1, idx 1, mode 0)
+        // 3. Export func 0 -> follows nexports=1, sym_id, func=0
+        // 4. IfaceOp ty 0 -> follows TypeEntry::Interface tag 1, nelems=1, sym_id, ty=0
+        // 5. ImplExport interface 1 & ops[0]=0 -> follows nimpl=1, sym_id, iface=1, nops=1, op=0, threaded=0
+        let mut hit_count = 0usize;
+        for pos in 20..base_wire.len() {
+            if base_wire[pos] <= 1 {
+                let mut mutated = Vec::with_capacity(base_wire.len() + 4);
+                mutated.extend_from_slice(&base_wire[..pos]);
+                mutated.extend_from_slice(&big_uleb);
+                mutated.extend_from_slice(&base_wire[pos + 1..]);
+                if decode_module(&mutated) == Err(DecodeError::IntTooLarge) {
+                    hit_count += 1;
+                }
+            }
+        }
+        assert!(
+            hit_count >= 6,
+            "expected at least 6 IntTooLarge module-index positions, got {hit_count}"
+        );
+
+        // Zero-count `lib_files` tail in debug info must fail closed (`TrailingBytes`).
+        let mut m_dbg = module(vec![{
+            let mut f = Func::new(vec![], vec![]);
+            let t = f.ret(&[]);
+            f.push_block(0, &[], &[], t);
+            f
+        }]);
+        m_dbg.debug_info = Some(DebugInfo {
+            files: vec![String::from("a.c")],
+            locs: vec![],
+            types: vec![],
+            vars: vec![],
+            blobs: vec![],
+            func_names: vec![],
+            tls_root: None,
+            lib_files: vec![],
+        });
+        let mut wire_dbg = encode_module(&m_dbg);
+        assert_eq!(decode_module(&wire_dbg).unwrap(), m_dbg);
+        // Append non-canonical `lib_files` count = 0.
+        wire_dbg.push(0);
+        assert_eq!(decode_module(&wire_dbg), Err(DecodeError::TrailingBytes));
     }
 }

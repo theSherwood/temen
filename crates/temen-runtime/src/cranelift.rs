@@ -204,18 +204,24 @@ impl Drop for FiberCtxGuard {
     }
 }
 
-struct CarrierGuard;
+struct CarrierGuard {
+    prev_carrier: Option<CarrierFrame>,
+    prev_fast: (CarrierId, ContextId, ContextKind),
+    prev_serve_park: Option<PendingServePark>,
+    prev_fast_cap: Option<CapResult>,
+}
 
 impl Drop for CarrierGuard {
     fn drop(&mut self) {
+        let prev_carrier = self.prev_carrier.take();
+        let prev_serve_park = self.prev_serve_park.take();
+        let prev_fast_cap = self.prev_fast_cap.take();
         CARRIER.with(|c| {
-            if let Some(ref mut f) = *c.borrow_mut() {
-                f.ctx_stack.clear();
-                f.lane_budget = None;
-                f.lane = None;
-            }
+            *c.borrow_mut() = prev_carrier;
         });
-        CURRENT_CTX_FAST.with(|fast| fast.set((CarrierId(0), ContextId(0), ContextKind::Root)));
+        CURRENT_CTX_FAST.with(|fast| fast.set(self.prev_fast));
+        PENDING_SERVE_PARK.with(|p| *p.borrow_mut() = prev_serve_park);
+        PENDING_FAST_CAP_RESULT.with(|p| *p.borrow_mut() = prev_fast_cap);
         crate::powerbox::clear_host_msg_cache();
     }
 }
@@ -227,25 +233,31 @@ fn install_carrier(
     lane_budget: Option<(Arc<temen_kernel::BudgetTree>, temen_kernel::BudgetId)>,
     lane: Option<LaneGuard>,
 ) -> CarrierGuard {
-    CARRIER.with(|c| {
-        let mut slot = c.borrow_mut();
-        if let Some(ref mut f) = *slot {
-            f.carrier_id = carrier_id;
-            f.ctx_stack.clear();
-            f.ctx_stack.push((ctx, kind));
-            f.lane_budget = lane_budget;
-            f.lane = lane;
-        } else {
-            *slot = Some(CarrierFrame {
-                carrier_id,
-                ctx_stack: vec![(ctx, kind)],
-                lane_budget,
-                lane,
-            });
-        }
+    // `#3130`: save any enclosing Carrier frame on this OS thread (e.g. a synchronous host
+    // procedure starting a nested Cranelift run) and restore it on `Drop` so the outer run
+    // never loses its `ctx_stack`, `LaneGuard`, or pending cap/serve state.
+    let prev_carrier = CARRIER.with(|c| {
+        c.borrow_mut().replace(CarrierFrame {
+            carrier_id,
+            ctx_stack: vec![(ctx, kind)],
+            lane_budget,
+            lane,
+        })
     });
-    CURRENT_CTX_FAST.with(|fast| fast.set((carrier_id, ctx, kind)));
-    CarrierGuard
+    let prev_fast = CURRENT_CTX_FAST.with(|fast| {
+        let old = fast.get();
+        fast.set((carrier_id, ctx, kind));
+        old
+    });
+    let prev_serve_park = PENDING_SERVE_PARK.with(|p| p.borrow_mut().take());
+    let prev_fast_cap = PENDING_FAST_CAP_RESULT.with(|p| p.borrow_mut().take());
+    crate::powerbox::clear_host_msg_cache();
+    CarrierGuard {
+        prev_carrier,
+        prev_fast,
+        prev_serve_park,
+        prev_fast_cap,
+    }
 }
 
 fn release_carrier_lane() {

@@ -153,7 +153,7 @@ pub struct Job {
 /// All host backends (`scripted_exec`, `host_exec`, `domain_exec`) route their non-`run` ops
 /// through this, so read/status/close semantics are backend-identical by construction.
 pub struct JobTable {
-    jobs: Vec<Option<Job>>,
+    jobs: temen_ir::handles::Table<Job>,
     /// `#2306` — the jobs the guest holds, a [`TABLE_ENTRY`] each, charged with their output to
     /// the domain the capability was granted to.
     slots: HostCharge,
@@ -163,7 +163,7 @@ impl JobTable {
     /// An empty table whose jobs and outputs are charged to `payer` (or untracked if `None`).
     pub fn new(payer: Option<CapPool>) -> JobTable {
         JobTable {
-            jobs: Vec::new(),
+            jobs: temen_ir::handles::Table::new(),
             slots: HostCharge::new(payer),
         }
     }
@@ -196,31 +196,33 @@ impl JobTable {
         }
     }
 
-    /// Install a completed job, returning its handle: `-ENOMEM`, the job dropped, when the payer
-    /// has no room for another.
+    /// Install a completed job, returning its generational handle: `-ENOMEM`, the job dropped,
+    /// when the payer has no room for another or the handle table is full (`#2906`).
     pub fn push(&mut self, job: Job) -> i64 {
-        if !self.slots.resize(self.slots.bytes() + TABLE_ENTRY) {
+        let prev = self.slots.bytes();
+        if !self.slots.resize(prev + TABLE_ENTRY) {
             return ENOMEM;
         }
-        match self.jobs.iter().position(Option::is_none) {
-            Some(i) => {
-                self.jobs[i] = Some(job);
-                i as i64
-            }
-            None => {
-                self.jobs.push(Some(job));
-                (self.jobs.len() - 1) as i64
+        match self.jobs.issue(job) {
+            Ok(h) => i64::from(h),
+            Err(_) => {
+                self.slots.resize(prev);
+                ENOMEM
             }
         }
     }
 
     /// Dispatch a non-`run` op (`read_out`/`read_err`/`status`/`close`) against `region`.
     pub fn handle(&mut self, op: u32, args: &[i64], region: &dyn SharedBacking) -> i64 {
-        let job_idx = match args.first() {
-            Some(&j) if j >= 0 && (j as usize) < self.jobs.len() => j as usize,
-            _ => return EBADF,
+        let handle = match args.first().and_then(|&j| i32::try_from(j).ok()) {
+            Some(h) => h,
+            None => return EBADF,
         };
-        let Some(job) = self.jobs[job_idx].as_mut() else {
+        let slot = match self.jobs.name(handle) {
+            temen_ir::handles::Named::Live(slot) => slot,
+            temen_ir::handles::Named::Spent | temen_ir::handles::Named::Forged => return EBADF,
+        };
+        let Some(job) = self.jobs.get_mut(slot) else {
             return EBADF;
         };
         match op {
@@ -254,7 +256,7 @@ impl JobTable {
             }
             EXEC_STATUS => job.exit,
             EXEC_CLOSE => {
-                self.jobs[job_idx] = None;
+                self.jobs.retire(slot);
                 self.slots.resize(self.slots.bytes() - TABLE_ENTRY);
                 0
             }
@@ -492,6 +494,47 @@ mod tests {
         assert_eq!(call(&h, EXEC_STATUS, &[job]), 7);
         assert_eq!(call(&h, EXEC_CLOSE, &[job]), 0);
         assert_eq!(call(&h, EXEC_STATUS, &[job]), EBADF);
+    }
+
+    #[test]
+    fn job_handles_are_generational_2906() {
+        let reg = VecRegion::new(32);
+        let table = Arc::new(vec![
+            ScriptedEntry {
+                argv_prefix: vec!["one".into()],
+                stdout: b"first".to_vec(),
+                stderr: Vec::new(),
+                exit: 11,
+            },
+            ScriptedEntry {
+                argv_prefix: vec!["two".into()],
+                stdout: b"second".to_vec(),
+                stderr: Vec::new(),
+                exit: 22,
+            },
+        ]);
+        let h = scripted_exec_cap_handler(table, reg.clone());
+
+        reg.write(0, b"one");
+        let j1 = call(&h, EXEC_RUN, &[0, 3, 0]);
+        assert!(j1 > 0);
+        assert_eq!(call(&h, EXEC_STATUS, &[j1]), 11);
+        assert_eq!(call(&h, EXEC_CLOSE, &[j1]), 0);
+
+        // Reuse the freed slot with a second job: handle must differ and j1 must stay EBADF.
+        reg.write(0, b"two");
+        let j2 = call(&h, EXEC_RUN, &[0, 3, 0]);
+        assert!(j2 > 0);
+        assert_ne!(j1, j2, "reused slot must carry a fresh generation");
+        assert_eq!(call(&h, EXEC_STATUS, &[j1]), EBADF);
+        assert_eq!(call(&h, EXEC_READ_OUT, &[j1, 0, 8]), EBADF);
+        // Double-closing j1 must NOT close j2.
+        assert_eq!(call(&h, EXEC_CLOSE, &[j1]), EBADF);
+        assert_eq!(call(&h, EXEC_STATUS, &[j2]), 22);
+        assert_eq!(call(&h, EXEC_READ_OUT, &[j2, 0, 8]), 6);
+        assert_eq!(reg.read(0, 6), b"second");
+        assert_eq!(call(&h, EXEC_CLOSE, &[j2]), 0);
+        assert_eq!(call(&h, EXEC_STATUS, &[j2]), EBADF);
     }
 
     #[test]
