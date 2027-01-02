@@ -448,7 +448,7 @@ block 0 () {{
 
     let mut cfg = RunConfig {
         external_region: Some(flat_region(1 << 16)),
-        jit_wasm_emitter: Some(Arc::new(move |_m, _ref_slots| {
+        jit_wasm_emitter: Some(Arc::new(move |_m, _ref_slots, _geom| {
             emit_count_cb.fetch_add(1, Ordering::AcqRel);
             Some(Arc::clone(&fake_wasm_cb))
         })),

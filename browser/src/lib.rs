@@ -7876,22 +7876,34 @@ fn coop_hotness() -> temen_runtime::Hotness {
     *COOP_HOTNESS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Build a `temen-runtime::JitWasmEmitter` for a `vm_jit_*`-importing guest (#835/#846): emits a
-/// validated unit whole-module in Model B2 shape against `(shared, win_log2, table_log2)`.
+/// Build a `temen-runtime::JitWasmEmitter` for a `vm_jit_*`-importing guest (#835/#846/#1296):
+/// emits a validated unit whole-module in Model B2 shape against the invoking domain's
+/// `(win_log2, table_log2)` (falling back to the root defaults when `None`).
 fn runtime_unit_emitter(
     shared: bool,
     win_log2: u8,
     table_log2: u8,
 ) -> temen_runtime::JitWasmEmitter {
-    std::sync::Arc::new(move |m0: &temen_ir::Module, ref_slots: Option<&[u32]>| {
-        let mut m = m0.clone();
-        if let Some(mc) = m.memory.as_mut() {
-            mc.size_log2 = mc.size_log2.max(win_log2);
-        }
-        temen_wasm_jit::compile_module_b2_with_ref_slots(&m, shared, table_log2 as u32, ref_slots)
+    std::sync::Arc::new(
+        move |m0: &temen_ir::Module,
+              ref_slots: Option<&[u32]>,
+              geom: temen_runtime::JitEmitGeometry| {
+            let eff_win = geom.win_log2.unwrap_or(win_log2);
+            let eff_table = geom.table_log2.filter(|&l| l > 0).unwrap_or(table_log2);
+            let mut m = m0.clone();
+            if let Some(mc) = m.memory.as_mut() {
+                mc.size_log2 = mc.size_log2.max(eff_win);
+            }
+            temen_wasm_jit::compile_module_b2_with_ref_slots(
+                &m,
+                shared,
+                eff_table as u32,
+                ref_slots,
+            )
             .ok()
             .map(std::sync::Arc::from)
-    })
+        },
+    )
 }
 
 /// #1822 — decode an emitted wasm `env.trap(code)` into `temen_kernel::Trap`.
@@ -10852,19 +10864,31 @@ block 0 (vf: i32, vx: i64) {
         temen_verify::verify_module(&unit).expect("verify unit");
         let emit_10 = runtime_unit_emitter(false, 16, 10);
         let emit_12 = runtime_unit_emitter(false, 16, 12);
-        let wasm_10 = emit_10(&unit, None).expect("emit table_log2=10");
-        let wasm_12 = emit_12(&unit, None).expect("emit table_log2=12");
+        let root_geom = temen_runtime::JitEmitGeometry::default();
+        let wasm_10 = emit_10(&unit, None, root_geom).expect("emit table_log2=10");
+        let wasm_12 = emit_12(&unit, None, root_geom).expect("emit table_log2=12");
         assert_ne!(
             wasm_10.as_ref(),
             wasm_12.as_ref(),
             "different table_log2 must emit different table masks/imports"
         );
         // Re-emitting with emit_10 after emit_12 must stay byte-identical (no global contamination).
-        let wasm_10_again = emit_10(&unit, None).expect("re-emit table_log2=10");
+        let wasm_10_again = emit_10(&unit, None, root_geom).expect("re-emit table_log2=10");
         assert_eq!(
             wasm_10.as_ref(),
             wasm_10_again.as_ref(),
             "earlier run's emitter must not be contaminated by a later run's table_log2"
+        );
+        // `#1296`: passing a child domain's own `(win_log2, table_log2)` overrides the root's.
+        let child_geom = temen_runtime::JitEmitGeometry {
+            win_log2: Some(16),
+            table_log2: Some(12),
+        };
+        let wasm_child = emit_10(&unit, None, child_geom).expect("emit child table_log2=12");
+        assert_eq!(
+            wasm_child.as_ref(),
+            wasm_12.as_ref(),
+            "child JitEmitGeometry must override root emitter geometry"
         );
     }
 

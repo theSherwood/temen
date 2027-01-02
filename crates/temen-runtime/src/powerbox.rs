@@ -306,6 +306,8 @@ pub enum CodeCap {
         /// `true` when minted by `ModuleLoader.from_bytes` so freeze carries verified IR bytes for
         /// thaw under a host-granted `ModuleLoader` (`#1682`).
         loader_minted: bool,
+        /// RAII budget/VA/map charge for guest-compiled Cranelift code arenas (`#3006`).
+        _code_lease: Option<Arc<crate::region::BudgetRefund>>,
     },
     /// Compiled unit bound to a domain-local `Jit` table (`world.jit.tables[table_idx]`).
     JitUnit { table_idx: u32, unit_idx: u32 },
@@ -347,6 +349,10 @@ pub struct HostMsgBinding {
 #[derive(Clone)]
 pub enum CapKind {
     Instantiator,
+    /// Detached child's own exit authority (`cap_id::EXIT`, `#2755`): ends the calling domain and
+    /// all of its threads cleanly with `ContextExit::Exited(code)` so parent `join` receives
+    /// `(0, code)` without requiring the parent's own `exit` grant.
+    DomainExit,
     ModuleLoader,
     Code(CodeCap),
     Budget(BudgetRef),
@@ -764,7 +770,6 @@ pub struct Runtime {
     pub(crate) coop_inbox: Mutex<VecDeque<CoopSpawn>>,
     coop_doorbell: Arc<(Mutex<(u64, u32)>, Condvar)>,
     wait_checks: Mutex<HashMap<WaitKey, WaitCheck>>,
-    last_fault_addr: Mutex<Option<u64>>,
     notes: Mutex<Vec<String>>,
     child_window: std::sync::OnceLock<crate::ChildWindowFactory>,
     child_window_contexts: AtomicU32,
@@ -1080,7 +1085,6 @@ impl Runtime {
             coop_inbox: Mutex::new(VecDeque::new()),
             coop_doorbell,
             wait_checks: Mutex::new(HashMap::new()),
-            last_fault_addr: Mutex::new(None),
             notes: Mutex::new(Vec::new()),
             child_window: std::sync::OnceLock::new(),
             child_window_contexts: AtomicU32::new(1),
@@ -1506,20 +1510,6 @@ impl Runtime {
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .and_then(Weak::upgrade)
-    }
-
-    pub(crate) fn record_last_fault_addr(&self, addr: u64) {
-        *self
-            .last_fault_addr
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(addr);
-    }
-
-    pub(crate) fn take_last_fault_addr(&self) -> Option<u64> {
-        self.last_fault_addr
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
     }
 
     pub(crate) fn has_in_flight_offloads(&self) -> bool {
@@ -3019,6 +3009,7 @@ fn materialize_grant_single(
                 engine: engine.clone(),
                 durable_attested: true,
                 loader_minted: false,
+                _code_lease: None,
             }),
             trust,
         }),
@@ -3029,6 +3020,7 @@ fn materialize_grant_single(
                 engine: engine.clone(),
                 durable_attested: false,
                 loader_minted: false,
+                _code_lease: None,
             }),
             trust,
         }),
@@ -6059,8 +6051,25 @@ fn dispatch_powerbox_entry(
     mem: Option<&dyn GuestMem>,
 ) -> SlowDispatchOutcome {
     match cap_kind {
-        CapKind::Instantiator => {
-            SlowDispatchOutcome::Result(CapResult::Kernel(dispatch_instantiator(world, op, args)))
+        CapKind::Instantiator => SlowDispatchOutcome::Result(CapResult::Kernel(
+            dispatch_instantiator(world, op, args, fuel),
+        )),
+        CapKind::DomainExit => {
+            if op != 0 {
+                return SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
+            }
+            let Some(&raw_code) = args.first() else {
+                return SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::Malformed,
+                )));
+            };
+            let code = raw_code as i32;
+            // `#2755`: end this child domain (and all of its threads) cleanly with
+            // `ContextExit::Exited(code)` so parent `join` observes `(0, code)`.
+            world.finish_domain(ContextExit::Exited(code));
+            SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::Exit(code))))
         }
         CapKind::ModuleLoader => {
             SlowDispatchOutcome::Result(CapResult::Kernel(dispatch_module_loader(world, op, args)))
@@ -6791,6 +6800,27 @@ fn jit_compile_bytes(
             return Err(e);
         }
     };
+    let code_lease = {
+        let arena_bytes = code.code_arena_bytes();
+        if arena_bytes > 0 {
+            match crate::region::BudgetRefund::try_charge(
+                &world.budgets,
+                world.domain.budget,
+                &world.runtime.host_caps,
+                arena_bytes,
+            ) {
+                Ok(lease) => Some(Arc::new(lease)),
+                Err(e) => {
+                    if let Some(ref slots) = ref_slots {
+                        jit.cancel_ref_slots(slots);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        }
+    };
     if let Some(ref image) = data {
         let ok = mem_arc
             .as_deref()
@@ -6803,6 +6833,10 @@ fn jit_compile_bytes(
         }
     }
     jit.tables[table_idx].units_left -= 1;
+    let geom = crate::JitEmitGeometry {
+        win_log2: mem_log2,
+        table_log2: (jit.table_log2 > 0).then_some(jit.table_log2),
+    };
     let unit = Arc::new(RuntimeJitUnit::new(
         unit_id,
         unit_ir,
@@ -6810,8 +6844,13 @@ fn jit_compile_bytes(
         &module,
         code,
         world.runtime.jit_wasm_emitter(),
+        geom,
     ));
-    Ok(jit.commit_unit(table_idx, unit))
+    let unit_idx = jit.commit_unit(table_idx, unit);
+    if let Some(lease) = code_lease {
+        jit.record_code_lease(unit_id, lease);
+    }
+    Ok(unit_idx)
 }
 
 fn jit_compile_impl(
@@ -7712,6 +7751,22 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
     let Ok(compiled) = eng.compile_same_for_runtime(&module, &world.runtime) else {
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
+    let code_lease = {
+        let arena_bytes = compiled.code_arena_bytes();
+        if arena_bytes > 0 {
+            match crate::region::BudgetRefund::try_charge(
+                &world.budgets,
+                world.domain.budget,
+                &world.runtime.host_caps,
+                arena_bytes,
+            ) {
+                Ok(lease) => Some(Arc::new(lease)),
+                Err(e) => return CapOutcome::Ready(vec![e]),
+            }
+        } else {
+            None
+        }
+    };
     let mut pb = world.powerbox.lock_mut();
     let entry = CapEntry {
         type_id: cap_id::CODE,
@@ -7720,6 +7775,7 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
             engine: compiled,
             durable_attested: true,
             loader_minted: true,
+            _code_lease: code_lease,
         }),
         trust: TrustLabel::Untrusted,
     };
@@ -7815,32 +7871,33 @@ fn parse_spawn_grants(
                 Err(_) => return Err(CapOutcome::Trap(Trap::CapFault)),
             }
         } else {
-            let pb = world.powerbox.lock_read();
-            match pb.caps.name(g_handle) {
-                Named::Forged => return Err(CapOutcome::Trap(Trap::CapFault)),
-                Named::Spent => return Err(CapOutcome::Ready(vec![errno::EBADF])),
-                Named::Live(slot) => {
-                    let mut cloned = pb.caps.get(slot).unwrap().clone();
-                    match cloned.kind {
-                        CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit(_)) => {
-                            return Err(CapOutcome::Ready(vec![errno::EINVAL]));
+            let mut cloned = {
+                let pb = world.powerbox.lock_read();
+                match pb.caps.name(g_handle) {
+                    Named::Forged => return Err(CapOutcome::Trap(Trap::CapFault)),
+                    Named::Spent => return Err(CapOutcome::Ready(vec![errno::EBADF])),
+                    Named::Live(slot) => {
+                        let cloned = pb.caps.get(slot).unwrap().clone();
+                        match cloned.kind {
+                            CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit(_)) => {
+                                return Err(CapOutcome::Ready(vec![errno::EINVAL]));
+                            }
+                            ref other if !can_regrant_kind(other) => {
+                                return Err(CapOutcome::Trap(Trap::CapFault));
+                            }
+                            _ => {}
                         }
-                        CapKind::Jit {
-                            ref mut table_idx, ..
-                        } => {
-                            *table_idx = u32::MAX;
-                        }
-                        ref other if !can_regrant_kind(other) => {
-                            return Err(CapOutcome::Trap(Trap::CapFault));
-                        }
-                        _ => {}
+                        cloned
                     }
-                    // Preserve `cloned.trust` verbatim (unwrapped host pass-through keeps its
-                    // original host-name trust label, blocking name-substitution attacks).
-                    cloned.label = Some(name.clone());
-                    cloned
                 }
-            }
+            };
+            // `#1296`: attenuate `CapKind::Jit` to the parent's remaining quota strictly
+            // outside `world.powerbox` lock (preserving lock ordering).
+            attenuate_jit_cap(world, &mut cloned);
+            // Preserve `cloned.trust` verbatim (unwrapped host pass-through keeps its
+            // original host-name trust label, blocking name-substitution attacks).
+            cloned.label = Some(name.clone());
+            cloned
         };
         grants.push((name, entry));
     }
@@ -7849,6 +7906,28 @@ fn parse_spawn_grants(
         empty_grants,
         end_post,
     })
+}
+
+/// Attenuate a cloned `CapKind::Jit` entry to `src`'s remaining quota (`units_left`,
+/// `bytes_left`) before re-granting it to another domain (`#1296`, Invariant 3), and reset
+/// `table_idx = u32::MAX` so the recipient allocates its own domain-local table.
+///
+/// Acquires `src.jit.read()`; callers MUST NOT hold `src.powerbox` across this call.
+fn attenuate_jit_cap(src: &DomainWorld, entry: &mut CapEntry) {
+    if let CapKind::Jit {
+        ref mut table_idx,
+        ref mut config,
+    } = entry.kind
+    {
+        if *table_idx != u32::MAX {
+            let jit = src.jit.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(tbl) = jit.tables.get(*table_idx as usize) {
+                config.max_units = config.max_units.min(tbl.units_left);
+                config.max_blob_bytes = config.max_blob_bytes.min(tbl.bytes_left);
+            }
+        }
+        *table_idx = u32::MAX;
+    }
 }
 
 fn dispatch_code_cap(
@@ -7935,6 +8014,19 @@ fn dispatch_code_cap(
                         trust: TrustLabel::for_host_name("budget"),
                     },
                     Some("budget"),
+                );
+            }
+            let has_exit_grant = parsed.grants.iter().any(|(n, _)| n == "exit")
+                || parsed.empty_grants.iter().any(|n| n == "exit");
+            if !has_exit_grant {
+                let _ = pb.insert(
+                    CapEntry {
+                        type_id: cap_id::EXIT,
+                        label: Some("exit".into()),
+                        kind: CapKind::DomainExit,
+                        trust: TrustLabel::for_host_name("exit"),
+                    },
+                    Some("exit"),
                 );
             }
             for (name, entry) in parsed.grants {
@@ -8095,14 +8187,19 @@ fn dispatch_budget(
 
 // ---- `Instantiator` (cap_id 6 — §14 detached children) -----------------------------------------
 
-fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> CapOutcome {
+fn dispatch_instantiator(
+    world: &Arc<DomainWorld>,
+    op: u32,
+    args: &[i64],
+    fuel: &mut FuelCell,
+) -> CapOutcome {
     match op {
         // op 0: `spawn(rec_ptr) -> child_handle | -errno`
         0 => {
             let Some(&rec_ptr) = args.first() else {
                 return CapOutcome::Trap(Trap::CapFault);
             };
-            dispatch_instantiate_rec(world, rec_ptr as u64)
+            dispatch_instantiate_rec(world, rec_ptr as u64, fuel)
         }
 
         // op 1: `join(child_or_thread) -> (status, value)` (#2043 unified handle table)
@@ -8113,11 +8210,7 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
             let child_h = raw_child as i32;
             match world.lookup_thread_join(child_h) {
                 crate::driver::ThreadJoinLookup::FinishedChild(exit) => {
-                    let (status, val) = match exit {
-                        ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
-                        ContextExit::Trapped(t) => (t.code(), 0),
-                        ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
-                    };
+                    let (status, val) = crate::driver::child_exit_join_pair(&exit);
                     CapOutcome::Ready(vec![status, val])
                 }
                 crate::driver::ThreadJoinLookup::FinishedThread(exit) => match exit {
@@ -8252,8 +8345,15 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
             if child_world.child_join_exit().is_some() {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
-            if matches!(cap_entry.kind, CapKind::Jit { .. }) {
-                return CapOutcome::Ready(vec![errno::EINVAL]);
+            // `#1296`: attenuate `CapKind::Jit` to the parent's remaining quota and allocate a
+            // fresh per-child JIT table strictly outside `child_world.powerbox` lock.
+            attenuate_jit_cap(world, &mut cap_entry);
+            if let CapKind::Jit {
+                ref mut table_idx,
+                config,
+            } = cap_entry.kind
+            {
+                *table_idx = child_world.alloc_jit_table(config);
             }
             cap_entry.label = Some(name.clone());
             let mut child_pb = child_world.powerbox.lock_mut();
@@ -8278,12 +8378,13 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
 
 /// Whether a capability in a parent's powerbox may be re-granted into a §14 child (via spawn
 /// grants or `Instantiator.grant`). Window-coordinate and domain-local authorities
-/// (`AddressSpace`, `Instantiator`, `ModuleLoader`, `Budget`, domain-bound `CodeCap::JitUnit`)
-/// cannot be re-granted. `Attester` CAN be re-granted (typically after `narrow`).
+/// (`AddressSpace`, `Instantiator`, `DomainExit`, `ModuleLoader`, `Budget`, domain-bound
+/// `CodeCap::JitUnit`) cannot be re-granted. `Attester` CAN be re-granted (typically after `narrow`).
 fn can_regrant_kind(kind: &CapKind) -> bool {
     !matches!(
         kind,
         CapKind::Instantiator
+            | CapKind::DomainExit
             | CapKind::ModuleLoader
             | CapKind::Budget(_)
             | CapKind::AddressSpace { .. }
@@ -8291,7 +8392,11 @@ fn can_regrant_kind(kind: &CapKind) -> bool {
     )
 }
 
-fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcome {
+fn dispatch_instantiate_rec(
+    world: &Arc<DomainWorld>,
+    rec_ptr: u64,
+    fuel: &mut FuelCell,
+) -> CapOutcome {
     let Some(mem) = world.guest_mem_arc() else {
         return CapOutcome::Trap(Trap::MemoryFault);
     };
@@ -8651,6 +8756,21 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     }
     child_grants.extend(extra_msg_grants);
     let child_empty_grants = parsed_grants.empty_grants;
+    // `#2755`: detached children get their own `exit` authority by default (like `addrspace`),
+    // unless the parent explicitly wrapped or denied `"exit"` via a spawn grant or empty grant.
+    let has_exit_grant = child_grants.iter().any(|(n, _)| n == "exit")
+        || child_empty_grants.iter().any(|n| n == "exit");
+    if !has_exit_grant {
+        child_grants.push((
+            "exit".into(),
+            CapEntry {
+                type_id: cap_id::EXIT,
+                label: Some("exit".into()),
+                kind: CapKind::DomainExit,
+                trust: TrustLabel::for_host_name("exit"),
+            },
+        ));
+    }
     let child_end_post = parsed_grants.end_post;
 
     // 9. Construct child DomainWorld sharing this Runtime & BudgetTree.
@@ -8812,6 +8932,13 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     // freezing immediately so it quiesces at its first safepoint instead of racing.
     if world.is_frame_freezing() {
         let _ = child_world.trigger_frame_freeze();
+    }
+
+    // `#3012`: refund parent's unspent local `FuelCell` batch into the shared `BudgetTree`
+    // before spawning the child's OS thread (matching `thread.spawn`), preventing spurious
+    // `OutOfFuel` on `RunMode::Parallel` / Cranelift under tight shared budgets.
+    if world.metered {
+        world.refund_fuel(fuel);
     }
 
     // 8. Launch child domain (cooperative queue or OS thread with D66 LaneGuard).
@@ -9210,7 +9337,20 @@ fn dispatch_instantiator_thaw_child(world: &Arc<DomainWorld>, args: &[i64]) -> C
             trust: TrustLabel::for_host_name("budget"),
         },
     ));
+    let has_exit_grant = parsed_grants.grants.iter().any(|(n, _)| n == "exit")
+        || parsed_grants.empty_grants.iter().any(|n| n == "exit");
     child_grants.extend(parsed_grants.grants);
+    if !has_exit_grant {
+        child_grants.push((
+            "exit".into(),
+            CapEntry {
+                type_id: cap_id::EXIT,
+                label: Some("exit".into()),
+                kind: CapKind::DomainExit,
+                trust: TrustLabel::for_host_name("exit"),
+            },
+        ));
+    }
     let child_end_post = parsed_grants.end_post;
 
     let restored = match crate::driver::restore_child_from_artifact(
@@ -9565,6 +9705,14 @@ fn invoke_passive_live_offer(
                 pa.exec.deliver_i32(temen_kernel::WAIT_OK);
             }
             InlineParkKind::Reexec => {}
+            InlineParkKind::PageFault { addr, reply } => {
+                if !matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                    live.target.record_fault_addr(addr);
+                    live.target
+                        .finish_domain(ContextExit::Trapped(Trap::MemoryFault));
+                    return live_offer_err(op_sig, nresults, errno::EBADF);
+                }
+            }
         }
         crate::driver::resume_inline_bytecode(
             &live.target,
@@ -9729,19 +9877,19 @@ fn translate_cap_slots(
     let mut inserted: Vec<i32> = Vec::with_capacity(entries.len());
     if !entries.is_empty() {
         let mut translated: Vec<(usize, i32)> = Vec::with_capacity(entries.len());
+        // `#1296`: attenuate every transferred `CapKind::Jit` to `src`'s remaining quota before
+        // locking `dst.powerbox` (preserving `powerbox -> jit` lock discipline).
+        for (_, entry) in &mut entries {
+            attenuate_jit_cap(src, entry);
+        }
         let mut jit_patch: Vec<(usize, JitGrantConfig)> = Vec::new();
         {
             let mut dst_pb = dst.powerbox.lock_mut();
             if dst_pb.caps.free_slots() < entries.len() {
                 return Err(TranslateCapError::TableFull);
             }
-            for (slot_idx, mut entry) in entries {
-                let jit_cfg = if let CapKind::Jit {
-                    ref mut table_idx,
-                    config,
-                } = entry.kind
-                {
-                    *table_idx = u32::MAX;
+            for (slot_idx, entry) in entries {
+                let jit_cfg = if let CapKind::Jit { config, .. } = entry.kind {
                     Some(config)
                 } else {
                     None

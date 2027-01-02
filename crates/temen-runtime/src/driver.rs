@@ -615,6 +615,21 @@ pub(crate) enum ThreadJoinLookup {
     Fault,
 }
 
+/// Format a completed §14 child's [`ContextExit`] into the `(status, value)` pair returned by
+/// `Instantiator.join` / `thread.join` (`#2755`, Invariant 15).
+///
+/// Both normal return (`Returned`) and clean exit (`Exited` / `Trapped(Trap::Exit(code))`) report
+/// `status = 0` with `value = return_val / exit_code`; all other traps report `(trap.code(), 0)`.
+pub(crate) fn child_exit_join_pair(exit: &ContextExit) -> (i64, i64) {
+    match exit {
+        ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
+        ContextExit::Exited(code) | ContextExit::Trapped(Trap::Exit(code)) => {
+            (0i64, i64::from(*code))
+        }
+        ContextExit::Trapped(t) => (t.code(), 0),
+    }
+}
+
 /// Precompute `(bitmask for func_idx < 64, sorted overflow vec for func_idx >= 64)` of export
 /// handlers statically proven never to park (for §10.2 direct handoff, `#2490` / `#2852`).
 fn compute_never_park_exports(engine: &Engine) -> (u64, Vec<u32>) {
@@ -2524,18 +2539,17 @@ impl DomainWorld {
     }
 
     pub(crate) fn record_fault_addr(&self, addr: u64) {
-        *self.fault_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
-        self.runtime.record_last_fault_addr(addr);
+        let mut g = self.fault_addr.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(addr);
+        }
     }
 
     pub(crate) fn take_fault_addr(&self) -> Option<u64> {
-        let own = self
-            .fault_addr
+        self.fault_addr
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let runtime = self.runtime.take_last_fault_addr();
-        own.or(runtime)
+            .take()
     }
 
     /// Record the first trap's symbolized backtrace for this domain (`-g` debug info, §5 W3).
@@ -3351,6 +3365,9 @@ impl DomainWorld {
             match &entry.kind {
                 CapKind::Instantiator => {
                     slots.push((slot_u32, gen, PowerboxSlotKind::Instantiator));
+                }
+                CapKind::DomainExit => {
+                    slots.push((slot_u32, gen, PowerboxSlotKind::Exit));
                 }
                 CapKind::AddressSpace { base, size } => {
                     slots.push((
@@ -4548,8 +4565,12 @@ impl DomainWorld {
                 };
                 let status = match exit {
                     None => 0,
-                    Some(ContextExit::Returned(_)) => 1,
-                    Some(ContextExit::Trapped(_) | ContextExit::Exited(_)) => 2,
+                    Some(
+                        ContextExit::Returned(_)
+                        | ContextExit::Exited(_)
+                        | ContextExit::Trapped(Trap::Exit(_)),
+                    ) => 1,
+                    Some(ContextExit::Trapped(_)) => 2,
                 };
                 CapOutcome::Ready(vec![status])
             }
@@ -4693,6 +4714,9 @@ impl DomainWorld {
                             crate::powerbox::CapKind::SharedRegion { .. }
                                 | crate::powerbox::CapKind::RegionPost { .. }
                                 | crate::powerbox::CapKind::Budget(_)
+                                | crate::powerbox::CapKind::Code(
+                                    crate::powerbox::CodeCap::Module { .. }
+                                )
                         ));
                     retire.then_some(slot)
                 })
@@ -4782,6 +4806,12 @@ impl DomainWorld {
                 let mem_bytes = self.image().initial_mem_bytes.saturating_add(grown);
                 self.budgets.refund_mem(self.domain.budget, mem_bytes);
                 self.budgets.refund_tasks(self.domain.budget, 1);
+                if is_non_root {
+                    self.jit
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release_code_leases();
+                }
                 temen_mem::va_pool::give(self.va_pool_charge);
                 self.budget_ref
                     .lock()
@@ -6597,6 +6627,10 @@ fn bind_staged_jit_grants(
                 }
             };
             jit.tables[table_idx].units_left -= 1;
+            let geom = crate::JitEmitGeometry {
+                win_log2: mem_log2,
+                table_log2: (jit.table_log2 > 0).then_some(jit.table_log2),
+            };
             let unit = Arc::new(crate::jit::RuntimeJitUnit::new(
                 unit_id,
                 unit_ir,
@@ -6604,6 +6638,7 @@ fn bind_staged_jit_grants(
                 &module,
                 code,
                 wasm_emitter,
+                geom,
             ));
             let unit_idx = jit.commit_unit(table_idx, unit);
             if let Some(entry) = powerbox.caps.get_mut(slot) {
@@ -7797,11 +7832,7 @@ fn step_carrier_once_inner<O: StepObserver>(
                         }
                     },
                     ThreadJoinLookup::FinishedChild(exit) => {
-                        let (status, val) = match exit {
-                            ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
-                            ContextExit::Trapped(t) => (t.code(), 0),
-                            ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
-                        };
+                        let (status, val) = child_exit_join_pair(&exit);
                         obs.on_join(world, task.ctx, child_ctx);
                         task.exec.deliver_results(&[status, val]);
                     }
@@ -11498,10 +11529,13 @@ fn quiesce_freezing_child_in_coop(
 
 // ---- Inline function execution (PureOffer, AnimatedOffer, LiveOffer self-call, ServeHandler) ---
 
-#[derive(Clone, Copy)]
 pub(crate) enum InlineParkKind {
     Futex,
     Reexec,
+    PageFault {
+        addr: u64,
+        reply: Arc<temen_kernel::SvcReplySlot>,
+    },
 }
 
 pub(crate) enum InlineOutcome {
@@ -12222,8 +12256,34 @@ pub(crate) fn resume_inline_bytecode(
                         Err(t) => return InlineOutcome::Trapped(t),
                     }
                 }
-                target_world.record_fault_addr(addr);
-                return InlineOutcome::Trapped(Trap::MemoryFault);
+                // `#2472`: in Cooperative mode (and `wasm32`), ask the target domain's pager
+                // before failing closed — direct-handoff pagers supply the page synchronously and
+                // parked-in-`svc.wait` pagers suspend the inline call cleanly when
+                // `allow_park_handback` is set.
+                match crate::powerbox::enqueue_page_fault(
+                    target_world,
+                    addr,
+                    Some((carrier_id, false)),
+                ) {
+                    Ok(crate::powerbox::PageFaultEnqueue::Supplied) => continue,
+                    Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply))
+                        if allow_park_handback =>
+                    {
+                        return InlineOutcome::Parked {
+                            exec: Box::new(exec),
+                            key,
+                            deadline: None,
+                            interruptible: false,
+                            park_kind: InlineParkKind::PageFault { addr, reply },
+                        };
+                    }
+                    Ok(crate::powerbox::PageFaultEnqueue::Retry)
+                    | Ok(crate::powerbox::PageFaultEnqueue::Parked(_, _))
+                    | Err(_) => {
+                        target_world.record_fault_addr(addr);
+                        return InlineOutcome::Trapped(Trap::MemoryFault);
+                    }
+                }
             }
             Step::FiberNew { .. }
             | Step::FiberResume { .. }
@@ -14576,6 +14636,7 @@ fn restore_domain_from_artifact(
                         engine: mod_eng,
                         durable_attested: true,
                         loader_minted,
+                        _code_lease: None,
                     }),
                 )
             }
@@ -14760,6 +14821,17 @@ fn restore_domain_from_artifact(
         powerbox
             .pin_exact(dh.handle, entry, dh.name.as_deref())
             .map_err(|_| RuntimeSnapshotError::Malformed("failed to restore durable handle"))?;
+    }
+    if depth > 0 && !powerbox.names.contains_key("exit") {
+        let _ = powerbox.insert(
+            crate::powerbox::CapEntry {
+                type_id: temen_ir::cap_id::EXIT,
+                label: Some("exit".into()),
+                kind: crate::powerbox::CapKind::DomainExit,
+                trust: temen_kernel::trust::TrustLabel::for_host_name("exit"),
+            },
+            Some("exit"),
+        );
     }
 
     // 3. Allocate a BLANK window (`&[]` — NO `initial_data` overlay, `#2511`/`#2628`) sized to

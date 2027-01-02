@@ -18,11 +18,42 @@ pub const MAX_MINTED_REGION: u64 = 256 << 20;
 /// Default bounded FIFO capacity for intra-domain `self.pipe` pipes (64 KiB).
 pub const DEFAULT_PIPE_CAP: usize = 64 * 1024;
 
-struct BudgetRefund {
+pub struct BudgetRefund {
     budgets: Weak<BudgetTree>,
     budget_id: BudgetId,
     host_caps: Arc<HostMemCaps>,
     charged_bytes: u64,
+}
+
+impl BudgetRefund {
+    /// Charge `bytes` of memory/VA + 1 mapping slot against `budgets` and `host_caps`, returning
+    /// an RAII guard that refunds all three on drop (`#3006`, Invariant 3 & 15).
+    pub(crate) fn try_charge(
+        budgets: &Arc<BudgetTree>,
+        budget_id: BudgetId,
+        host_caps: &Arc<HostMemCaps>,
+        bytes: u64,
+    ) -> Result<Self, i64> {
+        use temen_ir::errno;
+        if !budgets.charge_mem(budget_id, bytes) {
+            return Err(errno::ENOMEM);
+        }
+        if !host_caps.try_charge_maps(1) {
+            budgets.refund_mem(budget_id, bytes);
+            return Err(errno::ENOMEM);
+        }
+        if !host_caps.try_charge_va(bytes) {
+            host_caps.refund_maps(1);
+            budgets.refund_mem(budget_id, bytes);
+            return Err(errno::ENOMEM);
+        }
+        Ok(Self {
+            budgets: Arc::downgrade(budgets),
+            budget_id,
+            host_caps: Arc::clone(host_caps),
+            charged_bytes: bytes,
+        })
+    }
 }
 
 impl Drop for BudgetRefund {
@@ -92,24 +123,7 @@ impl RuntimeSharedRegion {
         if len == 0 || len > MAX_MINTED_REGION {
             return Err(errno::EINVAL);
         }
-        if !budgets.charge_mem(budget_id, len) {
-            return Err(errno::ENOMEM);
-        }
-        if !host_caps.try_charge_maps(1) {
-            budgets.refund_mem(budget_id, len);
-            return Err(errno::ENOMEM);
-        }
-        if !host_caps.try_charge_va(len) {
-            host_caps.refund_maps(1);
-            budgets.refund_mem(budget_id, len);
-            return Err(errno::ENOMEM);
-        }
-        let refund = BudgetRefund {
-            budgets: Arc::downgrade(budgets),
-            budget_id,
-            host_caps: Arc::clone(host_caps),
-            charged_bytes: len,
-        };
+        let refund = BudgetRefund::try_charge(budgets, budget_id, host_caps, len)?;
         let mem = if let Some(factory) = region_factory {
             RegionStorage::External(factory(len as usize)?)
         } else {
