@@ -2929,7 +2929,8 @@ fn materialize_grant_kind(
             let handler = make(Arc::clone(&region) as Arc<dyn SharedBacking>);
             let pool = temen_kernel::CapPool::new(Arc::clone(&runtime.budgets), parent_budget);
             let _ = handler.bind_pool(pool);
-            let entry_type_id = if temen_ir::is_non_builtin_iface(*type_id) {
+            let entry_type_id = if temen_ir::is_non_builtin_iface(*type_id) && !vtable.0.is_empty()
+            {
                 let ops: Vec<(String, FuncType)> = vtable
                     .0
                     .iter()
@@ -2939,6 +2940,11 @@ fn materialize_grant_kind(
                 runtime.intern_iface(&ops)
             } else {
                 *type_id
+            };
+            let cap_vtable = if vtable.0.is_empty() {
+                None
+            } else {
+                Some(Arc::clone(vtable))
             };
             let binding = Arc::new(HostMsgBinding {
                 region: Arc::clone(&region),
@@ -2962,7 +2968,7 @@ fn materialize_grant_kind(
                     kind: CapKind::Host {
                         type_id: *type_id,
                         inner_handle: -1,
-                        vtable: Some(Arc::clone(vtable)),
+                        vtable: cap_vtable,
                         msg: Some(binding),
                     },
                     trust,
