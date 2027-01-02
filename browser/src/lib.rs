@@ -10463,15 +10463,13 @@ pub extern "C" fn temen_coop_win_ptr() -> *const u8 {
         .map_or(core::ptr::null(), |p| p as *const u8)
 }
 
-/// The run window's byte length — the initial `1 << win_log2`, plus whatever the guest has
-/// `vm_map`-grown since (#1312). For a `FramePool` sparse region (`#3446`), reports the live
-/// mapped virtual high-water extent rather than the 1 TiB virtual reservation (which would
-/// truncate to `0` as `usize` on `wasm32`). Like the base, re-read it rather than caching it.
+/// The run window's byte length — the live mapped high-water extent (initial `1 << win_log2`, plus
+/// whatever the guest has `vm_map`-grown since, #1312 / #3446), rather than the full virtual
+/// reservation of `Region::Sparse` or `Region::Mapped`. Re-read it rather than caching it.
 #[no_mangle]
 pub extern "C" fn temen_coop_win_len() -> usize {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| match s.owner.region() {
-        Some(b) if b.is_frame_pooled() => s.run.root_mapped_len().min(usize::MAX as u64) as usize,
-        Some(b) => b.len().min(usize::MAX as u64) as usize,
+        Some(b) => s.run.root_mapped_len().min(b.len()).min(usize::MAX as u64) as usize,
         None => 0,
     })
 }
@@ -10498,10 +10496,11 @@ pub extern "C" fn temen_coop_tierup_win_ptr() -> *const u8 {
 pub extern "C" fn temen_coop_tierup_win_len() -> usize {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| {
         match s.run.active_region() {
-            Some(r) if r.is_frame_pooled() => {
-                s.run.active_mapped_len().min(usize::MAX as u64) as usize
-            }
-            Some(r) => r.len().min(usize::MAX as u64) as usize,
+            Some(r) => s
+                .run
+                .active_mapped_len()
+                .min(r.len())
+                .min(usize::MAX as u64) as usize,
             None => temen_coop_win_len(),
         }
     })
