@@ -34,19 +34,26 @@ const compileCached = (bytes) => {
   if (compiledMods.length > 4) compiledMods.pop();
   return mod;
 };
-// Content-addressed compile-once cache of Stage 4 PIC library WebAssembly.Modules on this Worker
-// (`#3557`), keyed by `EmitKey` hex so warm Workers compile each `.temeno` once across domains and
-// across runs.
+// Content-addressed compile-once cache of Stage 4 PIC library and monolithic child
+// `WebAssembly.Module`s on this Worker (`#3557`, `#3589`), keyed by `EmitKey` hex. Seeded from
+// `par.js`'s engine-wide `sharedMods` on `init`/`task` and populated back to `par.js` on miss so
+// sibling Workers share one compiled V8 module zero-copy instead of recompiling.
 const picModCache = new Map();
 const PIC_MOD_CACHE_MAX = 64;
-const compilePicCached = (key, readBytes) => {
+const recordCompiledMod = (key, mod) => {
+  if (!picModCache.has(key) && picModCache.size >= PIC_MOD_CACHE_MAX) {
+    picModCache.delete(picModCache.keys().next().value);
+  }
+  picModCache.set(key, mod);
+};
+const compileByKeyCached = (key, readBytes) => {
   let mod = picModCache.get(key);
   if (mod === undefined) {
-    mod = new WebAssembly.Module(readBytes());
-    if (picModCache.size >= PIC_MOD_CACHE_MAX) {
-      picModCache.delete(picModCache.keys().next().value);
-    }
-    picModCache.set(key, mod);
+    const bytes = readBytes();
+    if (!bytes) return null;
+    mod = new WebAssembly.Module(bytes);
+    recordCompiledMod(key, mod);
+    self.postMessage({ kind: 'compiledMod', key, mod });
   }
   return mod;
 };
@@ -170,7 +177,7 @@ const x2Program = (module) => {
           const kn = ex.temen_x2_program_pic_lib_key(module, lib);
           const kp = Number(ex.temen_x2_program_key_ptr());
           const key = picKeyHex(u8(), kp, kn);
-          const mod = compilePicCached(key, () => {
+          const mod = compileByKeyCached(key, () => {
             const wptr = Number(ex.temen_x2_program_pic_lib_wasm_ptr(module, lib));
             return u8().slice(wptr, wptr + wlen);
           });
@@ -215,10 +222,19 @@ const x2Program = (module) => {
   if (module !== undefined && module > 0) {
     let cm = x2EngineModules.get(module);
     if (cm === undefined) {
-      const bytes = x2Bytes(ex.temen_x2_program_len(module));
-      if (bytes) {
+      let mod = null;
+      const kn = ex.temen_x2_program_key ? ex.temen_x2_program_key(module) : 0;
+      if (kn > 0) {
+        const kp = Number(ex.temen_x2_program_key_ptr());
+        const key = `program:${picKeyHex(new Uint8Array(memory.buffer), kp, kn).slice(4)}`;
+        mod = compileByKeyCached(key, () => x2Bytes(ex.temen_x2_program_len(module)));
+      } else {
+        const bytes = x2Bytes(ex.temen_x2_program_len(module));
+        if (bytes) mod = compileCached(bytes);
+      }
+      if (mod) {
         const tier = ensureAuxTier();
-        cm = new WebAssembly.Instance(compileCached(bytes), tier.imports()).exports;
+        cm = new WebAssembly.Instance(mod, tier.imports()).exports;
         tier.register(cm);
       } else {
         cm = null;
@@ -431,7 +447,10 @@ const webgpuHooks = {
 const js_cap_call = (slot, op, argsPtr, nArgs, mem) => {
   const pinnedPort = taskCapPorts?.get(Number(slot));
   if (pinnedPort) return syncPortRpc(pinnedPort, { kind: 'jscap', slot: Number(slot), op: Number(op), argsPtr, nArgs, mem });
-  if (taskLocalCap) return taskLocalCap(slot, op, argsPtr, nArgs, mem);
+  if (taskLocalCap) {
+    const res = taskLocalCap(slot, op, argsPtr, nArgs, mem);
+    if (res !== undefined) return res;
+  }
   jsCell ||= ex.temen_par_alloc(16);
   const flag = new Int32Array(memory.buffer, jsCell, 1);
   Atomics.store(flag, 0, 0);
@@ -487,6 +506,9 @@ const handleMessage = async (data) => {
       memory = data.memory;
       workerStackTop = data.stackTop;
       availCell = data.avail ? new Int32Array(data.avail) : null;
+      if (data.sharedMods) {
+        for (const [k, m] of data.sharedMods) recordCompiledMod(k, m);
+      }
       ex = await instantiateEngine(
         data.module,
         memory,
@@ -505,7 +527,10 @@ const handleMessage = async (data) => {
 
     const { win, winSize, tierup, gptr, glen, tierupCell, start, seedLen,
       x2Mem = null, x2MemId = -1, x2MemMeta = undefined, stream = false, capModule = null,
-      webgpuPort = null, capPorts = null } = data;
+      capFallback = false, webgpuPort = null, capPorts = null, sharedMods = null } = data;
+    if (sharedMods) {
+      for (const [k, m] of sharedMods) recordCompiledMod(k, m);
+    }
     taskStream = !!stream;
     taskTierupCell = tierupCell || 0;
     taskX2Mem = x2Mem;
@@ -513,14 +538,41 @@ const handleMessage = async (data) => {
     taskWebgpuPort = webgpuPort;
     taskCapPorts = capPorts?.length ? new Map(capPorts) : null;
     if (capModule) {
-      let serv = capModules.get(capModule);
+      const cacheKey = `${capFallback ? '1' : '0'}:${capModule}`;
+      let serv = capModules.get(cacheKey);
       if (serv === undefined) {
-        serv = jsCapServicer(ex, memory, (await import(capModule)).onCap);
-        capModules.set(capModule, serv);
+        serv = jsCapServicer(ex, memory, (await import(capModule)).onCap, { fallbackOnUndefined: !!capFallback });
+        capModules.set(cacheKey, serv);
       }
       taskLocalCap = serv;
     } else {
       taskLocalCap = null;
+    }
+
+    // #3589 — background Stage 4 PIC pre-emit task: emits uncached PIC libraries concurrently with
+    // root/sibling startup, compiles each via async `WebAssembly.compile`, and hands the compiled
+    // `WebAssembly.Module` back to `par.js` for zero-copy sharing across all Workers.
+    if (role === 'x2preemit') {
+      try {
+        while (typeof ex.temen_x2_preemit_next === 'function') {
+          const wlen = Number(ex.temen_x2_preemit_next());
+          if (!wlen) break;
+          const kp = Number(ex.temen_x2_program_key_ptr());
+          const wp = Number(ex.temen_x2_preemit_wasm_ptr());
+          const u8 = new Uint8Array(memory.buffer);
+          const key = picKeyHex(u8, kp, 37);
+          if (!picModCache.has(key)) {
+            const bytes = u8.slice(wp, wp + wlen);
+            const mod = await WebAssembly.compile(bytes);
+            recordCompiledMod(key, mod);
+            self.postMessage({ kind: 'compiledMod', key, mod });
+          }
+        }
+      } finally {
+        cleanupTask();
+      }
+      self.postMessage({ kind: 'x2done' });
+      return;
     }
 
     // #1414 B6 — the parallel driver: the root's Worker pumps the run, and each of its threads is a
@@ -593,5 +645,9 @@ const handleMessage = async (data) => {
 // Serialize messages so a `task` posted immediately after `init` waits for `instantiateEngine`.
 let queue = Promise.resolve();
 self.onmessage = (e) => {
+  if (e.data && e.data.kind === 'cacheMod') {
+    if (e.data.key && e.data.mod) recordCompiledMod(e.data.key, e.data.mod);
+    return;
+  }
   queue = queue.then(() => handleMessage(e.data));
 };

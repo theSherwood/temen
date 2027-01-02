@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**353 exports** in 39 families — 323 referenced from JS, 30 referenced by nothing, 82 behind a `cfg`.
+**372 exports** in 40 families — 341 referenced from JS, 31 referenced by nothing, 86 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -42,9 +42,10 @@
 | `stdout` | 2 | 2 | 0 |
 | `trap` | 2 | 2 | 0 |
 | `warm` | 5 | 5 | 0 |
+| `wasm` | 15 | 14 | 0 |
 | `wasmjit` | 15 | 15 | 0 |
 | `webgpu` | 1 | 1 | 1 |
-| `x2` | 51 | 51 | 51 |
+| `x2` | 55 | 55 | 55 |
 
 ## Exports by family
 
@@ -444,6 +445,24 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_warm_eval`
 - `temen_warm_open`
 
+### `wasm`
+
+- `temen_wasm_cache_clear_entry`
+- `temen_wasm_cache_enable`
+- `temen_wasm_cache_entry_emit_key_ptr` — *unreferenced*
+- `temen_wasm_cache_entry_key_len`
+- `temen_wasm_cache_entry_key_ptr`
+- `temen_wasm_cache_entry_meta_len`
+- `temen_wasm_cache_entry_meta_ptr`
+- `temen_wasm_cache_entry_wasm_len`
+- `temen_wasm_cache_entry_wasm_ptr`
+- `temen_wasm_cache_seed_module`
+- `temen_wasm_cache_seed_pic`
+- `temen_wasm_cache_staged_keys_len`
+- `temen_wasm_cache_staged_keys_ptr`
+- `temen_wasm_cache_take_next`
+- `temen_wasm_cache_version`
+
 ### `wasmjit`
 
 - `temen_wasmjit_call_interp`
@@ -489,6 +508,10 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_x2_pagestate_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_pagestate_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_pagestate_version` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_preemit_count` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_preemit_next` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_preemit_wasm_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_program_key` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_program_key_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_program_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_program_pic_count` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`

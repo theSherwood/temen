@@ -130,12 +130,14 @@ export function windowView(ex, memory, mem) {
 // The `__temen_js_cap_call` servicer over `onCap(slot, op, args, mem)`: `args` are the call's i64
 // arguments as BigInts and `mem` its window view. It returns the call's one i64 (a Number or BigInt;
 // nothing is 0). A handler that throws answers -EIO (-5): it must not unwind through the engine.
-export function jsCapServicer(ex, memory, onCap) {
+export function jsCapServicer(ex, memory, onCap, { fallbackOnUndefined = false } = {}) {
   return (slot, op, argsPtr, nArgs, mem) => {
     try {
       const n = Number(nArgs);
       const args = n ? Array.from(new BigInt64Array(memory.buffer, Number(argsPtr), n)) : [];
-      return BigInt(onCap(slot, op, args, windowView(ex, memory, mem)) ?? 0);
+      const res = onCap(slot, op, args, windowView(ex, memory, mem));
+      if (fallbackOnUndefined && res === undefined) return undefined;
+      return BigInt(res ?? 0);
     } catch (e) {
       console.error(`JS capability ${slot} (op ${op}):`, e);
       return -5n;

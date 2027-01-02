@@ -12,6 +12,7 @@ import { instantiateEngine } from './engine-imports.js';
 import { headerOf, registerForeign, releaseForeign } from './foreign-mem.js';
 import { engineMemory } from './engine-mem.js';
 import { jsCapServicer } from './coop-driver.js';
+import { drainEmitCacheOutbox, seedStagedFromEmitCache } from './emit-cache.js';
 const WASM = new URL('../target/wasm32-unknown-unknown/release/temen_browser.wasm', import.meta.url);
 const STACK = 1 << 20;
 const roundUp = (n, a) => (a > 1 ? Math.ceil(n / a) * a : n);
@@ -140,6 +141,7 @@ function poolFor(memory) {
       freeStacks: [], // `{ stackTop, tlsBase }` pairs allocated by `x2_spawn` that hit a warm Worker
       availSab,
       avail: new Int32Array(availSab),
+      sharedMods: new Map(), // EmitKey hex -> compiled WebAssembly.Module shared across Workers (#3589)
       activeRuns: 0,
       activeWorkers: 0,
       reapTimer: null,
@@ -281,11 +283,10 @@ export function makeRunner({ module, memory, ex }) {
   };
 
   // `ctl` gets what the run's caller feeds it with while it goes (`stdinLater`).
-  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null, picLibs = null, modules = null, budget = null, memoryLog2 = null, webgpuWorker = null, pinnedCaps = null } = {}, ctl) => {
-    if ((caps.length || stdinLater || onCap || capModule || picLibs?.length || modules || budget || memoryLog2 !== null || webgpuWorker || pinnedCaps) && !onramp && !warm) {
-      throw new Error('`caps`, `onCap`, `capModule`, `stdinLater`, `picLibs`, `modules`, `budget`, `memoryLog2`, `webgpuWorker` and `pinnedCaps` need the on-ramp or warm powerbox (`onramp` / `warm`)');
+  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null, picLibs = null, modules = null, budget = null, memoryLog2 = null, webgpuWorker = null, pinnedCaps = null, emitCache = false } = {}, ctl) => {
+    if ((caps.length || stdinLater || onCap || capModule || picLibs?.length || modules || budget || memoryLog2 !== null || webgpuWorker || pinnedCaps || emitCache) && !onramp && !warm) {
+      throw new Error('`caps`, `onCap`, `capModule`, `stdinLater`, `picLibs`, `modules`, `budget`, `memoryLog2`, `webgpuWorker`, `pinnedCaps` and `emitCache` need the on-ramp or warm powerbox (`onramp` / `warm`)');
     }
-    if (onCap && capModule) throw new Error('JS capabilities are answered by `onCap` or by `capModule`, not both');
     // A stop asked for a run before this one is withdrawn before this one starts, and what the page
     // left for an earlier run is dropped.
     ex.temen_x2_stop(0);
@@ -371,6 +372,26 @@ export function makeRunner({ module, memory, ex }) {
       if (ex.temen_par_powerbox_jit_runtime(gptr, guestBytes.length) !== 1) throw new Error('temen_par_powerbox_jit_runtime failed');
       ex.temen_par_jit_set_codegen(jitRuntimeCodegen ? 1 : 0);
     }
+    // #1414 B6-2 / #2444 / #3589: declared before `seedStagedFromEmitCache` so background async
+    // `WebAssembly.compile` completions can immediately populate `pool.sharedMods` and broadcast
+    // `{ kind: 'cacheMod' }` to any Workers that have already booted while compilation ran.
+    let root = null;
+    const threads = new Set();
+    const broadcastCompiledMod = (key, mod, exclude = null) => {
+      if (!key || !mod) return;
+      if (!pool.sharedMods.has(key) && pool.sharedMods.size >= 64) {
+        pool.sharedMods.delete(pool.sharedMods.keys().next().value);
+      }
+      pool.sharedMods.set(key, mod);
+      const msg = { kind: 'cacheMod', key, mod };
+      for (const iw of pool.idle) {
+        if (iw !== exclude) iw.postMessage(msg);
+      }
+      for (const aw of threads) {
+        if (aw !== exclude) aw.postMessage(msg);
+      }
+      if (root && root !== exclude) root.postMessage(msg);
+    };
     if (io && ex.temen_par_powerbox_io() !== 1) throw new Error('temen_par_powerbox_io failed');
     if (onramp || warm) {
       const enc = new TextEncoder();
@@ -402,6 +423,20 @@ export function makeRunner({ module, memory, ex }) {
             }),
           );
         }
+      }
+      // #3589: seed Rust's MODULE_WASM_CACHE / PIC_WASM_CACHE from IndexedDB BEFORE
+      // `temen_par_powerbox_onramp` builds `X2_PREEMIT_QUEUE`, and kick off background
+      // `WebAssembly.compile` on V8 native threads without blocking boot — each module broadcasts
+      // to Workers as soon as compilation finishes.
+      if (emitCache && tierup && typeof ex.temen_wasm_cache_enable === 'function') {
+        ex.temen_wasm_cache_enable(1);
+        await seedStagedFromEmitCache(ex, memory, {
+          shared: true,
+          parks: true,
+          alloc: (n) => ex.temen_par_alloc(n),
+          dealloc: (p, n) => ex.temen_par_dealloc(p, n),
+          onCompiled: (k, m) => broadcastCompiledMod(k, m),
+        });
       }
       if (budget) {
         ex.temen_onramp_stage_budget(BigInt(budget[0]), BigInt(budget[1]), BigInt(budget[2]));
@@ -513,11 +548,6 @@ export function makeRunner({ module, memory, ex }) {
     const counted = tierup || jitCodegen || jitRuntimeCodegen;
     const tierupCell = counted ? parAlloc(4) : 0;
 
-    // #1414 B6-2 / #2444: A Worker that returns cleanly from `temen_x2_run` or `temen_x2_thread` goes
-    // back into `pool.idle` for reuse instead of being terminated mid-engine. Only a stop that the
-    // run outlasts (`tornDown`), a `fail`, or `onerror` tears Workers down.
-    let root = null;
-    const threads = new Set();
     // `started`: total tasks dispatched on Workers in this run; `reused`: how many hit a warm pooled
     // Worker; `childMems`: how many threads ran over a detached child's own memory.
     let started = 0, reused = 0, childMems = 0;
@@ -538,9 +568,21 @@ export function makeRunner({ module, memory, ex }) {
       }
       return jsCap(m.slot, m.op, m.argsPtr, m.nArgs, m.mem);
     };
+    const snapshotSharedMods = () => (pool.sharedMods.size ? Array.from(pool.sharedMods.entries()) : null);
+    let emitDrainTimer = null;
+    const scheduleEmitDrain = () => {
+      if (!emitCache) return;
+      if (emitDrainTimer !== null) clearTimeout(emitDrainTimer);
+      // Debounce until 800 ms after the last cold emit so bulk IndexedDB writes happen in one
+      // batch after initial startup/first-frame rather than competing with cold boot.
+      emitDrainTimer = setTimeout(() => {
+        emitDrainTimer = null;
+        if (!pool.broken) drainEmitCacheOutbox(ex, memory).catch(() => {});
+      }, 800);
+    };
     const spawnFreshWorker = (stackTop, tlsBase) => {
       const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-      w.postMessage({ kind: 'init', module, memory, stackTop, tlsBase, avail: pool.availSab });
+      w.postMessage({ kind: 'init', module, memory, stackTop, tlsBase, avail: pool.availSab, sharedMods: snapshotSharedMods() });
       return w;
     };
     const acquireWorker = (cfg) => {
@@ -641,13 +683,18 @@ export function makeRunner({ module, memory, ex }) {
           else settle();
         };
         const startWorker = (cfg) => {
-          started++;
+          if (cfg.role !== 'x2preemit') started++;
           const w = acquireWorker(cfg);
-          if (cfg.role === 'x2thread') threads.add(w);
+          if (cfg.role === 'x2thread' || cfg.role === 'x2preemit') threads.add(w);
           else root = w;
           w.onmessage = (e) => {
             const m = e.data;
-            if (m.kind === 'x2spawn') {
+            if (m.kind === 'compiledMod') {
+              if (m.key && m.mod) {
+                broadcastCompiledMod(m.key, m.mod, w);
+                scheduleEmitDrain();
+              }
+            } else if (m.kind === 'x2spawn') {
               // A thread of the run: the boxed closure at `start`, on a Worker of its own, with the
               // detached child's memory its window lives in, if any (B6-3c).
               if (m.x2Mem) childMems++;
@@ -717,19 +764,21 @@ export function makeRunner({ module, memory, ex }) {
           let webgpuPort = null;
           const capPorts = [];
           const transfer = [];
-          if (webgpuWorker) {
-            const ch = new MessageChannel();
-            webgpuWorker.attachPort(ch.port1);
-            webgpuPort = ch.port2;
-            transfer.push(ch.port2);
-          }
-          if (pinnedCaps) {
-            const entries = pinnedCaps instanceof Map ? pinnedCaps.entries() : Object.entries(pinnedCaps);
-            for (const [slot, attach] of entries) {
+          if (cfg.role !== 'x2preemit') {
+            if (webgpuWorker) {
               const ch = new MessageChannel();
-              attach(ch.port1);
-              capPorts.push([Number(slot), ch.port2]);
+              webgpuWorker.attachPort(ch.port1);
+              webgpuPort = ch.port2;
               transfer.push(ch.port2);
+            }
+            if (pinnedCaps) {
+              const entries = pinnedCaps instanceof Map ? pinnedCaps.entries() : Object.entries(pinnedCaps);
+              for (const [slot, attach] of entries) {
+                const ch = new MessageChannel();
+                attach(ch.port1);
+                capPorts.push([Number(slot), ch.port2]);
+                transfer.push(ch.port2);
+              }
             }
           }
           w.postMessage({
@@ -743,15 +792,21 @@ export function makeRunner({ module, memory, ex }) {
             tierupCell,
             seedLen,
             stream: !!onOutput,
-            capModule,
+            capModule: cfg.role === 'x2preemit' ? null : capModule,
+            capFallback: cfg.role === 'x2preemit' ? false : !!(capModule && onCap),
             webgpuPort,
             capPorts: capPorts.length ? capPorts : null,
+            sharedMods: snapshotSharedMods(),
             start: cfg.start,
             x2Mem: cfg.x2Mem,
             x2MemId: cfg.x2MemId,
             x2MemMeta: cfg.x2MemMeta,
           }, transfer);
         };
+        // #3589: kick off 1 background Stage 4 PIC pre-emit Worker alongside root boot when
+        // uncached PIC libraries are staged, so PIC emission + V8 compile overlap root/sibling boot.
+        const wantPreemit = tierup && typeof ex.temen_x2_preemit_count === 'function' && ex.temen_x2_preemit_count() > 0;
+        if (wantPreemit) startWorker({ role: 'x2preemit' });
         // The run starts on a Worker of its own (the page can't Atomics.wait).
         startWorker({ role: 'x2root' });
       });
@@ -759,6 +814,10 @@ export function makeRunner({ module, memory, ex }) {
       return { value, exit, started, reused, tierups, childMems };
     } finally {
       finished = true;
+      if (emitDrainTimer !== null) {
+        clearTimeout(emitDrainTimer);
+        emitDrainTimer = null;
+      }
       if (unlisten) unlisten();
       if (root) {
         tornDown = true;
@@ -775,6 +834,9 @@ export function makeRunner({ module, memory, ex }) {
         drainPool(pool);
       }
       for (const id of held.keys()) releaseForeign(memory, id);
+      if (emitCache && !pool.broken) {
+        drainEmitCacheOutbox(ex, memory).catch(() => {});
+      }
       if (!pool.broken && typeof ex.temen_par_dealloc === 'function') {
         for (const [p, len] of parAllocs) ex.temen_par_dealloc(p, len);
       }

@@ -820,6 +820,9 @@ pub struct Code {
     pub func_block_spans: Vec<(u32, u32)>,
     /// Flat per-block `(start, end)` spans into each function's flat value space.
     pub block_val_spans: Vec<(u32, u32)>,
+    /// Optional precomputed content digest for tier-up program registration (`#3589`) so
+    /// embedders that already hashed the wire bytes avoid re-encoding the `Module` AST.
+    pub module_digest: Option<[u8; 32]>,
 }
 
 impl Code {
@@ -875,19 +878,23 @@ fn func_sig(m: &Module, ty: u32) -> Result<&FuncType, CompileError> {
 
 struct BcPicIndex {
     layout: temen_ir::PicLayout,
-    data_sym_idx: std::collections::HashMap<(String, bool), u32>,
+    data_sym_idx: std::collections::HashMap<String, u32>,
+    tls_sym_idx: std::collections::HashMap<String, u32>,
     ref_sym_idx: std::collections::HashMap<String, u32>,
     call_sym_idx: std::collections::HashMap<u32, u32>,
 }
 
 impl BcPicIndex {
     fn from_layout(layout: temen_ir::PicLayout) -> Self {
-        let data_sym_idx = layout
-            .data_syms
-            .iter()
-            .enumerate()
-            .map(|(i, k)| (k.clone(), i as u32))
-            .collect();
+        let mut data_sym_idx = std::collections::HashMap::new();
+        let mut tls_sym_idx = std::collections::HashMap::new();
+        for (i, (name, tls)) in layout.data_syms.iter().enumerate() {
+            if *tls {
+                tls_sym_idx.insert(name.clone(), i as u32);
+            } else {
+                data_sym_idx.insert(name.clone(), i as u32);
+            }
+        }
         let ref_sym_idx = layout
             .ref_syms
             .iter()
@@ -903,6 +910,7 @@ impl BcPicIndex {
         Self {
             layout,
             data_sym_idx,
+            tls_sym_idx,
             ref_sym_idx,
             call_sym_idx,
         }
@@ -1046,6 +1054,7 @@ fn compile_module_inner(
         func_reg_types,
         func_block_spans,
         block_val_spans,
+        module_digest: None,
     })
 }
 
@@ -2056,13 +2065,13 @@ fn compile_func(
                     let Some(pi) = pic_index else {
                         return Err(CompileError::Unsupported("link-form op"));
                     };
-                    let name = core::str::from_utf8(f.sym(*name))
-                        .unwrap_or_default()
-                        .to_string();
-                    let &sym_idx = pi
-                        .data_sym_idx
-                        .get(&(name, *tls))
-                        .ok_or(CompileError::Unsupported("data.sym"))?;
+                    let name = core::str::from_utf8(f.sym(*name)).unwrap_or_default();
+                    let map = if *tls {
+                        &pi.tls_sym_idx
+                    } else {
+                        &pi.data_sym_idx
+                    };
+                    let &sym_idx = map.get(name).ok_or(CompileError::Unsupported("data.sym"))?;
                     BcOp::PicDataSym {
                         dst,
                         sym_idx,

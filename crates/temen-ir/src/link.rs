@@ -1611,11 +1611,10 @@ impl PicLayout {
     /// Build the canonical deterministic GOT layout for `m`.
     pub fn from_module(m: &Module) -> Self {
         let mut data_syms: Vec<(String, bool)> = Vec::new();
-        let mut data_seen: alloc::collections::BTreeSet<(String, bool)> =
+        let mut data_seen: alloc::collections::BTreeSet<(&str, bool)> =
             alloc::collections::BTreeSet::new();
         let mut ref_syms: Vec<String> = Vec::new();
-        let mut ref_seen: alloc::collections::BTreeSet<String> =
-            alloc::collections::BTreeSet::new();
+        let mut ref_seen: alloc::collections::BTreeSet<&str> = alloc::collections::BTreeSet::new();
         let mut call_syms: Vec<u32> = Vec::new();
         let mut call_seen: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
         let mut uses_data_top = false;
@@ -1624,20 +1623,15 @@ impl PicLayout {
             for inst in f.iter_insts() {
                 match *inst {
                     Inst::DataSym { name, tls, .. } => {
-                        let name = core::str::from_utf8(f.sym(name))
-                            .unwrap_or_default()
-                            .to_string();
-                        let key = (name.clone(), tls);
-                        if data_seen.insert(key) {
-                            data_syms.push((name, tls));
+                        let name = core::str::from_utf8(f.sym(name)).unwrap_or_default();
+                        if data_seen.insert((name, tls)) {
+                            data_syms.push((name.to_string(), tls));
                         }
                     }
                     Inst::RefSym { name } => {
-                        let name = core::str::from_utf8(f.sym(name))
-                            .unwrap_or_default()
-                            .to_string();
-                        if ref_seen.insert(name.clone()) {
-                            ref_syms.push(name);
+                        let name = core::str::from_utf8(f.sym(name)).unwrap_or_default();
+                        if ref_seen.insert(name) {
+                            ref_syms.push(name.to_string());
                         }
                     }
                     Inst::CallSym { import, .. } => {

@@ -889,6 +889,18 @@ pub fn compile_bytecode(module: &Module) -> Result<Engine, BuildError> {
     Ok(Engine::Bytecode(Arc::new(code)))
 }
 
+/// Compile an already-verified, `Arc`-wrapped [`Module`] to `Engine::Bytecode` without re-verifying
+/// or cloning the IR AST (`#3589`), optionally attaching a precomputed content digest for tier-up
+/// program registration.
+pub fn compile_bytecode_verified_arc(
+    module: Arc<Module>,
+    module_digest: Option<[u8; 32]>,
+) -> Result<Engine, BuildError> {
+    let mut code = temen_bytecode::compile_module_arc(module).map_err(BuildError::Compile)?;
+    code.module_digest = module_digest;
+    Ok(Engine::Bytecode(Arc::new(code)))
+}
+
 /// Decode, verify, and compile wire-encoded runnable module bytes to `Engine::Bytecode` (`#3470`,
 /// `#3473` zero-clone `Arc<Module>` hand-off).
 pub fn compile_bytecode_from_wire(wire: &[u8]) -> Result<Engine, BuildError> {
