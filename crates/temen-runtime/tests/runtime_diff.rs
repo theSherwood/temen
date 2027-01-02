@@ -4362,3 +4362,539 @@ block 0 () {{
         }
     }
 }
+
+/// `#2938` + `#3042`: `setjmp` checkpoints cap cleanly at `MAX_SETJMPS` (`Trap::StackOverflow`)
+/// across `OpOracle`, `Engine::Bytecode`, and `Engine::Cranelift`, and per-Context tokens start
+/// deterministically at `SETJMP_INITIAL_TOKEN` with zero cross-domain counter leak.
+#[test]
+fn setjmp_cap_and_per_context_tokens_2938_3042() {
+    let cap_plus_one = temen_ir::MAX_SETJMPS + 1;
+    let loop_src = format!(
+        r#"memory 16
+func () -> (i64) {{
+block 0 () {{
+  vi0 = i64.const 0
+  br 1 (vi0)
+}}
+block 1 (vi: i64) {{
+  vlim = i64.const {cap_plus_one}
+  vdone = i64.ge_u vi vlim
+  br_if vdone 3 () 2 (vi)
+}}
+block 2 (vi: i64) {{
+  vbuf = i64.const 32768
+  vr = setjmp vbuf
+  vone = i64.const 1
+  vnext = i64.add vi vone
+  br 1 (vnext)
+}}
+block 3 () {{
+  v0 = i64.const 0
+  return v0
+}}
+}}
+"#
+    );
+    let m_cap = parse(&loop_src);
+    let mut fuel = 1_000_000u64;
+    assert_eq!(
+        temen_interp::run(&m_cap, 0, &[], &mut fuel),
+        Err(temen_interp::Trap::StackOverflow),
+        "OpOracle must trap StackOverflow past MAX_SETJMPS"
+    );
+    let out_bc = run(compile_engine(&m_cap, false), 0, &[], RunConfig::default());
+    assert_eq!(
+        out_bc.exit,
+        ContextExit::Trapped(Trap::StackOverflow),
+        "Bytecode must trap StackOverflow past MAX_SETJMPS"
+    );
+    #[cfg(all(feature = "cranelift", unix))]
+    {
+        let out_jit = run(compile_engine(&m_cap, true), 0, &[], RunConfig::default());
+        assert_eq!(
+            out_jit.exit,
+            ContextExit::Trapped(Trap::StackOverflow),
+            "Cranelift must trap StackOverflow past MAX_SETJMPS"
+        );
+    }
+
+    // `#3042`: per-Context deterministic token matches across engines and repeated runs.
+    let tok_src = r#"memory 16
+func () -> (i64) {
+block 0 () {
+  vbuf = i64.const 32768
+  vr = setjmp vbuf
+  br 1 ()
+}
+block 1 () {
+  vbuf2 = i64.const 32768
+  vtok = i64.load vbuf2
+  return vtok
+}
+}
+"#;
+    let m_tok = parse(tok_src);
+    let expected = temen_ir::SETJMP_INITIAL_TOKEN as i64;
+    let mut fuel = 100_000u64;
+    assert_eq!(
+        temen_interp::run(&m_tok, 0, &[], &mut fuel),
+        Ok(vec![Value::I64(expected)]),
+        "OpOracle initial token"
+    );
+    for _ in 0..2 {
+        let out_bc = run(compile_engine(&m_tok, false), 0, &[], RunConfig::default());
+        assert_eq!(out_bc.exit, ContextExit::Returned(vec![expected]));
+        #[cfg(all(feature = "cranelift", unix))]
+        {
+            let out_jit = run(compile_engine(&m_tok, true), 0, &[], RunConfig::default());
+            assert_eq!(
+                out_jit.exit,
+                ContextExit::Returned(vec![expected]),
+                "Cranelift must emit deterministic per-Context token with no cross-run drift"
+            );
+        }
+    }
+}
+
+/// `#3042`: a `setjmp` token store straddling a writable page and a read-only page must trap
+/// `MemoryFault` with zero partial bytes written on both Bytecode and Cranelift.
+#[cfg(all(feature = "cranelift", unix))]
+#[test]
+fn setjmp_straddling_rw_to_ro_writes_nothing_3042() {
+    use temen_runtime::{GrantKind, InitialGrant};
+
+    let page = temen_mem::host_page_size();
+    let guard = temen_ir::module_null_guard();
+    let ro_data = guard.max(page);
+    let rw_page = ro_data + page;
+    let ro_page = rw_page + page;
+    let straddle = ro_page - 4; // 4 bytes in RW page, 4 bytes in RO page
+    let mem_log2 = (ro_page + page).next_power_of_two().trailing_zeros();
+    let src = format!(
+        r#"memory {mem_log2}
+data ro {ro_data} "memory"
+func () -> (i64) {{
+block 0 () {{
+  vmp = i64.const {ro_data}
+  vml = i64.const 6
+  vas = self.resolve vmp vml
+  vrw = i64.const {rw_page}
+  vro = i64.const {ro_page}
+  vp = i64.const {page}
+  v55 = i32.const 85
+  mem.fill vrw v55 vp
+  vpro = i32.const 1
+  vu = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vro, vp, vpro)
+  vbuf = i64.const {straddle}
+  vr = setjmp vbuf
+  v0 = i64.const 0
+  return v0
+}}
+}}
+"#
+    );
+    let m = parse(&src);
+    for (label, clif) in [("bytecode", false), ("cranelift", true)] {
+        let cfg = RunConfig {
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&m, clif), 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Trapped(Trap::MemoryFault),
+            "{label}: straddling RW->RO setjmp must trap MemoryFault"
+        );
+        let mem = out.memory.as_ref().expect("memory captured");
+        let mut tail = [0u8; 4];
+        mem.read_bytes(straddle, &mut tail)
+            .expect("RW tail readable");
+        assert_eq!(
+            tail, [0x55; 4],
+            "{label}: RW half of straddling setjmp store must stay untouched"
+        );
+    }
+}
+
+/// `#2976`: large (> 4 KiB) overlapping forward and backward `mem.copy` over an aliased
+/// `SharedRegion` window preserves exact `memmove` semantics using a constant-size stack buffer.
+#[test]
+fn aliased_mem_copy_large_overlap_forward_and_backward_2976() {
+    use temen_kernel::MemSpaceId;
+    use temen_runtime::{GrantKind, InitialGrant, RuntimeSharedRegion};
+
+    let gran = temen_mem::host_region_granularity().max(temen_mem::host_page_size());
+    let guard = temen_ir::module_null_guard();
+    let ro = guard.max(gran);
+    let base = (ro + gran).next_multiple_of(gran);
+    let region_len = gran.max(32 * 1024);
+    let copy_len = 12 * 1024u64; // > 4 KiB stack buffer
+    let mem_log2 = (base + region_len + gran)
+        .next_power_of_two()
+        .trailing_zeros();
+    let src = format!(
+        r#"memory {mem_log2}
+data ro {ro} "reg"
+func () -> (i64) {{
+block 0 () {{
+  vnp = i64.const {ro}
+  vnl = i64.const 3
+  vr = self.resolve vnp vnl
+  vbase = i64.const {base}
+  vzero = i64.const 0
+  vlen = i64.const {region_len}
+  vprot = i32.const 3
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr (vbase, vzero, vlen, vprot)
+  v0 = i64.const 0
+  br 1 (v0)
+}}
+block 1 (vi: i64) {{
+  vlim = i64.const 20480
+  vdone = i64.ge_u vi vlim
+  br_if vdone 3 () 2 (vi)
+}}
+block 2 (vi: i64) {{
+  vbase = i64.const {base}
+  vp = i64.add vbase vi
+  vmod = i64.const 251
+  vrem = i64.rem_u vi vmod
+  vb = i32.wrap_i64 vrem
+  i32.store8 vp vb
+  vone = i64.const 1
+  vnext = i64.add vi vone
+  br 1 (vnext)
+}}
+block 3 () {{
+  vbase = i64.const {base}
+  v1k = i64.const 1024
+  v12k = i64.const {copy_len}
+  vd1 = i64.add vbase v1k
+  mem.copy vd1 vbase v12k
+  v512 = i64.const 512
+  vd2 = i64.add vbase v512
+  mem.copy vd2 vd1 v12k
+  v0 = i64.const 0
+  br 4 (v0, v0)
+}}
+block 4 (vi: i64, vacc: i64) {{
+  vlim = i64.const {copy_len}
+  vdone = i64.ge_u vi vlim
+  br_if vdone 6 (vacc) 5 (vi, vacc)
+}}
+block 5 (vi: i64, vacc: i64) {{
+  vbase = i64.const {base}
+  v512 = i64.const 512
+  vp0 = i64.add vbase v512
+  vp = i64.add vp0 vi
+  vb = i32.load8_u vp
+  vbe = i64.extend_i32_u vb
+  vacc2 = i64.add vacc vbe
+  vone = i64.const 1
+  vnext = i64.add vi vone
+  br 4 (vnext, vacc2)
+}}
+block 6 (vacc: i64) {{
+  return vacc
+}}
+}}
+"#
+    );
+    let expected: i64 = (0..copy_len as i64).map(|i| i % 251).sum();
+    let m = parse(&src);
+    for (label, mode, clif) in [
+        ("bc-coop", RunMode::Cooperative, false),
+        ("bc-par", RunMode::Parallel, false),
+        #[cfg(feature = "cranelift")]
+        ("cranelift", RunMode::Parallel, true),
+    ] {
+        let backing = RuntimeSharedRegion::try_new_embedder(region_len, 1, MemSpaceId(1), false)
+            .expect("shared region");
+        let cfg = RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "reg".into(),
+                kind: GrantKind::SharedRegion(backing),
+            }],
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&m, clif), 0, &[], cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![expected]), "{label}");
+    }
+}
+
+/// `#3130`: a synchronous host capability called from inside a Cranelift run (including inside a
+/// `GuestFiber`) can execute a nested Cranelift run on the same OS thread without clobbering the
+/// outer run's `CARRIER` frame, `ctx_stack`, `CURRENT_CTX_FAST`, or `LaneGuard`.
+#[cfg(all(feature = "cranelift", unix))]
+#[test]
+fn cranelift_nested_run_in_sync_cap_restores_outer_carrier_3130() {
+    use temen_runtime::{Engine, GrantKind, InitialGrant};
+
+    struct NestedRunCap {
+        inner: Engine,
+    }
+    impl CapHandler for NestedRunCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            match op {
+                0 => {
+                    let out = run(self.inner.clone(), 0, &[args[0]], RunConfig::default());
+                    match out.exit {
+                        ContextExit::Returned(v) => CapOutcome::Ready(v),
+                        other => panic!("nested run failed: {other:?}"),
+                    }
+                }
+                _ => CapOutcome::Trap(Trap::CapFault),
+            }
+        }
+    }
+
+    let inner_mod = parse(
+        r#"memory 16
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v10 = i64.const 10
+  vr = i64.add x v10
+  return vr
+}
+}
+"#,
+    );
+    let ro = temen_ir::module_null_guard().max(temen_mem::host_page_size());
+    let outer_mod = parse(&format!(
+        r#"memory 16
+data ro {ro} "nest"
+func (i64, i64) -> (i64) {{
+block 0 (a0: i64, a1: i64) {{
+  vp = i64.const {ro}
+  vl = i64.const 4
+  vh = self.resolve vp vl
+  vn = call.cap 200 0 (i64) -> (i64) vh (a0)
+  vs = suspend vn
+  vr = i64.add vs a1
+  return vr
+}}
+}}
+func () -> (i64) {{
+block 0 () {{
+  vf = ref.func 0
+  v7 = i64.const 7
+  vk = cont.new vf v7
+  v5 = i64.const 5
+  vst1, vv1 = cont.resume vk v5
+  v20 = i64.const 20
+  vst2, vv2 = cont.resume vk v20
+  vsum = i64.add vv1 vv2
+  return vsum
+}}
+}}
+"#
+    ));
+    let caps = Arc::new(NestedRunCap {
+        inner: compile_engine(&inner_mod, true),
+    });
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        caps,
+        initial_grants: vec![InitialGrant {
+            name: "nest".into(),
+            kind: GrantKind::Host {
+                type_id: 200,
+                inner_handle: 0,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let out = run(compile_engine(&outer_mod, true), 1, &[], cfg);
+    // inner(7) = 17 (suspended), then resume(20) returns 20 + 5 = 25; total = 17 + 25 = 42.
+    assert_eq!(out.exit, ContextExit::Returned(vec![42]));
+}
+
+/// `#2388`: if host code panics on a forked twin's OS thread, `DomainUnwindGuard` retires the
+/// twin with `Trap::ThreadFault` so a waiting parent is woken instead of hanging forever.
+#[test]
+fn fork_twin_panic_retires_domain_without_hanging_parent_2388() {
+    use std::sync::Mutex;
+    use temen_kernel::{DomainControl, LifecycleHooks, WakeReason};
+    use temen_runtime::{CapResult, CloneDomainPlan, ForkedTwin, GrantKind, InitialGrant};
+
+    const WAIT_ID: WaitableId = WaitableId(99_001);
+
+    struct PanicTwinCap {
+        ctl: Arc<Mutex<Option<DomainControl>>>,
+        twin_exited: Arc<AtomicBool>,
+    }
+    impl CapHandler for PanicTwinCap {
+        fn call(
+            &self,
+            _: DomainId,
+            _: ContextId,
+            _: i32,
+            _: u32,
+            _: u32,
+            _: &[i64],
+            _: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            CapOutcome::Trap(Trap::CapFault)
+        }
+        fn call_ex(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapResult {
+            match op {
+                0 => {
+                    // Fork: twin's `on_domain_exit` wakes parent on WAIT_ID, while op 1 on the
+                    // twin intentionally panics inside host code.
+                    let parent_ctl = Arc::clone(&self.ctl);
+                    let exited = Arc::clone(&self.twin_exited);
+                    let panic_cap: Arc<dyn CapHandler> = Arc::new(PanicOnOp1);
+                    let hooks: Arc<dyn LifecycleHooks> =
+                        Arc::new(WakeOnExit { parent_ctl, exited });
+                    CapResult::CloneDomain(Box::new(CloneDomainPlan {
+                        fork_factory: Box::new(move |_pid, _did, _ctl, _waits| {
+                            Some(ForkedTwin {
+                                hooks: Arc::clone(&hooks),
+                                caps: Arc::clone(&panic_cap),
+                                abandon: None,
+                            })
+                        }),
+                        child_pid: None,
+                    }))
+                }
+                1 => CapResult::Kernel(CapOutcome::Ready(vec![0])),
+                2 => {
+                    if self.twin_exited.load(Ordering::Acquire) {
+                        CapResult::Kernel(CapOutcome::Ready(vec![77]))
+                    } else {
+                        CapResult::Kernel(CapOutcome::Park {
+                            key: WaitKey::Object(WAIT_ID),
+                            deadline: None,
+                            interruptible: false,
+                        })
+                    }
+                }
+                _ => CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)),
+            }
+        }
+        fn still_waiting(&self, key: WaitKey) -> bool {
+            key == WaitKey::Object(WAIT_ID) && !self.twin_exited.load(Ordering::Acquire)
+        }
+    }
+
+    struct PanicOnOp1;
+    impl CapHandler for PanicOnOp1 {
+        fn call(
+            &self,
+            _: DomainId,
+            _: ContextId,
+            _: i32,
+            _: u32,
+            op: u32,
+            _: &[i64],
+            _: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            if op == 1 {
+                panic!("simulated host panic on fork twin thread (#2388)");
+            }
+            CapOutcome::Ready(vec![0])
+        }
+    }
+
+    struct WakeOnExit {
+        parent_ctl: Arc<Mutex<Option<DomainControl>>>,
+        exited: Arc<AtomicBool>,
+    }
+    impl LifecycleHooks for WakeOnExit {
+        fn on_domain_exit(&self, _domain: DomainId, _exit: &ContextExit) {
+            self.exited.store(true, Ordering::Release);
+            if let Some(ctl) = self.parent_ctl.lock().unwrap().as_ref() {
+                ctl.notify_object_all(WAIT_ID, WakeReason::Ready);
+            }
+        }
+    }
+
+    let ro = temen_ir::module_null_guard().max(temen_mem::host_page_size());
+    let prog = parse(&format!(
+        r#"memory 16
+data ro {ro} "proc"
+func () -> (i64) {{
+block 0 () {{
+  vp = i64.const {ro}
+  vl = i64.const 4
+  vh = self.resolve vp vl
+  vpid = call.cap 100 0 () -> (i64) vh ()
+  v0 = i64.const 0
+  vis_child = i64.eq vpid v0
+  br_if vis_child 1 (vh) 2 (vh)
+}}
+block 1 (vh: cap) {{
+  vr = call.cap 100 1 () -> (i64) vh ()
+  return vr
+}}
+block 2 (vh: cap) {{
+  vw = call.cap 100 2 () -> (i64) vh ()
+  return vw
+}}
+}}
+"#
+    ));
+
+    let modes: Vec<(&str, bool)> = {
+        #[allow(unused_mut)]
+        let mut v = vec![("bc-par", false)];
+        #[cfg(all(feature = "cranelift", unix))]
+        v.push(("cranelift", true));
+        v
+    };
+    for (label, clif) in modes {
+        let ctl = Arc::new(Mutex::new(None));
+        let ctl_cb = Arc::clone(&ctl);
+        let twin_exited = Arc::new(AtomicBool::new(false));
+        let caps = Arc::new(PanicTwinCap {
+            ctl,
+            twin_exited: Arc::clone(&twin_exited),
+        });
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            caps,
+            initial_grants: vec![InitialGrant {
+                name: "proc".into(),
+                kind: GrantKind::Host {
+                    type_id: 100,
+                    inner_handle: 0,
+                },
+            }],
+            on_domain_created: Some(Arc::new(move |_, c| {
+                *ctl_cb.lock().unwrap() = Some(c);
+            })),
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&prog, clif), 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![77]),
+            "{label}: parent must wake and return 77 when twin panics"
+        );
+        assert!(twin_exited.load(Ordering::Acquire), "{label}: twin exited");
+    }
+}

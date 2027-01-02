@@ -1120,7 +1120,7 @@ impl KernelCapturedFrames {
             kind,
             frames: self.frames,
             setjmps: Vec::new(),
-            next_setjmp_token: 0x5E71_0001,
+            next_setjmp_token: temen_ir::SETJMP_INITIAL_TOKEN,
             upcall_depths: self.upcall_depths,
             pending_resume: self.pending_resume,
             entry_pending_safepoint: false,
@@ -4916,6 +4916,7 @@ struct KernelFiberInner {
     bridge_init: bool,
     yield_slot: FiberYieldSlot,
     setjmp_table: KernelSetJmpTable,
+    serve_args: Vec<i64>,
     serve_results: Vec<i64>,
     is_serve: bool,
     _memory: Option<Arc<KernelMemory>>,
@@ -4958,6 +4959,7 @@ impl KernelFiberInner {
                 yielder: core::cell::Cell::new(core::ptr::null()),
             },
             setjmp_table: KernelSetJmpTable::new(),
+            serve_args: Vec::new(),
             serve_results: Vec::new(),
             is_serve: false,
             _memory: None,
@@ -5007,6 +5009,7 @@ unsafe fn release_fiber_inner(raw: *mut KernelFiberInner) {
     (*raw)._module = None;
     (*raw)._fn_table = None;
     (*raw).setjmp_table.reset();
+    (*raw).serve_args.clear();
     (*raw).serve_results.clear();
     (*raw).is_serve = false;
     (*raw).started = false;
@@ -5179,7 +5182,10 @@ impl KernelFiber {
                 (&raw mut (*raw).yield_slot) as usize,
             )
         };
-        let mod_clone = Arc::clone(&module);
+        // `#3048`: keep the sole `Arc<CompiledKernelModule>` on `KernelFiberInner._module` (dropped
+        // after `fiber` in `release_fiber_inner`), passing only a raw address into the
+        // non-unwinding `Fiber::new` closure so abandoned parked fibers leak zero `Arc` refs.
+        let mod_addr = Arc::as_ptr(&module) as usize;
         unsafe {
             (*raw)._module = Some(module);
         }
@@ -5200,7 +5206,8 @@ impl KernelFiber {
             unsafe {
                 (*vm_ptr).stack_limit = guard_stack_limit(y.stack_low());
             }
-            match unsafe { mod_clone.call_fiber_entry(func_idx, vm_ptr, arg0, first_arg as i64) } {
+            let mod_ref = unsafe { &*(mod_addr as *const CompiledKernelModule) };
+            match unsafe { mod_ref.call_fiber_entry(func_idx, vm_ptr, arg0, first_arg as i64) } {
                 Ok(v) => v as u64,
                 Err(t) => {
                     unsafe {
@@ -5257,10 +5264,14 @@ impl KernelFiber {
         });
         let raw = alloc_fiber_inner();
         let mem_base_addr = memory.base() as usize;
-        let (vmctx_addr, slot_addr, res_addr) = unsafe {
+        let (vmctx_addr, slot_addr, args_addr, res_addr) = unsafe {
             (*raw).bridge_holder.write(KernelBridgeHolder::new(bridge));
             (*raw).bridge_init = true;
             (*raw).setjmp_table.reset();
+            // `#3048`: store `serve_args` on `KernelFiberInner` (cleared in `release_fiber_inner`)
+            // rather than moving a `Vec<i64>` into the non-unwinding `Fiber::new` closure.
+            (*raw).serve_args.clear();
+            (*raw).serve_args.extend_from_slice(&args);
             (*raw).serve_results.clear();
             (*raw).serve_results.resize(usize::from(nresults), 0i64);
             let (cap_fast_tramp, cap_fast_data) =
@@ -5298,6 +5309,7 @@ impl KernelFiber {
             (
                 (&raw mut (*raw).vmctx) as usize,
                 (&raw mut (*raw).yield_slot) as usize,
+                (&raw const (*raw).serve_args) as usize,
                 (&raw mut (*raw).serve_results) as usize,
             )
         };
@@ -5307,6 +5319,7 @@ impl KernelFiber {
             let y_ptr = y as *const temen_fiber::Yielder;
             let s_ptr = slot_addr as *const FiberYieldSlot;
             let vm_ptr = vmctx_addr as *mut KernelVmCtx;
+            let args_vec = args_addr as *const Vec<i64>;
             let res_ptr = res_addr as *mut Vec<i64>;
             unsafe {
                 (*s_ptr).yielder.set(y_ptr);
@@ -5323,10 +5336,10 @@ impl KernelFiber {
                 } else {
                     (*res_ptr).as_mut_ptr()
                 };
-                let args_ptr = if args.is_empty() {
+                let args_ptr = if (*args_vec).is_empty() {
                     core::ptr::null()
                 } else {
-                    args.as_ptr()
+                    (*args_vec).as_ptr()
                 };
                 f(
                     args_ptr,
@@ -6661,8 +6674,6 @@ mod ksetjmp {
         _setjmp as *const ()
     }
 
-    static KTOKEN: AtomicU64 = AtomicU64::new(1);
-
     #[repr(C, align(16))]
     struct JmpBufCell(UnsafeCell<[u8; 512]>);
 
@@ -6695,6 +6706,9 @@ mod ksetjmp {
     pub(super) struct KernelSetJmpTable {
         slots: Vec<Checkpoint>,
         live: usize,
+        /// Per-Context token counter (`#3042`): never leaks cross-domain counts and matches
+        /// `OpOracle` and `Engine::Bytecode` (`temen_ir::SETJMP_INITIAL_TOKEN`).
+        next_token: u64,
     }
 
     impl KernelSetJmpTable {
@@ -6702,15 +6716,23 @@ mod ksetjmp {
             Self {
                 slots: Vec::new(),
                 live: 0,
+                next_token: temen_ir::SETJMP_INITIAL_TOKEN,
             }
         }
 
         pub(super) fn reset(&mut self) {
             self.live = 0;
+            self.next_token = temen_ir::SETJMP_INITIAL_TOKEN;
         }
 
         pub(super) fn is_empty(&self) -> bool {
             self.live == 0
+        }
+
+        fn alloc_token(&mut self) -> u64 {
+            let token = self.next_token;
+            self.next_token = token.wrapping_add(1).max(1);
+            token
         }
 
         fn push(
@@ -6759,10 +6781,21 @@ mod ksetjmp {
             ctx.raise_trap(Trap::MemoryFault);
             return false;
         }
+        let page = mem::page_size() as u64;
+        // `#3042`: pre-check writability of both pages when an 8-byte token straddles a page
+        // boundary so a RW→RO straddling store traps cleanly with zero partial bytes written
+        // (matching `OpOracle`, `Engine::Bytecode`, and `krt_mem_copy` `#3004`).
+        if !ctx.runtime_ctx.is_null() && (at / page) != ((at + 7) / page) {
+            let holder = &*(ctx.runtime_ctx as *const KernelBridgeHolder);
+            if holder.bridge.check_bulk_span(at, 8, true).is_err() {
+                ctx.raise_trap(Trap::MemoryFault);
+                return false;
+            }
+        }
         let w = crate::Window {
             base: ctx.mem_base,
             mapped,
-            reserved: ctx.mem_reserved.max(mem::page_size() as u64),
+            reserved: ctx.mem_reserved.max(page),
         };
         let bytes = val.to_le_bytes();
         let mut acc = mem::Access::Copy {
@@ -6811,16 +6844,20 @@ mod ksetjmp {
         buf: u64,
     ) -> *mut c_void {
         let ctx = &*vmctx;
-        let token = KTOKEN.fetch_add(1, Ordering::Relaxed);
-        if !guest_store_u64(ctx, buf, token) {
-            return KSCRATCH.with(|s| s.as_ptr());
-        }
         if ctx.setjmp_table.is_null() {
             ctx.raise_trap(Trap::Malformed);
             return KSCRATCH.with(|s| s.as_ptr());
         }
         let tbl = &mut *(ctx.setjmp_table as *mut KernelSetJmpTable);
         tbl.leave((fp as usize).saturating_sub(1));
+        if tbl.live >= temen_ir::MAX_SETJMPS {
+            ctx.raise_trap(Trap::StackOverflow);
+            return KSCRATCH.with(|s| s.as_ptr());
+        }
+        let token = tbl.alloc_token();
+        if !guest_store_u64(ctx, buf, token) {
+            return KSCRATCH.with(|s| s.as_ptr());
+        }
         tbl.push(
             token,
             fp as usize,
@@ -19969,5 +20006,178 @@ block 5 () {
                 .check_bulk_span(ro_off + page as u64, page as u64, true)
                 .is_ok());
         }
+    }
+
+    /// `#3048`: Dropping an unstarted or mid-yield parked [`KernelFiber`] (both `try_new` and
+    /// `try_new_serve`) must not leak the `Arc<CompiledKernelModule>` or `serve_args` because the
+    /// non-unwinding `Fiber::new` closure no longer owns them.
+    #[cfg(fiber_rt)]
+    #[test]
+    fn abandoned_fiber_drops_module_arc_without_leak_3048() {
+        use temen_ir::{Func, Inst, Memory, Terminator, ValType};
+
+        struct YieldBridge;
+        impl KernelBridge for YieldBridge {
+            fn on_poll(&self, _: u64, _: u32, _: &mut FuelCell) -> Result<PollOutcome, Trap> {
+                Ok(PollOutcome::Continue)
+            }
+            fn on_fuel_refill(&self, _: &mut FuelCell) -> Result<(), Trap> {
+                Err(Trap::OutOfFuel)
+            }
+            fn futex_wait(
+                &self,
+                _: u64,
+                _: i64,
+                _: bool,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, BridgeErr> {
+                Err(Trap::MemoryFault.into())
+            }
+            fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
+                Err(Trap::MemoryFault)
+            }
+            fn thread_spawn(
+                &self,
+                _: u32,
+                _: u32,
+                _: i64,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), BridgeErr> {
+                Err(Trap::ThreadFault.into())
+            }
+            fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn fiber_resume(
+                &self,
+                _: i64,
+                _: i64,
+                _: bool,
+                _: &mut FuelCell,
+                _: &mut i64,
+            ) -> Result<(i32, i64), BridgeErr> {
+                Err(Trap::FiberFault.into())
+            }
+            fn fiber_suspend(&self, val: i64) -> Result<i64, BridgeErr> {
+                suspend_current_fiber(val).ok_or_else(|| Trap::FiberFault.into())
+            }
+            fn cap_call(
+                &self,
+                _: i32,
+                _: u32,
+                _: u32,
+                _: &[i64],
+                _: &mut [i64],
+                _: u32,
+                _: &mut FuelCell,
+                _: &mut i64,
+            ) -> Result<BridgeCapOutcome, Trap> {
+                Err(Trap::CapFault)
+            }
+        }
+
+        let mut m = IrModule {
+            memory: Some(Memory { size_log2: 16 }),
+            ..Default::default()
+        };
+        // f0(arg0: i64, first_resume: i64) -> i64: yields `first_resume`, then returns `99`.
+        let mut f0 = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+        let r = f0.push_vals(&[3]);
+        f0.push_block(
+            0,
+            &[ValType::I64, ValType::I64],
+            &[Inst::Suspend { value: 1 }, Inst::ConstI64(99)],
+            Terminator::Return(r),
+        );
+        m.funcs.push(f0);
+        // f1(a: i64, b: i64) -> (i64, i64): serve-handler shape for `try_new_serve`.
+        let mut f1 = Func::new(
+            vec![ValType::I64, ValType::I64],
+            vec![ValType::I64, ValType::I64],
+        );
+        let r1 = f1.push_vals(&[0, 1]);
+        f1.push_block(
+            0,
+            &[ValType::I64, ValType::I64],
+            &[],
+            Terminator::Return(r1),
+        );
+        m.funcs.push(f1);
+        temen_verify::verify_module(&m).expect("verify");
+
+        let km = Arc::new(compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile"));
+        let mem_win = KernelMemory::try_new(16, &[]).expect("alloc mem");
+        let poll = AtomicU64::new(0);
+        assert_eq!(Arc::strong_count(&km), 1);
+
+        // 1. Unstarted `try_new` fiber dropped immediately.
+        {
+            let _f = KernelFiber::try_new(
+                Arc::clone(&km),
+                0,
+                10,
+                Arc::clone(&mem_win),
+                &poll,
+                Arc::new(YieldBridge),
+            )
+            .expect("try_new");
+            assert_eq!(Arc::strong_count(&km), 2);
+        }
+        assert_eq!(
+            Arc::strong_count(&km),
+            1,
+            "unstarted try_new fiber leaked CompiledKernelModule Arc"
+        );
+
+        // 2. Resumed-once and parked mid-yield `try_new` fiber dropped without completing.
+        {
+            let mut f = KernelFiber::try_new(
+                Arc::clone(&km),
+                0,
+                10,
+                Arc::clone(&mem_win),
+                &poll,
+                Arc::new(YieldBridge),
+            )
+            .expect("try_new");
+            let mut fuel = FuelCell::unlimited();
+            let mut tls = 0i64;
+            let step = f.resume(42, &mut fuel, &mut tls);
+            assert!(
+                matches!(step, KernelFiberStep::Suspended(42)),
+                "expected Suspended(42), got {step:?}"
+            );
+            assert_eq!(Arc::strong_count(&km), 2);
+        }
+        assert_eq!(
+            Arc::strong_count(&km),
+            1,
+            "parked mid-yield fiber leaked CompiledKernelModule Arc"
+        );
+
+        // 3. Unstarted `try_new_serve` fiber dropped immediately.
+        {
+            let _f = KernelFiber::try_new_serve(
+                Arc::clone(&km),
+                1,
+                vec![7, 8],
+                Arc::clone(&mem_win),
+                &poll,
+                None,
+                Arc::new(YieldBridge),
+            )
+            .expect("try_new_serve");
+            assert_eq!(Arc::strong_count(&km), 2);
+        }
+        assert_eq!(
+            Arc::strong_count(&km),
+            1,
+            "unstarted try_new_serve fiber leaked CompiledKernelModule Arc"
+        );
     }
 }

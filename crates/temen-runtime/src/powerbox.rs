@@ -2221,16 +2221,13 @@ impl Powerbox {
         Ok(handle)
     }
 
-    /// Pin a capability live at exact `slot` under its pre-populated generation counter.
+    /// Pin a capability live at exact `slot` under its pre-populated generation counter (or
+    /// generation 1 if fresh). Fails closed (`-EMFILE`) if `slot >= SLOTS` or already live (`#2919`).
     pub fn pin_at(&mut self, slot: usize, entry: CapEntry, name: Option<&str>) -> Result<i32, i64> {
-        if slot >= temen_ir::handles::SLOTS {
-            return Err(errno::EMFILE);
-        }
-        if self.caps.slot_mut(slot).generation == 0 {
-            self.caps.slot_mut(slot).generation = 1;
-        }
-        self.caps.pin(slot, entry);
-        let handle = self.caps.handle(slot);
+        let handle = self
+            .caps
+            .pin_with_gen(slot, 1, entry)
+            .map_err(|_| errno::EMFILE)?;
         self.active = true;
         if let Some(n) = name {
             self.names.insert(n.to_string(), handle);
@@ -2255,7 +2252,7 @@ impl Powerbox {
     }
 
     /// Pin `entry` at the exact `(slot, generation)` of `handle` if free, otherwise allocate a
-    /// fresh slot, and register `name` if present (`#3373`).
+    /// fresh slot, and register `name` if present (`#3373`, `#2919`).
     pub(crate) fn pin_exact(
         &mut self,
         handle: i32,
@@ -2264,16 +2261,17 @@ impl Powerbox {
     ) -> Result<i32, i64> {
         let slot = temen_ir::handles::slot_of(handle);
         let gen = temen_ir::handles::generation_of(handle).max(1);
-        let pinned_h =
-            if handle >= 0 && slot < temen_ir::handles::SLOTS && self.caps.get(slot).is_none() {
-                let s = self.caps.slot_mut(slot);
-                s.generation = s.generation.max(gen);
-                s.entry = Some(entry);
-                self.active = true;
-                self.caps.handle(slot)
-            } else {
-                self.insert(entry, None)?
-            };
+        let pinned_h = if handle >= 0 {
+            match self.caps.pin_with_gen(slot, gen, entry) {
+                Ok(h) => {
+                    self.active = true;
+                    h
+                }
+                Err(entry) => self.insert(entry, None)?,
+            }
+        } else {
+            self.insert(entry, None)?
+        };
         if let Some(n) = name {
             self.names.insert(n.to_string(), pinned_h);
         }
@@ -2282,13 +2280,14 @@ impl Powerbox {
 
     /// Mark `handle`'s slot as retired/spent (`generation > generation_of(handle)`, `entry = None`)
     /// so post-thaw calls on the old handle return `-EBADF` (`Named::Spent`) cleanly without
-    /// trapping `CapFault` (`#3548`).
+    /// trapping `CapFault` (`#3548`, `#2919`).
     pub(crate) fn mark_spent(&mut self, handle: i32) {
+        if handle < 0 {
+            return;
+        }
         let slot = temen_ir::handles::slot_of(handle);
         let gen = temen_ir::handles::generation_of(handle).max(1);
-        if handle >= 0 && slot < temen_ir::handles::SLOTS && self.caps.get(slot).is_none() {
-            let s = self.caps.slot_mut(slot);
-            s.generation = s.generation.max(gen.saturating_add(1));
+        if self.caps.mark_spent(slot, gen) {
             self.active = true;
         }
     }
@@ -11349,12 +11348,14 @@ pub(crate) fn execute_fork_cranelift_frames(
     let carrier_guard = parent.enter_spawned_carrier();
     let jh = std::thread::spawn(move || {
         let _carrier = carrier_guard;
+        let mut unwind_guard = crate::driver::DomainUnwindGuard::new(Arc::clone(&child_world));
         let _ = crate::cranelift::run_cranelift_resumed_entry(
             &child_world,
             child_exec,
             parent_tls,
             Some(lane_guard),
         );
+        unwind_guard.disarm();
     });
     parent
         .runtime
@@ -11393,12 +11394,15 @@ pub(crate) fn execute_clone_caller_cranelift(
             let carrier_guard = caller.enter_spawned_carrier();
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
+                let mut unwind_guard =
+                    crate::driver::DomainUnwindGuard::new(Arc::clone(&twin_world));
                 let _ = crate::cranelift::run_cranelift_resumed_entry(
                     &twin_world,
                     twin_exec,
                     caller_tls,
                     Some(lane_guard),
                 );
+                unwind_guard.disarm();
             });
             caller
                 .runtime

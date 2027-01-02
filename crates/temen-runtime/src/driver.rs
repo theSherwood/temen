@@ -522,7 +522,7 @@ impl ThreadTable {
     }
 
     pub(crate) fn set_ctx(&mut self, slot: u16, ctx: ContextId) {
-        if let Some(ChildSlot::Thread(rec)) = self.table.slot_mut(slot as usize).entry.as_mut() {
+        if let Some(ChildSlot::Thread(rec)) = self.table.get_mut(slot as usize) {
             rec.ctx = Some(ctx);
         }
     }
@@ -540,7 +540,8 @@ impl ThreadTable {
         }
     }
 
-    /// Restore a live thread slot preserving its original generational `handle` across thaw.
+    /// Restore a live thread slot preserving its original generational `handle` across thaw
+    /// (`#2919`: fail-closed via `Table::pin_with_gen`).
     pub(crate) fn restore_running(
         &mut self,
         handle: i32,
@@ -551,19 +552,18 @@ impl ThreadTable {
         let task = self.alloc_task_id(task);
         let slot = temen_ir::handles::slot_of(handle);
         let gen = temen_ir::handles::generation_of(handle).max(1);
-        let s = self.table.slot_mut(slot);
-        s.generation = s.generation.max(gen);
-        s.entry = Some(ChildSlot::Thread(ThreadRecord {
+        let entry = ChildSlot::Thread(ThreadRecord {
             task,
             waitable,
             exit: None,
             unwound: false,
             ctx,
-        }));
+        });
+        let _ = self.table.pin_with_gen(slot, gen, entry);
         slot as u16
     }
 
-    /// Restore an already-completed unjoined thread outcome at `(slot, gen)` across thaw.
+    /// Restore an already-completed unjoined thread outcome at `(slot, gen)` across thaw (`#2919`).
     pub(crate) fn restore_completed_thread(
         &mut self,
         slot: u32,
@@ -573,25 +573,25 @@ impl ThreadTable {
         task: usize,
     ) {
         let task = self.alloc_task_id(task);
-        let s = self.table.slot_mut(slot as usize);
-        s.generation = s.generation.max(gen.max(1));
-        s.entry = Some(ChildSlot::Thread(ThreadRecord {
+        let entry = ChildSlot::Thread(ThreadRecord {
             task,
             waitable,
             exit: Some(exit),
             unwound: false,
             ctx: None,
-        }));
+        });
+        let _ = self.table.pin_with_gen(slot as usize, gen.max(1), entry);
     }
 
-    /// Restore an already-completed unjoined detached child outcome at `(slot, gen)` across thaw.
+    /// Restore an already-completed unjoined detached child outcome at `(slot, gen)` across thaw
+    /// (`#2919`).
     pub(crate) fn restore_completed_child(&mut self, slot: u32, gen: u32, exit: ContextExit) {
-        let s = self.table.slot_mut(slot as usize);
-        s.generation = s.generation.max(gen.max(1));
-        s.entry = Some(ChildSlot::CompletedChild(exit));
+        let _ = self
+            .table
+            .pin_with_gen(slot as usize, gen.max(1), ChildSlot::CompletedChild(exit));
     }
 
-    /// Restore a live thawed detached child domain at `(slot, gen)` across thaw.
+    /// Restore a live thawed detached child domain at `(slot, gen)` across thaw (`#2919`).
     pub(crate) fn restore_child_domain(
         &mut self,
         slot: u32,
@@ -599,12 +599,11 @@ impl ThreadTable {
         world: Arc<DomainWorld>,
         join_waitable: WaitableId,
     ) {
-        let s = self.table.slot_mut(slot as usize);
-        s.generation = s.generation.max(gen.max(1));
-        s.entry = Some(ChildSlot::Domain(crate::powerbox::ChildEntry {
+        let entry = ChildSlot::Domain(crate::powerbox::ChildEntry {
             world,
             join_waitable,
-        }));
+        });
+        let _ = self.table.pin_with_gen(slot as usize, gen.max(1), entry);
     }
 }
 
@@ -12362,6 +12361,7 @@ pub(crate) fn spawn_child_domain(
             let child_id = child.domain.id;
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
+                let mut unwind = DomainUnwindGuard::new(Arc::clone(&child));
                 let _ = crate::cranelift::run_cranelift_child_entry(
                     &child,
                     entry_func,
@@ -12369,6 +12369,7 @@ pub(crate) fn spawn_child_domain(
                     0,
                     lane_guard,
                 );
+                unwind.disarm();
             });
             parent
                 .runtime
@@ -12410,12 +12411,14 @@ pub(crate) fn spawn_process_domain(
             let carrier_guard = parent.enter_spawned_carrier();
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
+                let mut unwind = DomainUnwindGuard::new(Arc::clone(&child));
                 let _ = crate::cranelift::run_cranelift_entry(
                     &child,
                     entry_func,
                     &entry_args,
                     lane_guard,
                 );
+                unwind.disarm();
             });
             parent
                 .runtime
@@ -12434,6 +12437,32 @@ pub(crate) fn spawn_forked_bytecode_domain(
     lane_guard: Option<LaneGuard>,
 ) {
     spawn_bytecode_domain_inner(parent, child, child_exec, parent_tls, lane_guard, None);
+}
+
+/// RAII unwind guard for OS threads driving a forked/spawned domain (`#2388`): if host code
+/// panics before the domain finishes normally, `Drop` retires the domain with `Trap::ThreadFault`
+/// so any waiting parent (`waitpid` / `Instantiator.join`) wakes instead of hanging forever.
+pub(crate) struct DomainUnwindGuard {
+    world: Option<Arc<DomainWorld>>,
+}
+
+impl DomainUnwindGuard {
+    pub(crate) fn new(world: Arc<DomainWorld>) -> Self {
+        Self { world: Some(world) }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.world = None;
+    }
+}
+
+impl Drop for DomainUnwindGuard {
+    fn drop(&mut self) {
+        if let Some(world) = self.world.take() {
+            world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+            world.join_all_os_threads();
+        }
+    }
 }
 
 fn spawn_bytecode_domain_inner(
@@ -12469,6 +12498,7 @@ fn spawn_bytecode_domain_inner(
                 .map(|id| crate::SpawnWindow { id, hand_off: true });
             match parent.runtime.spawn_carrier(win_id, move || {
                 let _carrier = carrier_guard;
+                let mut unwind_guard = DomainUnwindGuard::new(Arc::clone(&child));
                 let mut child_exec = child_exec;
                 let leaf = attach_parallel_tierup(&child, &mut child_exec, entry, false, false);
                 let task = CarrierTask::new_root_with_tls(&child, child_exec, parent_tls);
@@ -12480,10 +12510,12 @@ fn spawn_bytecode_domain_inner(
                         .waits
                         .wake_domain(child.domain.id, WakeReason::Freeze, false);
                     child.join_all_os_threads();
+                    unwind_guard.disarm();
                     return;
                 }
                 child.finish_domain(exit);
                 child.join_all_os_threads();
+                unwind_guard.disarm();
             }) {
                 Ok(jh) => {
                     parent.runtime.push_process_thread(jh);
@@ -15412,6 +15444,7 @@ pub(crate) fn run_thawed_entry(
             .runtime
             .spawn_carrier(win_id, move || {
                 let _carrier = carrier_guard;
+                let mut unwind = DomainUnwindGuard::new(Arc::clone(&ch_run));
                 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
                 if matches!(ch_run.image().engine, Engine::Cranelift(_)) {
                     let _ = crate::cranelift::run_cranelift_resumed_child_entry(
@@ -15420,6 +15453,7 @@ pub(crate) fn run_thawed_entry(
                         task.tls,
                         Some(child_lane),
                     );
+                    unwind.disarm();
                     return;
                 }
                 let (exit, _, held_lane) = drive_parallel_task_keep_lane(
@@ -15436,6 +15470,7 @@ pub(crate) fn run_thawed_entry(
                         .waits
                         .wake_domain(ch_run.domain.id, WakeReason::Freeze, false);
                     ch_run.join_all_os_threads();
+                    unwind.disarm();
                     return;
                 }
                 ch_run.complete_child_root_with_release(exit, || drop(held_lane));
@@ -15443,6 +15478,7 @@ pub(crate) fn run_thawed_entry(
                     ch_run.join_all_os_threads();
                     ch_run.clear_fibers();
                 }
+                unwind.disarm();
             })
             .map_err(|()| RuntimeSnapshotError::Malformed("failed to spawn thawed child"))?;
         world.runtime.push_child_domain_thread(child_id, jh);
@@ -15460,6 +15496,7 @@ pub(crate) fn run_thawed_entry(
             .runtime
             .spawn_carrier(win_id, move || {
                 let _carrier = carrier_guard;
+                let mut unwind = DomainUnwindGuard::new(Arc::clone(&tw_run));
                 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
                 if matches!(tw_run.image().engine, Engine::Cranelift(_)) {
                     let _ = crate::cranelift::run_cranelift_resumed_entry(
@@ -15468,6 +15505,7 @@ pub(crate) fn run_thawed_entry(
                         task.tls,
                         Some(twin_lane),
                     );
+                    unwind.disarm();
                     return;
                 }
                 let (exit, _) = drive_parallel_task(&tw_run, CarrierId(0), task, Some(twin_lane));
@@ -15477,10 +15515,12 @@ pub(crate) fn run_thawed_entry(
                         .waits
                         .wake_domain(tw_run.domain.id, WakeReason::Freeze, false);
                     tw_run.join_all_os_threads();
+                    unwind.disarm();
                     return;
                 }
                 tw_run.finish_domain(exit);
                 tw_run.join_all_os_threads();
+                unwind.disarm();
             })
             .map_err(|()| RuntimeSnapshotError::Malformed("failed to spawn thawed twin"))?;
         world.runtime.push_process_thread(jh);
@@ -18911,8 +18951,8 @@ mod tests {
     }
 
     #[test]
-    fn growable_region_enforces_mem_grant_and_grows_within_budget() {
-        let map_at = |at: u64, mem_limit: u64| -> i64 {
+    fn sparse_paged_region_enforces_mem_grant() {
+        let map_span = |at: u64, len: u64, mem_limit: u64| -> i64 {
             let src = format!(
                 "memory 16\n\
                  data ro 40960 \"memory\"\n\
@@ -18922,7 +18962,7 @@ mod tests {
                    vnl = i64.const 6\n\
                    vas = self.resolve vnp vnl\n\
                    voff = i64.const {at}\n\
-                   vlen = i64.const 16384\n\
+                   vlen = i64.const {len}\n\
                    vprot = i32.const 3\n\
                    vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)\n\
                    return vr\n\
@@ -18932,7 +18972,7 @@ mod tests {
             let m = temen_text::parse_module(&src).unwrap();
             let eng = compile_bytecode(&m).unwrap();
             let reg = Arc::new(
-                temen_mem::Region::growable(1 << 16, temen_mem::host_page_size()).unwrap(),
+                temen_mem::Region::sparse_paged(1 << 30, temen_mem::host_page_size()).unwrap(),
             );
             let cfg = RunConfig {
                 limits: temen_kernel::Limits {
@@ -18956,10 +18996,10 @@ mod tests {
                 other => panic!("unexpected exit: {other:?}"),
             }
         };
-        // Mapping 16 KiB at 100 MiB on a flat growable region requires ~100 MiB -> refused (-ENOMEM) under 64 MiB grant.
-        assert_eq!(map_at(100 << 20, 64 << 20), -12);
-        // Mapping 16 KiB at 1 MiB under a 64 MiB grant succeeds and grows the flat backing.
-        assert_eq!(map_at(1 << 20, 64 << 20), 0);
+        // Mapping 65 MiB under a 64 MiB grant is refused (-ENOMEM).
+        assert_eq!(map_span(1 << 20, 65 << 20, 64 << 20), -12);
+        // Mapping 16 KiB at a high sparse offset (100 MiB) under a 64 MiB grant succeeds.
+        assert_eq!(map_span(100 << 20, 16384, 64 << 20), 0);
     }
 
     #[test]
@@ -19049,7 +19089,7 @@ block 0 (v0: i64) {
                     list.iter().all(|w| w.upgrade().is_none()),
                     "previous joined child window must drop before the next child spawns"
                 );
-                let r = Arc::new(temen_mem::Region::growable(
+                let r = Arc::new(temen_mem::Region::sparse_paged(
                     1u64 << size_log2,
                     temen_mem::host_page_size(),
                 )?);

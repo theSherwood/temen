@@ -1347,7 +1347,7 @@ impl BytecodeMem {
         self.commit_anon_span(&mut st, offset, span_len, first, last, rounded_end, prot)
     }
 
-    /// Commit, zero (skipping redundant re-zeroing of freshly grown `Growable`/`Foreign` tails),
+    /// Commit, zero (skipping redundant re-zeroing of freshly grown `Foreign` tails),
     /// update protections, sync live SoftMMU PTEs, and bump `map_version` for an anonymous span.
     #[allow(clippy::too_many_arguments)]
     fn commit_anon_span(
@@ -1370,7 +1370,7 @@ impl BytecodeMem {
         let relocated = prev_base != self.region.raw_base();
         self.commit_pooled_pages(st, first, last)?;
         if grew {
-            // `Growable::grow` / `ForeignOps::grow` already zero-initialize `[prev_len, rounded_end)`;
+            // `ForeignOps::grow` already zero-initializes `[prev_len, rounded_end)`;
             // only zero any reused prefix below `prev_len`, and mark the newly grown tail dirty.
             if addr < prev_len {
                 self.region.zero(addr, prev_len - addr);
@@ -2309,7 +2309,7 @@ mod tests {
     }
 
     /// Regression test & microbenchmark for `#2456` (362 `vm_map_any` growths of 768 KiB = 278 MiB
-    /// on `BytecodeMem` across `Mapped`, `Mapped + live_pagestate`, and `Growable + live_pagestate`),
+    /// on `BytecodeMem` across `Mapped`, `Mapped + live_pagestate`, and `Sparse + live_pagestate`),
     /// plus a reuse-after-unmap zeroing pin for `commit_anon_span`.
     #[test]
     fn vm_map_any_growth_362_spans_2456() {
@@ -2357,42 +2357,40 @@ mod tests {
             elapsed
         };
 
-        // 3. `Growable` backing (browser/heap style) with live SoftMMU PTE table armed.
-        let grow_ms = {
-            let g_region = Arc::new(Region::growable(1 << 17, page).expect("growable"));
-            let bm = BytecodeMem::new_over_region(g_region, 17, 30, &[]).expect("growable bm");
+        // 3. `Sparse` (`sparse_paged`) backing (browser style) with live SoftMMU PTE table armed.
+        let sparse_ms = {
+            let s_region = Arc::new(Region::sparse_paged(1 << 30, page).expect("sparse_paged"));
+            let bm = BytecodeMem::new_over_region(s_region, 17, 30, &[]).expect("sparse_paged bm");
             let _ = bm.live_pagestate();
             let t2 = Instant::now();
             let mut last_va = 0u64;
             for _ in 0..n_growths {
                 let va = bm
                     .map_anon_any(lo, hi, chunk, page, PageProt::Rw)
-                    .expect("growable map_anon_any");
-                bm.write_bytes(va, &[0x5a]).expect("touch growable");
+                    .expect("sparse_paged map_anon_any");
+                bm.write_bytes(va, &[0x5a]).expect("touch sparse_paged");
                 last_va = va;
             }
             let elapsed = t2.elapsed().as_secs_f64() * 1e3;
             assert_eq!(bm.mapped(), lo + n_growths * chunk);
             assert!(bm.page_run_count() <= 4);
-            // Reuse-after-unmap pin: a span below `prev_len` (and one straddling `prev_len`)
-            // MUST be zeroed cleanly even though `commit_anon_span` skips re-zeroing freshly
-            // grown tails.
+            // Reuse-after-unmap pin: remapping a previously unmapped span MUST read as zero.
             bm.unmap_range(last_va, chunk).expect("unmap last span");
             let remapped = bm
                 .map_anon_any(lo, hi, chunk + page, page, PageProt::Rw)
-                .expect("remap straddling prev_len");
+                .expect("remap after unmap");
             assert_eq!(remapped, last_va);
             let mut b = [0xffu8; 1];
             bm.read_bytes(remapped, &mut b).expect("read remapped");
-            assert_eq!(b[0], 0, "reused Growable prefix must be zeroed");
+            assert_eq!(b[0], 0, "reused sparse_paged prefix must be zeroed");
             elapsed
         };
 
         eprintln!(
-            "#2456 362x768KiB map_anon_any: mapped={mapped_ms:.2}ms ({:.1}us/op), mapped+pte={pte_ms:.2}ms ({:.1}us/op), growable+pte={grow_ms:.2}ms ({:.1}us/op)",
+            "#2456 362x768KiB map_anon_any: mapped={mapped_ms:.2}ms ({:.1}us/op), mapped+pte={pte_ms:.2}ms ({:.1}us/op), sparse_paged+pte={sparse_ms:.2}ms ({:.1}us/op)",
             mapped_ms * 1e3 / n_growths as f64,
             pte_ms * 1e3 / n_growths as f64,
-            grow_ms * 1e3 / n_growths as f64,
+            sparse_ms * 1e3 / n_growths as f64,
         );
     }
 }
