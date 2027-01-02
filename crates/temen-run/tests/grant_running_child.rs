@@ -654,7 +654,8 @@ block 0 (v0: i64) {{
     agree_everywhere(
         "grants until the child's table is full",
         &m,
-        &ok(-24 * 1_000_000_000 + 1020 * 1000 + 7),
+        // 1024-slot child powerbox minus 5 starter slots (self, instantiator, addrspace, budget, exit).
+        &ok(-24 * 1_000_000_000 + 1019 * 1000 + 7),
     );
 }
 
