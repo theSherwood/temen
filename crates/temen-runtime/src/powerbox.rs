@@ -6803,9 +6803,7 @@ fn jit_compile_bytes(
     let code_lease = {
         let arena_bytes = code.code_arena_bytes();
         if arena_bytes > 0 {
-            match crate::region::BudgetRefund::try_charge(
-                &world.budgets,
-                world.domain.budget,
+            match crate::region::BudgetRefund::try_charge_code_arena(
                 &world.runtime.host_caps,
                 arena_bytes,
             ) {
@@ -7754,9 +7752,7 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
     let code_lease = {
         let arena_bytes = compiled.code_arena_bytes();
         if arena_bytes > 0 {
-            match crate::region::BudgetRefund::try_charge(
-                &world.budgets,
-                world.domain.budget,
+            match crate::region::BudgetRefund::try_charge_code_arena(
                 &world.runtime.host_caps,
                 arena_bytes,
             ) {

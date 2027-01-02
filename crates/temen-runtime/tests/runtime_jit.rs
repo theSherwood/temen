@@ -2509,6 +2509,10 @@ block 0 () {{
     let mut cfg = RunConfig {
         mode: RunMode::Parallel,
         limits: Limits::default(),
+        // Cap OS mappings via `HostMemCaps` (`#3006`, `#3187` §7) so child 1 can fit only a
+        // subset of the 8 Cranelift arenas before hitting `-ENOMEM`, then must refund cleanly on
+        // child end so child 2 achieves the exact same count!
+        max_mappings: Some(4),
         initial_grants: vec![
             InitialGrant {
                 name: "inst".into(),
@@ -2521,9 +2525,10 @@ block 0 () {{
             InitialGrant {
                 name: "budget".into(),
                 kind: GrantKind::BudgetLimits(Limits {
-                    // 64 KiB child window + 2 × 256 KiB Cranelift arenas = 576 KiB <= 640 KiB,
-                    // 3rd arena (832 KiB) must fail with -ENOMEM!
-                    mem: 640 * 1024,
+                    // Exact 1-window child budget (0 spare `Budget.mem`, like `forth_sandbox`)
+                    // proves Cranelift code-arena accounting lives in `HostMemCaps` + `va_pool`
+                    // without breaking Bytecode/Cranelift `Budget.mem` parity.
+                    mem: 64 * 1024,
                     fuel: 50_000_000,
                     tasks: 8,
                     lanes: 4,
@@ -2547,18 +2552,19 @@ block 0 () {{
     let r2 = vals[0] % 100;
     assert!(
         (1..8).contains(&r1),
-        "Jit.compile Cranelift arenas must be bounded by 640 KiB budget (got r1={r1})"
+        "Jit.compile Cranelift arenas must be bounded by HostMemCaps::max_mappings (got r1={r1})"
     );
     assert_eq!(
         r1, r2,
         "child 1 Cranelift code arenas must refund on child end so child 2 gets identical capacity"
     );
 
-    // Also verify `ModuleLoader.from_bytes` charges Cranelift code arenas against `Limits.mem`!
-    let mk_loader_cfg = |mem: u64| RunConfig {
+    // Also verify `ModuleLoader.from_bytes` charges Cranelift code arenas against `HostMemCaps`!
+    let mk_loader_cfg = |max_mappings: Option<u64>| RunConfig {
         mode: RunMode::Parallel,
+        max_mappings,
         limits: Limits {
-            mem,
+            mem: 16 << 20,
             fuel: 50_000_000,
             tasks: 8,
             lanes: 4,
@@ -2573,7 +2579,7 @@ block 0 () {{
         compile_cranelift(&loader_child).expect("compile loader child"),
         0,
         &[],
-        mk_loader_cfg(640 * 1024),
+        mk_loader_cfg(Some(4)),
     );
     let ContextExit::Returned(lvals) = lout.exit else {
         panic!(
@@ -2583,19 +2589,19 @@ block 0 () {{
     };
     assert!(
         (1..8).contains(&lvals[0]),
-        "ModuleLoader.from_bytes Cranelift arenas must be bounded by Limits.mem (got {})",
+        "ModuleLoader.from_bytes Cranelift arenas must be bounded by HostMemCaps::max_mappings (got {})",
         lvals[0]
     );
-    // And with a generous budget, all 8 compiles succeed.
+    // And with default HostMemCaps, all 8 compiles succeed.
     let lout_big = run(
         compile_cranelift(&loader_child).expect("compile loader child"),
         0,
         &[],
-        mk_loader_cfg(16 << 20),
+        mk_loader_cfg(None),
     );
     assert_eq!(
         lout_big.exit,
         ContextExit::Returned(vec![8]),
-        "with sufficient mem budget all 8 ModuleLoader compiles succeed"
+        "with default HostMemCaps all 8 ModuleLoader compiles succeed"
     );
 }

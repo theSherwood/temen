@@ -19,15 +19,15 @@ pub const MAX_MINTED_REGION: u64 = 256 << 20;
 pub const DEFAULT_PIPE_CAP: usize = 64 * 1024;
 
 pub struct BudgetRefund {
-    budgets: Weak<BudgetTree>,
-    budget_id: BudgetId,
+    budgets: Option<(Weak<BudgetTree>, BudgetId)>,
     host_caps: Arc<HostMemCaps>,
     charged_bytes: u64,
+    va_pool_bytes: u64,
 }
 
 impl BudgetRefund {
-    /// Charge `bytes` of memory/VA + 1 mapping slot against `budgets` and `host_caps`, returning
-    /// an RAII guard that refunds all three on drop (`#3006`, Invariant 3 & 15).
+    /// Charge `bytes` of guest-visible `BudgetTree::mem`, `HostMemCaps::va`, and 1 OS mapping slot
+    /// against `budgets` and `host_caps`, returning an RAII guard that refunds all three on drop.
     pub(crate) fn try_charge(
         budgets: &Arc<BudgetTree>,
         budget_id: BudgetId,
@@ -48,18 +48,52 @@ impl BudgetRefund {
             return Err(errno::ENOMEM);
         }
         Ok(Self {
-            budgets: Arc::downgrade(budgets),
-            budget_id,
+            budgets: Some((Arc::downgrade(budgets), budget_id)),
             host_caps: Arc::clone(host_caps),
             charged_bytes: bytes,
+            va_pool_bytes: 0,
+        })
+    }
+
+    /// Charge a backend Cranelift code arena (`1` OS mapping slot + `bytes` VA against
+    /// `HostMemCaps` and the process-wide `temen_mem::va_pool`, outside the engine-independent
+    /// guest `Budget.mem` ABI per `#3187` §7 / `#3006`), returning an RAII guard that refunds all
+    /// three on drop.
+    pub(crate) fn try_charge_code_arena(
+        host_caps: &Arc<HostMemCaps>,
+        bytes: u64,
+    ) -> Result<Self, i64> {
+        use temen_ir::errno;
+        if !host_caps.try_charge_maps(1) {
+            return Err(errno::ENOMEM);
+        }
+        if !host_caps.try_charge_va(bytes) {
+            host_caps.refund_maps(1);
+            return Err(errno::ENOMEM);
+        }
+        if !temen_mem::va_pool::try_take(bytes, true) {
+            host_caps.refund_va(bytes);
+            host_caps.refund_maps(1);
+            return Err(errno::ENOMEM);
+        }
+        Ok(Self {
+            budgets: None,
+            host_caps: Arc::clone(host_caps),
+            charged_bytes: bytes,
+            va_pool_bytes: bytes,
         })
     }
 }
 
 impl Drop for BudgetRefund {
     fn drop(&mut self) {
-        if let Some(tree) = self.budgets.upgrade() {
-            tree.refund_mem(self.budget_id, self.charged_bytes);
+        if let Some((ref weak, budget_id)) = self.budgets {
+            if let Some(tree) = weak.upgrade() {
+                tree.refund_mem(budget_id, self.charged_bytes);
+            }
+        }
+        if self.va_pool_bytes > 0 {
+            temen_mem::va_pool::give(self.va_pool_bytes);
         }
         self.host_caps.refund_maps(1);
         self.host_caps.refund_va(self.charged_bytes);
