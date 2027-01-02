@@ -1097,6 +1097,7 @@ pub(crate) fn capture_domain_artifact(
                     engine: mod_eng,
                     durable_attested: true,
                     loader_minted,
+                    ..
                 }) => {
                     let digest = mod_eng
                         .source_module()

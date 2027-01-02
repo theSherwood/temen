@@ -161,6 +161,16 @@ impl CompiledJitCode {
             CompiledJitCode::Cranelift(c) => c.code_bytes(),
         }
     }
+
+    /// Virtual address space / commit size of the underlying native JIT code arena (`#3006`,
+    /// `0` for `Bytecode`).
+    pub fn code_arena_bytes(&self) -> u64 {
+        match self {
+            CompiledJitCode::Bytecode(_) => 0,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledJitCode::Cranelift(c) => c.code_arena_bytes(),
+        }
+    }
 }
 
 /// Domain-independent GOT blueprint + lazy snapshot inputs for a dynamic Stage 4 PIC
@@ -215,6 +225,7 @@ impl RuntimeJitUnit {
         module: &Module,
         code: CompiledJitCode,
         wasm_emitter: Option<&crate::JitWasmEmitter>,
+        geom: crate::JitEmitGeometry,
     ) -> Self {
         let entry_params = module
             .funcs
@@ -236,7 +247,7 @@ impl RuntimeJitUnit {
                 )
             })
             .collect();
-        let wasm = wasm_emitter.and_then(|emit| emit(module, ref_slots.as_deref()));
+        let wasm = wasm_emitter.and_then(|emit| emit(module, ref_slots.as_deref(), geom));
         Self {
             unit_id,
             unit_ir,
@@ -407,6 +418,11 @@ pub struct DomainJitState {
     /// used only when restoring/stepping a thawed Cranelift `FrameSnap` stack (`#3319`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub thaw_bytecode_fn_table: Option<(u32, Arc<BytecodeFnTable>)>,
+    /// Per-unit RAII budget/VA/map charges for Cranelift code arenas (`#3006`), keyed by
+    /// `unit_id`. Cleared on quiescent `compact()` and on `finish_domain_with_release()` (strictly
+    /// before waking parent `join`) while `unit_registry` keeps machine code mapped until every
+    /// sibling thread drops `Arc<DomainWorld>`.
+    pub unit_leases: BTreeMap<u32, Arc<crate::region::BudgetRefund>>,
 }
 
 impl DomainJitState {
@@ -422,7 +438,20 @@ impl DomainJitState {
             kernel_fn_table: None,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             thaw_bytecode_fn_table: None,
+            unit_leases: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn record_code_lease(
+        &mut self,
+        unit_id: u32,
+        lease: Arc<crate::region::BudgetRefund>,
+    ) {
+        self.unit_leases.insert(unit_id, lease);
+    }
+
+    pub(crate) fn release_code_leases(&mut self) {
+        self.unit_leases.clear();
     }
 
     /// Build or return the cached bytecode mirror of this Cranelift domain's §22 guest-JIT
@@ -598,6 +627,7 @@ impl DomainJitState {
                     continue;
                 }
                 if let Some(unit) = slot.take() {
+                    self.unit_leases.remove(&unit.unit_id);
                     if let Some(reg_idx) = unit.unit_id.checked_sub(self.base_unit_count) {
                         if let Some(reg_slot) = self.unit_registry.get_mut(reg_idx as usize) {
                             *reg_slot = None;
@@ -910,6 +940,7 @@ impl DomainJitState {
         let mut next = Self::empty();
         next.base_unit_count = self.base_unit_count;
         next.table_log2 = self.table_log2;
+        next.unit_leases = self.unit_leases.clone();
         if self.table_log2 > 0 || !self.tables.is_empty() {
             next.ensure_fn_table(engine);
         }
@@ -1167,6 +1198,7 @@ impl DomainJitState {
                     &m,
                     code,
                     None,
+                    crate::JitEmitGeometry::default(),
                 ));
                 state.commit_unit_inner(table_idx, unit, false);
             }
@@ -1780,6 +1812,7 @@ block 0 (x: i64) {
                 &unit_m,
                 u0_code,
                 None,
+                crate::JitEmitGeometry::default(),
             )),
         );
         assert_eq!(u0_idx, 0);
@@ -1796,6 +1829,7 @@ block 0 (x: i64) {
                 &unit_m,
                 u1_code,
                 None,
+                crate::JitEmitGeometry::default(),
             )),
         );
         assert_eq!(u1_idx, 1);

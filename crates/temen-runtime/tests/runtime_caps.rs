@@ -5735,3 +5735,631 @@ block 0 (vaddr: i64) {
         );
     }
 }
+
+#[test]
+fn tight_fuel_budget_child_spawn_refunds_unburned_batch_3012() {
+    // `#3012`: under a shared fuel budget smaller than `FUEL_BATCH` (4096), spawning a detached
+    // child on `RunMode::Parallel` / `Engine::Cranelift` must refund the parent's unburned batch
+    // back into `BudgetTree` before launching the child so it does not trap `OutOfFuel`.
+    let child = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v = i64.const 42
+  return v
+}
+}
+"#,
+    );
+    let n_inst = 16384u64;
+    let n_kid = 16400u64;
+    let n_bud = 16416u64;
+    let rec_off = 20480u64;
+    let mut parent = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  p0 = i64.const {n_inst}
+  l0 = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p0, l0)
+
+  p1 = i64.const {n_kid}
+  l1 = i64.const 3
+  vkid = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p1, l1)
+
+  p2 = i64.const {n_bud}
+  l2 = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p2, l2)
+
+  rec = i64.const {rec_off}
+  i32.store rec vkid offset={mod_at}
+  i32.store rec vbud offset={bud_at}
+  ch = call.cap 6 0 (i64) -> (i64) vinst (rec)
+  _st, rv = call.cap 6 1 (i64) -> (i64, i64) vinst (ch)
+  return rv
+}}
+}}
+"#,
+        mod_at = SpawnRec::MODULE_AT,
+        bud_at = SpawnRec::BUDGET_AT,
+    ));
+    push_str(&mut parent, n_inst, b"inst");
+    push_str(&mut parent, n_kid, b"kid");
+    push_str(&mut parent, n_bud, b"budget");
+    let rec = SpawnRec {
+        modh: 0,
+        budget: 0,
+        size_log2: 0,
+        grants_ptr: 0,
+        grants_n: 0,
+        args: (0, 0),
+        pager: u32::MAX,
+        region: -1,
+        child_off: 0,
+    };
+    push_str(&mut parent, rec_off, &rec.encode());
+
+    let mut modes: Vec<(&str, RunMode, bool)> = vec![
+        ("bc-coop", RunMode::Cooperative, false),
+        ("bc-par", RunMode::Parallel, false),
+    ];
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    modes.push(("cranelift", RunMode::Parallel, true));
+
+    for (tag, mode, clif) in modes {
+        let cfg = RunConfig {
+            mode,
+            limits: Limits {
+                // Strictly below `FUEL_BATCH` (4096) so parent draws the entire fuel budget on entry.
+                fuel: 2_000,
+                ..Limits::default()
+            },
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "kid".into(),
+                    kind: GrantKind::Module(compile_for(&child, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = run(compile_for(&parent, clif), 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![42]),
+            "{tag}: child spawn under tight shared fuel (< FUEL_BATCH) must succeed"
+        );
+    }
+}
+
+#[test]
+fn detached_child_default_exit_cap_join_poll_and_parent_override_2755() {
+    // `#2755`:
+    // 1. A detached child importing `exit` spawns cleanly even when the parent grants NO `"exit"`,
+    //    `Code.unbound` reports 0 missing imports, calling `exit(7)` terminates the child (and any
+    //    spinning sibling thread), `Instantiator.poll` returns 1, and `Instantiator.join` returns
+    //    `(0, 7)`.
+    // 2. An explicit parent `"exit"` grant overrides the default `DomainExit`.
+    // 3. `GRANT_EMPTY` for `"exit"` suppresses the default so spawn returns `-ENOENT`.
+    let exit_child = parse(
+        r#"
+memory 16
+import 0 "exit" (i32) -> ()
+func () -> (i64) {
+block 0 () {
+  ; Spawn a spinning sibling thread to verify `DomainExit` terminates all threads in the child.
+  varg = i64.const 0
+  _th = thread.spawn 1 varg varg
+  vc = i32.const 7
+  call.import 0 (vc)
+  v99 = i64.const 99
+  return v99
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (x: i64, _y: i64) {
+  br 1 (x)
+}
+block 1 (v: i64) {
+  k1 = i64.const 1
+  vn = i64.add v k1
+  br 1 (vn)
+}
+}
+"#,
+    );
+
+    struct OverrideExitCap {
+        seen: AtomicU32,
+    }
+    impl CapHandler for OverrideExitCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            self.seen
+                .store(args.first().copied().unwrap_or(0) as u32, Ordering::Release);
+            // Return without exiting so the child falls through and returns 99!
+            CapOutcome::Ready(Vec::new())
+        }
+    }
+
+    let n_inst = 16384u64;
+    let n_kid = 16400u64;
+    let n_bud = 16416u64;
+    let n_exit = 16432u64;
+    let rec_default = 20480u64;
+    let rec_override = 20736u64;
+    let gr_override = 20992u64;
+    let rec_empty = 21248u64;
+    let gr_empty = 21504u64;
+    let buf_off = 22016u64;
+
+    let mut parent = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  p0 = i64.const {n_inst}
+  l0 = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p0, l0)
+
+  p1 = i64.const {n_kid}
+  l1 = i64.const 3
+  vkid = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p1, l1)
+
+  p2 = i64.const {n_bud}
+  l2 = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p2, l2)
+
+  p3 = i64.const {n_exit}
+  l3 = i64.const 4
+  vexit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p3, l3)
+
+  ; 0. `Code.unbound` with zero grants must report 0 (default `"exit"` satisfies `import "exit"`).
+  vz64 = i64.const 0
+  vbuf = i64.const {buf_off}
+  vbcap = i64.const 64
+  vunb = call.cap 8 1 (i64, i64, i64, i64) -> (i64) vkid (vz64, vz64, vbuf, vbcap)
+
+  ; 1. Spawn with NO `"exit"` grant -> child calls `exit(7)` -> poll == 1, join == (0, 7).
+  r0 = i64.const {rec_default}
+  i32.store r0 vkid offset={mod_at}
+  i32.store r0 vbud offset={bud_at}
+  c0 = call.cap 6 0 (i64) -> (i64) vinst (r0)
+  br 1 (vinst, vkid, vbud, vexit, vunb, c0)
+}}
+block 1 (vinst: i32, vkid: i32, vbud: i32, vexit: i32, vunb: i64, c0: i64) {{
+  ; Spin-poll until `poll(c0) != 0` to verify `poll` reports 1 (clean completion) for `Exited(7)`.
+  pol = call.cap 6 2 (i64) -> (i64) vinst (c0)
+  vz = i64.const 0
+  done = i64.ne pol vz
+  br_if done 2 (vinst, vkid, vbud, vexit, vunb, c0, pol) 1 (vinst, vkid, vbud, vexit, vunb, c0)
+}}
+block 2 (vinst: i32, vkid: i32, vbud: i32, vexit: i32, vunb: i64, c0: i64, pol: i64) {{
+  st0, rv0 = call.cap 6 1 (i64) -> (i64, i64) vinst (c0)
+
+  ; 2. Spawn with explicit parent `"exit"` override -> custom cap returns without ending -> child returns 99.
+  r1 = i64.const {rec_override}
+  i32.store r1 vkid offset={mod_at}
+  i32.store r1 vbud offset={bud_at}
+  g1 = i64.const {gr_override}
+  i32.store g1 vexit offset=8
+  c1 = call.cap 6 0 (i64) -> (i64) vinst (r1)
+  st1, rv1 = call.cap 6 1 (i64) -> (i64, i64) vinst (c1)
+
+  ; 3. Spawn with `GRANT_EMPTY` for `"exit"` -> suppresses default `DomainExit` so child's
+  ;    `call.import 0` traps `CapFault` (join returns `(CAP_FAULT, 0)`).
+  r2 = i64.const {rec_empty}
+  i32.store r2 vkid offset={mod_at}
+  i32.store r2 vbud offset={bud_at}
+  c2 = call.cap 6 0 (i64) -> (i64) vinst (r2)
+  st2, rc2 = call.cap 6 1 (i64) -> (i64, i64) vinst (c2)
+
+  ; Pack checks into one deterministic result:
+  ; `vunb == 0` (+100000), `pol == 1` (+10000), `st0 == 0` (+1000), `rv0` (7),
+  ; `st1 == 0 && rv1 == 99` (+200), `st2 == CAP_FAULT && rc2 == 0` (+3000000) -> 3_111_207.
+  vz = i64.const 0
+  k1 = i64.const 1
+  k99 = i64.const 99
+  vcf = i64.const {cap_fault}
+  e_unb = i64.eq vunb vz
+  b_unb = i64.extend_i32_u e_unb
+  e_pol = i64.eq pol k1
+  b_pol = i64.extend_i32_u e_pol
+  e_st0 = i64.eq st0 vz
+  b_st0 = i64.extend_i32_u e_st0
+  e_ov1 = i64.eq st1 vz
+  b_ov1 = i64.extend_i32_u e_ov1
+  e_ov2 = i64.eq rv1 k99
+  b_ov2 = i64.extend_i32_u e_ov2
+  b_ov = i64.and b_ov1 b_ov2
+  e_em1 = i64.eq st2 vcf
+  b_em1 = i64.extend_i32_u e_em1
+  e_em2 = i64.eq rc2 vz
+  b_em2 = i64.extend_i32_u e_em2
+  b_emp = i64.and b_em1 b_em2
+
+  k200 = i64.const 200
+  k1000 = i64.const 1000
+  k10000 = i64.const 10000
+  k100000 = i64.const 100000
+  k3000000 = i64.const 3000000
+  m1 = i64.mul b_ov k200
+  acc1 = i64.add rv0 m1
+  m2 = i64.mul b_st0 k1000
+  acc2 = i64.add acc1 m2
+  m3 = i64.mul b_pol k10000
+  acc3 = i64.add acc2 m3
+  m4 = i64.mul b_unb k100000
+  acc4 = i64.add acc3 m4
+  m5 = i64.mul b_emp k3000000
+  acc5 = i64.add acc4 m5
+  return acc5
+}}
+}}
+"#,
+        mod_at = SpawnRec::MODULE_AT,
+        bud_at = SpawnRec::BUDGET_AT,
+        cap_fault = temen_ir::trap_code::CAP_FAULT,
+    ));
+    push_str(&mut parent, n_inst, b"inst");
+    push_str(&mut parent, n_kid, b"kid");
+    push_str(&mut parent, n_bud, b"budget");
+    push_str(&mut parent, n_exit, b"exit");
+    let mk_rec = |grants_ptr: u64, grants_n: u64| {
+        SpawnRec {
+            modh: 0,
+            budget: 0,
+            size_log2: 0,
+            grants_ptr,
+            grants_n,
+            args: (0, 0),
+            pager: u32::MAX,
+            region: -1,
+            child_off: 0,
+        }
+        .encode()
+    };
+    push_str(&mut parent, rec_default, &mk_rec(0, 0));
+    push_str(&mut parent, rec_override, &mk_rec(gr_override, 1));
+    let mut g_ov = [0u8; 16];
+    g_ov[0..4].copy_from_slice(&(n_exit as u32).to_le_bytes());
+    g_ov[4..8].copy_from_slice(&4u32.to_le_bytes());
+    push_str(&mut parent, gr_override, &g_ov);
+    push_str(&mut parent, rec_empty, &mk_rec(gr_empty, 1));
+    let mut g_em = [0u8; 16];
+    g_em[0..4].copy_from_slice(&(n_exit as u32).to_le_bytes());
+    g_em[4..8].copy_from_slice(&4u32.to_le_bytes());
+    g_em[8..12].copy_from_slice(&temen_ir::GRANT_EMPTY.to_le_bytes());
+    push_str(&mut parent, gr_empty, &g_em);
+
+    let mut modes: Vec<(&str, RunMode, bool)> = vec![
+        ("bc-coop", RunMode::Cooperative, false),
+        ("bc-par", RunMode::Parallel, false),
+    ];
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    modes.push(("cranelift", RunMode::Parallel, true));
+
+    for (tag, mode, clif) in modes {
+        let ov = Arc::new(OverrideExitCap {
+            seen: AtomicU32::new(0),
+        });
+        let cfg = RunConfig {
+            mode,
+            caps: Arc::clone(&ov) as Arc<dyn CapHandler>,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "kid".into(),
+                    kind: GrantKind::Module(compile_for(&exit_child, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "exit".into(),
+                    kind: GrantKind::Host {
+                        type_id: temen_ir::cap_id::EXIT,
+                        inner_handle: 0,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = run(compile_for(&parent, clif), 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![3_111_207]),
+            "{tag}: expected default DomainExit join=(0,7), poll=1, override=99, GRANT_EMPTY=-ENOENT"
+        );
+        assert_eq!(
+            ov.seen.load(Ordering::Acquire),
+            7,
+            "{tag}: parent override exit cap should have received exit code 7"
+        );
+    }
+}
+
+#[test]
+fn child_memory_fault_addr_does_not_leak_to_parent_2395() {
+    // `#2395`: a faulting detached child's `fault_addr` must stay strictly per-domain and never
+    // leak into the parent's `RunOutput.fault_addr` when the parent returns cleanly or traps with
+    // a non-memory trap (`DivByZero`).
+    let fault_child = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  ; OOB load at 0x20000 in 64 KiB window -> MemoryFault with non-zero fault_addr.
+  p = i64.const 131072
+  v = i64.load p
+  return v
+}
+}
+"#,
+    );
+    let make_parent = |trap_div_zero: bool| {
+        let n_inst = 16384u64;
+        let n_kid = 16400u64;
+        let n_bud = 16416u64;
+        let rec_off = 20480u64;
+        let tail = if trap_div_zero {
+            "  va = i64.const 10\n  vb = i64.const 0\n  vc = i64.div_s va vb\n  return vc"
+        } else {
+            "  v42 = i64.const 42\n  return v42"
+        };
+        let mut parent = parse(&format!(
+            r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  p0 = i64.const {n_inst}
+  l0 = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p0, l0)
+  p1 = i64.const {n_kid}
+  l1 = i64.const 3
+  vkid = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p1, l1)
+  p2 = i64.const {n_bud}
+  l2 = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p2, l2)
+
+  rec = i64.const {rec_off}
+  i32.store rec vkid offset={mod_at}
+  i32.store rec vbud offset={bud_at}
+  ch = call.cap 6 0 (i64) -> (i64) vinst (rec)
+  _st, _code = call.cap 6 1 (i64) -> (i64, i64) vinst (ch)
+{tail}
+}}
+}}
+"#,
+            mod_at = SpawnRec::MODULE_AT,
+            bud_at = SpawnRec::BUDGET_AT,
+        ));
+        push_str(&mut parent, n_inst, b"inst");
+        push_str(&mut parent, n_kid, b"kid");
+        push_str(&mut parent, n_bud, b"budget");
+        let rec = SpawnRec {
+            modh: 0,
+            budget: 0,
+            size_log2: 0,
+            grants_ptr: 0,
+            grants_n: 0,
+            args: (0, 0),
+            pager: u32::MAX,
+            region: -1,
+            child_off: 0,
+        };
+        push_str(&mut parent, rec_off, &rec.encode());
+        parent
+    };
+    let parent_clean = make_parent(false);
+    let parent_div0 = make_parent(true);
+
+    let mut modes: Vec<(&str, RunMode, bool)> = vec![
+        ("bc-coop", RunMode::Cooperative, false),
+        ("bc-par", RunMode::Parallel, false),
+    ];
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    modes.push(("cranelift", RunMode::Parallel, true));
+
+    for (tag, mode, clif) in modes {
+        let mk_cfg = || RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "kid".into(),
+                    kind: GrantKind::Module(compile_for(&fault_child, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out_clean = run(compile_for(&parent_clean, clif), 0, &[], mk_cfg());
+        assert_eq!(out_clean.exit, ContextExit::Returned(vec![42]), "{tag}");
+        assert_eq!(
+            out_clean.fault_addr, None,
+            "{tag}: child MemoryFault address must not leak into clean parent RunOutput.fault_addr"
+        );
+
+        let out_div0 = run(compile_for(&parent_div0, clif), 0, &[], mk_cfg());
+        assert_eq!(
+            out_div0.exit,
+            ContextExit::Trapped(Trap::DivByZero),
+            "{tag}"
+        );
+        assert_eq!(
+            out_div0.fault_addr, None,
+            "{tag}: child MemoryFault address must not leak into parent DivByZero RunOutput.fault_addr"
+        );
+    }
+}
+
+#[test]
+fn coop_inline_self_offer_page_fault_supplies_demand_page_2472() {
+    // `#2472`: in `RunMode::Cooperative` (as well as Parallel / Cranelift), a demand-paged child
+    // that faults inside an inline bytecode handler (`export.handle` -> `resume_inline_bytecode`)
+    // must invoke its pager and resume with the supplied page rather than trapping `MemoryFault`.
+    let child = parse(
+        r#"
+memory 16
+type 0 func () -> (i64)
+type 1 interface { read_paged: 0 }
+export 0 interface "svc" 1 { read_paged: 1 }
+
+func () -> (i64) {
+block 0 () {
+  ; Invoke our own export inline (`export.handle 0` -> `resume_inline_bytecode`).
+  vh = export.handle 0
+  vr = call.cap 268435456 0 () -> (i64) vh ()
+  return vr
+}
+}
+
+func () -> (i64) {
+block 0 () {
+  ; Fault on unmapped demand page containing offset 20000; pager supplies byte 77.
+  vp = i64.const 20000
+  vb = i32.load8_u vp
+  vr = i64.extend_i32_u vb
+  return vr
+}
+}
+"#,
+    );
+    let n_inst = 16384u64;
+    let n_kid = 16400u64;
+    let n_bud = 16416u64;
+    let rec_off = 20480u64;
+    let mut parent = parse(&format!(
+        r#"
+memory 19
+type 0 func (i64) -> (i64)
+type 1 interface {{ page: 0 }}
+export 0 interface "pager" 1 {{ page: 1 }}
+
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  p0 = i64.const {n_inst}
+  l0 = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p0, l0)
+  p1 = i64.const {n_kid}
+  l1 = i64.const 3
+  vkid = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p1, l1)
+  p2 = i64.const {n_bud}
+  l2 = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p2, l2)
+
+  rec = i64.const {rec_off}
+  i32.store rec vkid offset={mod_at}
+  i32.store rec vbud offset={bud_at}
+  ch = call.cap 6 0 (i64) -> (i64) vinst (rec)
+  br 1 (vinst, ch)
+}}
+block 1 (vinst: i32, ch: i64) {{
+  ; Serve demand faults until child exits (svc.wait returns 0 when all demand children end).
+  vz32 = i32.const 0
+  vs = svc.wait vz32
+  vz64 = i64.const 0
+  done = i64.eq vs vz64
+  br_if done 2 (vinst, ch) 1 (vinst, ch)
+}}
+block 2 (vinst: i32, ch: i64) {{
+  _st, rv = call.cap 6 1 (i64) -> (i64, i64) vinst (ch)
+  return rv
+}}
+}}
+
+func (i64) -> (i64) {{
+block 0 (vaddr: i64) {{
+  vbase = i64.const 262144
+  vsrc = i64.add vaddr vbase
+  v77 = i32.const 77
+  i32.store8 vsrc v77
+  return vsrc
+}}
+}}
+"#,
+        mod_at = SpawnRec::MODULE_AT,
+        bud_at = SpawnRec::BUDGET_AT,
+    ));
+    push_str(&mut parent, n_inst, b"inst");
+    push_str(&mut parent, n_kid, b"kid");
+    push_str(&mut parent, n_bud, b"budget");
+    let rec = SpawnRec {
+        modh: 0,
+        budget: 0,
+        size_log2: 0,
+        grants_ptr: 0,
+        grants_n: 0,
+        args: (0, 0),
+        pager: 0, // export 0 ("pager")
+        region: -1,
+        child_off: 0,
+    };
+    push_str(&mut parent, rec_off, &rec.encode());
+
+    let mut modes: Vec<(&str, RunMode, bool)> = vec![
+        ("bc-coop", RunMode::Cooperative, false),
+        ("bc-par", RunMode::Parallel, false),
+    ];
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    modes.push(("cranelift", RunMode::Parallel, true));
+
+    for (tag, mode, clif) in modes {
+        let cfg = RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "kid".into(),
+                    kind: GrantKind::Module(compile_for(&child, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = run(compile_for(&parent, clif), 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![77]),
+            "{tag}: demand-paged inline export.handle call must supply page and return 77"
+        );
+    }
+}

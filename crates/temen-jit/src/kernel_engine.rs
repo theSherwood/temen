@@ -3506,6 +3506,21 @@ impl CompiledKernelModule {
         }
     }
 
+    /// Virtual address space / commit size of this module's underlying Cranelift JIT code arena
+    /// (`#3006`), charged against the owning domain's `BudgetTree::mem` and `HostMemCaps`.
+    pub fn code_arena_bytes(&self) -> u64 {
+        let (lo, hi) = match &self._jit {
+            ModuleJit::Eager(jit) => jit.range(),
+            ModuleJit::Lazy(state) => state
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .jit
+                .range(),
+        };
+        hi.saturating_sub(lo) as u64
+    }
+
     /// True if this module compiles guest functions lazily on first call (D76 / `#3411`).
     pub fn is_lazy(&self) -> bool {
         matches!(self._jit, ModuleJit::Lazy(_))

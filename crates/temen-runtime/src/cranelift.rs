@@ -1216,12 +1216,7 @@ impl KernelBridge for CraneliftBridge {
                     _ => return Err(Trap::ThreadFault.into()),
                 },
                 ThreadJoinLookup::FinishedChild(exit) => {
-                    let (status, val) = match exit {
-                        ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
-                        ContextExit::Trapped(t) => (t.code(), 0),
-                        ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
-                    };
-                    return Ok((status, val));
+                    return Ok(crate::driver::child_exit_join_pair(&exit));
                 }
                 ThreadJoinLookup::Spent => return Ok((i64::from(ERRNO_EBADF), 0)),
                 ThreadJoinLookup::Fault => return Err(Trap::ThreadFault.into()),
@@ -3124,12 +3119,7 @@ impl CraneliftBridge {
                 _ => FiberBridgeOutcome::Trap(Trap::ThreadFault),
             },
             ThreadJoinLookup::FinishedChild(exit) => {
-                let (status, val) = match exit {
-                    ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
-                    ContextExit::Trapped(t) => (t.code(), 0),
-                    ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
-                };
-                FiberBridgeOutcome::Ready((status, val))
+                FiberBridgeOutcome::Ready(crate::driver::child_exit_join_pair(&exit))
             }
             ThreadJoinLookup::Spent => FiberBridgeOutcome::Ready((i64::from(ERRNO_EBADF), 0)),
             ThreadJoinLookup::Fault => FiberBridgeOutcome::Trap(Trap::ThreadFault),
@@ -3904,7 +3894,7 @@ pub(crate) fn run_cranelift_serve(
             let req = h.req.take().expect("restored serve has req");
             let mut exec = h.exec.take().expect("restored serve has exec");
             let mut trap_err: Option<Trap> = None;
-            match h.park_kind {
+            match &h.park_kind {
                 crate::driver::ParkKind::Futex => match wake_to_futex_status(reason) {
                     Ok(st) => exec.deliver_i32(st),
                     Err(t) => trap_err = Some(t),
@@ -3913,6 +3903,12 @@ pub(crate) fn run_cranelift_serve(
                     Ok(st) => exec.deliver_results(&[i64::from(st)]),
                     Err(t) => trap_err = Some(t),
                 },
+                crate::driver::ParkKind::PageFault { reply, addr }
+                    if !matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) =>
+                {
+                    world.record_fault_addr(*addr);
+                    trap_err = Some(Trap::MemoryFault);
+                }
                 _ => {}
             }
             let outcome = if let Some(t) = trap_err {
@@ -3974,13 +3970,14 @@ pub(crate) fn run_cranelift_serve(
                         kind: ContextKind::ServeHandler(req.call_id),
                         interruptible,
                     };
-                    let reg = match park_kind {
+                    let reg = match &park_kind {
                         crate::driver::InlineParkKind::Futex => {
                             world.waits.register_futex(key, spec, || {
                                 world.domain.poll_flags().is_empty() && world.still_waiting(key)
                             })
                         }
-                        crate::driver::InlineParkKind::Reexec => {
+                        crate::driver::InlineParkKind::Reexec
+                        | crate::driver::InlineParkKind::PageFault { .. } => {
                             world.waits.register_object_checked(
                                 key,
                                 spec,
@@ -3999,6 +3996,9 @@ pub(crate) fn run_cranelift_serve(
                                 }
                                 crate::driver::InlineParkKind::Reexec => {
                                     crate::driver::ParkKind::Reexec
+                                }
+                                crate::driver::InlineParkKind::PageFault { addr, reply } => {
+                                    crate::driver::ParkKind::PageFault { reply, addr }
                                 }
                             },
                         ),
@@ -4027,6 +4027,9 @@ pub(crate) fn run_cranelift_serve(
                                 }
                                 (crate::driver::InlineParkKind::Reexec, _) => {
                                     crate::driver::ParkKind::Reexec
+                                }
+                                (crate::driver::InlineParkKind::PageFault { addr, reply }, _) => {
+                                    crate::driver::ParkKind::PageFault { reply, addr }
                                 }
                             };
                             (s, pk)

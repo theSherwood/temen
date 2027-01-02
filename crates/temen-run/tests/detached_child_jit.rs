@@ -449,9 +449,9 @@ fn a_detached_childs_threads_are_capped_by_its_budget_on_the_jit() {
     }
 }
 
-/// A detached child (`memory 16`) importing `exit`, which no grant binds.
+/// A detached child (`memory 16`) importing `tick`, which no grant binds (`exit` is default-bound since `#2755`).
 const CHILD_IMPORTS_EXIT: &str = r#"memory 16
-import 0 "exit" (i32) -> ()
+import 0 "tick" (i32) -> ()
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   vr = i64.const 42
@@ -1487,17 +1487,17 @@ block 2 (vi: i32, vc: i32) {{
     )
 }
 
-/// #2219 — empty grants admit a child whose `exit` nothing grants, and unbound refusals record a
-/// note naming `exit`, on both engines.
+/// #2219 — empty grants admit a child whose `tick` nothing grants, and unbound refusals record a
+/// note naming `tick`, on both engines.
 #[test]
 fn an_empty_grant_admits_a_child_on_the_jit_as_on_the_interpreter() {
     let c = module(CHILD_IMPORTS_EXIT);
     let empty = temen_ir::GRANT_EMPTY;
     for (glist, want) in [
         (vec![], temen_ir::SpawnRefusal::Unbound.errno()),
-        (vec![("exit", empty)], 42),
+        (vec![("tick", empty)], 42),
         (vec![("*", empty)], 42),
-        (vec![("ex*", empty)], 42),
+        (vec![("ti*", empty)], 42),
     ] {
         let p = module(&parent_granting(&glist));
         for backend in BackendKind::ALL {
@@ -1511,7 +1511,7 @@ fn an_empty_grant_admits_a_child_on_the_jit_as_on_the_interpreter() {
                 },
             );
             assert_eq!(returned_i64(&out), want, "{backend:?}, {glist:?}");
-            let noted = out.notes.iter().any(|n| n.contains("`exit`"));
+            let noted = out.notes.iter().any(|n| n.contains("`tick`"));
             assert_eq!(noted, want < 0, "{backend:?} note, {glist:?}");
         }
     }

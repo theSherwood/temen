@@ -1949,3 +1949,659 @@ block 0 (x: i64) {{
     );
     assert_eq!(km.lazy_compiled_count(), 2);
 }
+
+#[test]
+fn jit_child_quota_attenuation_and_dynamic_instantiator_grant_1296() {
+    // `#1296` (Invariant 3):
+    // 1. Parent starts with `max_units = 2` and compiles 1 unit (`units_left = 1`).
+    // 2. Child A receives `"jit"` via spawn grant: 1st compile succeeds (`42`), 2nd returns
+    //    `-ENOMEM` (proving remaining-quota attenuation on spawn).
+    // 3. Child B spawns WITHOUT `"jit"`, waits on a shared region word until parent grants
+    //    `"jit"` dynamically via `Instantiator.grant` (op 6), resolves `"jit"`, compiles 1 unit
+    //    (`42`), and observes `-ENOMEM` on a 2nd compile (proving op 6 support + attenuation).
+    let unit = parse(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  k30 = i64.const 30
+  r = i64.add x k30
+  return r
+}
+}
+"#,
+    );
+    let u_bytes = encode_module(&unit);
+    let u_off = 16384u64;
+    let jit_name_off = 24576u64;
+
+    let mut child_a = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  jn = i64.const {jit_name_off}
+  jl = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (jn, jl)
+
+  up = i64.const {u_off}
+  ul = i64.const {u_len}
+  c1 = call.cap 9 0 (i64, i64) -> (i64) vjit (up, ul)
+  v12 = i64.const 12
+  r1 = call.cap 9 1 (i64, i64) -> (i64) vjit (c1, v12)
+
+  c2 = call.cap 9 0 (i64, i64) -> (i64) vjit (up, ul)
+  ven = i64.const {enomem}
+  ok = i64.eq c2 ven
+  ok64 = i64.extend_i32_u ok
+  k100 = i64.const 100
+  hi = i64.mul ok64 k100
+  out = i64.add r1 hi
+  return out
+}}
+}}
+"#,
+        u_len = u_bytes.len(),
+        enomem = errno::ENOMEM,
+    ));
+    push_bytes(&mut child_a, u_off, &u_bytes);
+    push_bytes(&mut child_a, jit_name_off, b"jit");
+
+    // Child B has `memory 17`, with shared region pre-mapped at `65536`:
+    // - sets sync word `65536 = 1` + notify to signal parent it is alive
+    // - waits until sync word `65536 == 2` (parent finished `Instantiator.grant`)
+    // - resolves `"jit"`, compiles unit (`memory 17`), invokes -> 42, 2nd compile -> -ENOMEM.
+    let unit17 = parse(
+        r#"
+memory 17
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  k30 = i64.const 30
+  r = i64.add x k30
+  return r
+}
+}
+"#,
+    );
+    let u17_bytes = encode_module(&unit17);
+    let mut child_b = parse(&format!(
+        r#"
+memory 17
+func () -> (i64) {{
+block 0 () {{
+  vsync = i64.const 65536
+  v1 = i32.const 1
+  i32.atomic.store vsync v1
+  _n = atomic.notify vsync v1
+  br 1 ()
+}}
+block 1 () {{
+  vsync = i64.const 65536
+  vcur = i32.atomic.load vsync
+  v2 = i32.const 2
+  vgo = i32.eq vcur v2
+  br_if vgo 3 () 2 ()
+}}
+block 2 () {{
+  vsync = i64.const 65536
+  v1 = i32.const 1
+  vinf = i64.const -1
+  _w = i32.atomic.wait vsync v1 vinf
+  br 1 ()
+}}
+block 3 () {{
+  vh0 = i32.const 0
+  jn = i64.const {jit_name_off}
+  jl = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (jn, jl)
+
+  up = i64.const {u_off}
+  ul = i64.const {u17_len}
+  c1 = call.cap 9 0 (i64, i64) -> (i64) vjit (up, ul)
+  v12 = i64.const 12
+  r1 = call.cap 9 1 (i64, i64) -> (i64) vjit (c1, v12)
+
+  c2 = call.cap 9 0 (i64, i64) -> (i64) vjit (up, ul)
+  ven = i64.const {enomem}
+  ok = i64.eq c2 ven
+  ok64 = i64.extend_i32_u ok
+  k100 = i64.const 100
+  hi = i64.mul ok64 k100
+  out = i64.add r1 hi
+  return out
+}}
+}}
+"#,
+        u17_len = u17_bytes.len(),
+        enomem = errno::ENOMEM,
+    ));
+    push_bytes(&mut child_b, u_off, &u17_bytes);
+    push_bytes(&mut child_b, jit_name_off, b"jit");
+
+    let n_inst = 40960u64;
+    let n_cha = 40976u64;
+    let n_chb = 40992u64;
+    let n_jit = 41008u64;
+    let n_bud = 41024u64;
+    let n_mem = 41040u64;
+    let rec_a_off = 32768u64;
+    let gr_a_off = 33024u64;
+    let rec_b_off = 33280u64;
+
+    let mut parent = parse(&format!(
+        r#"
+memory 18
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  p0 = i64.const {n_inst}
+  l0 = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p0, l0)
+
+  p1 = i64.const {n_cha}
+  l1 = i64.const 6
+  vcha = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p1, l1)
+
+  p2 = i64.const {n_chb}
+  l2 = i64.const 6
+  vchb = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p2, l2)
+
+  p3 = i64.const {n_jit}
+  l3 = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p3, l3)
+
+  p4 = i64.const {n_bud}
+  l4 = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p4, l4)
+
+  p5 = i64.const {n_mem}
+  l5 = i64.const 6
+  vmem = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p5, l5)
+
+  ; Parent compiles 1 unit first (`memory 18`) so `units_left` drops from 2 -> 1.
+  pu = i64.const {u_off}
+  lu = i64.const {u18_len}
+  _pc = call.cap 9 0 (i64, i64) -> (i64) vjit (pu, lu)
+
+  ; Spawn Child A with `"jit"` grant and join -> expect 142.
+  reca = i64.const {rec_a_off}
+  i32.store reca vcha offset={mod_at}
+  i32.store reca vbud offset={bud_at}
+  gra = i64.const {gr_a_off}
+  i32.store gra vjit offset=8
+  ca = call.cap 6 0 (i64) -> (i64) vinst (reca)
+  _sa, ra = call.cap 6 1 (i64) -> (i64, i64) vinst (ca)
+
+  ; Mint a 64 KiB SharedRegion and map it at 131072 in parent (pre-mapped at 65536 in Child B).
+  v64k = i64.const 65536
+  vreg = call.cap 3 4 (i64) -> (i32) vmem (v64k)
+  v128k = i64.const 131072
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  _m = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v128k, vz64, v64k, vrw)
+
+  ; Spawn Child B with zero grants (region pre-mapped at 65536).
+  recb = i64.const {rec_b_off}
+  i32.store recb vchb offset={mod_at}
+  i32.store recb vbud offset={bud_at}
+  i32.store recb vreg offset=48
+  cb = call.cap 6 0 (i64) -> (i64) vinst (recb)
+  br 1 (ra, cb, vinst, vjit)
+}}
+block 1 (ra: i64, cb: i64, vinst: i32, vjit: i32) {{
+  v128k = i64.const 131072
+  vcur = i32.atomic.load v128k
+  v1 = i32.const 1
+  vready = i32.eq vcur v1
+  br_if vready 3 (ra, cb, vinst, vjit) 2 (ra, cb, vinst, vjit)
+}}
+block 2 (ra: i64, cb: i64, vinst: i32, vjit: i32) {{
+  v128k = i64.const 131072
+  v0 = i32.const 0
+  vinf = i64.const -1
+  _w = i32.atomic.wait v128k v0 vinf
+  br 1 (ra, cb, vinst, vjit)
+}}
+block 3 (ra: i64, cb: i64, vinst: i32, vjit: i32) {{
+  ; Dynamically grant `"jit"` to running Child B via `Instantiator.grant` (op 6).
+  vjit64 = i64.extend_i32_s vjit
+  jn = i64.const {n_jit}
+  jl = i64.const 3
+  gh = call.cap 6 6 (i64, i64, i64, i64) -> (i64) vinst (cb, vjit64, jn, jl)
+  vz = i64.const 0
+  gok = i64.ge_s gh vz
+  gok64 = i64.extend_i32_u gok
+
+  ; Release Child B (`sync = 2` + notify) and join -> expect 142.
+  v128k = i64.const 131072
+  v2 = i32.const 2
+  i32.atomic.store v128k v2
+  v1 = i32.const 1
+  _n = atomic.notify v128k v1
+  _sb, rb = call.cap 6 1 (i64) -> (i64, i64) vinst (cb)
+
+  ; Return `gok * 1_000_000 + ra * 1000 + rb` = 1_142_142.
+  km = i64.const 1000000
+  kk = i64.const 1000
+  t0 = i64.mul gok64 km
+  t1 = i64.mul ra kk
+  t2 = i64.add t0 t1
+  out = i64.add t2 rb
+  return out
+}}
+}}
+"#,
+        u18_len = encode_module(&parse(
+            r#"
+memory 18
+func (i64) -> (i64) {
+block 0 (x: i64) { return x }
+}
+"#,
+        ))
+        .len(),
+        mod_at = SpawnRec::MODULE_AT,
+        bud_at = SpawnRec::BUDGET_AT,
+    ));
+    let unit18 = parse(
+        r#"
+memory 18
+func (i64) -> (i64) {
+block 0 (x: i64) { return x }
+}
+"#,
+    );
+    push_bytes(&mut parent, u_off, &encode_module(&unit18));
+    push_bytes(&mut parent, n_inst, b"inst");
+    push_bytes(&mut parent, n_cha, b"childa");
+    push_bytes(&mut parent, n_chb, b"childb");
+    push_bytes(&mut parent, n_jit, b"jit");
+    push_bytes(&mut parent, n_bud, b"budget");
+    push_bytes(&mut parent, n_mem, b"memory");
+    let rec_a = SpawnRec {
+        modh: 0,
+        budget: 0,
+        size_log2: 0,
+        grants_ptr: gr_a_off,
+        grants_n: 1,
+        args: (0, 0),
+        pager: u32::MAX,
+        region: -1,
+        child_off: 0,
+    };
+    push_bytes(&mut parent, rec_a_off, &rec_a.encode());
+    let mut gr_a = [0u8; 16];
+    gr_a[0..4].copy_from_slice(&(n_jit as u32).to_le_bytes());
+    gr_a[4..8].copy_from_slice(&3u32.to_le_bytes());
+    push_bytes(&mut parent, gr_a_off, &gr_a);
+    let rec_b = SpawnRec {
+        modh: 0,
+        budget: 0,
+        size_log2: 0,
+        grants_ptr: 0,
+        grants_n: 0,
+        args: (0, 0),
+        pager: u32::MAX,
+        region: -1,
+        child_off: 65536,
+    };
+    push_bytes(&mut parent, rec_b_off, &rec_b.encode());
+
+    let mut cases: Vec<(&str, RunMode, bool)> = vec![
+        ("bc-coop", RunMode::Cooperative, false),
+        ("bc-par", RunMode::Parallel, false),
+    ];
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    cases.push(("cranelift", RunMode::Parallel, true));
+
+    for (tag, mode, clif) in cases {
+        let mut cfg = RunConfig {
+            mode,
+            limits: Limits::default(),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "memory".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: 1 << 18,
+                    },
+                },
+                InitialGrant {
+                    name: "childa".into(),
+                    kind: GrantKind::Module(compile_for(&child_a, clif)),
+                },
+                InitialGrant {
+                    name: "childb".into(),
+                    kind: GrantKind::Module(compile_for(&child_b, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(Limits {
+                        mem: 16 << 20,
+                        fuel: 50_000_000,
+                        tasks: 16,
+                        lanes: 8,
+                    }),
+                },
+            ],
+            ..RunConfig::default()
+        }
+        .with_jit_config(JitGrantConfig::new(4).with_quota(2, 1 << 20));
+        cfg.limits = Limits::default();
+        let out = run(compile_for(&parent, clif), 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![1_142_142]),
+            "{tag}: expected spawn-attenuated child A (142) + op-6 dynamically granted child B (142)"
+        );
+    }
+}
+
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+#[test]
+fn cranelift_jit_and_module_loader_code_arenas_charge_budget_and_refund_3006() {
+    // `#3006` (Invariant 3): guest-triggered Cranelift code arenas (`Jit.compile` and
+    // `ModuleLoader.from_bytes`) must charge `BudgetTree.mem` (+ `HostMemCaps` VA/maps) and
+    // refund on child end so a guest cannot exhaust host memory past `Limits.mem`.
+    let unit = parse(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  k1 = i64.const 1
+  r = i64.add x k1
+  return r
+}
+}
+"#,
+    );
+    let u_bytes = encode_module(&unit);
+    let u_off = 16384u64;
+    let j_name = 24576u64;
+    let l_name = 24592u64;
+
+    // Child 1: compiles units via `Jit.compile` up to 8 times until `-ENOMEM`, returning the
+    // count of successful compiles (> 0 and < 8 under a 640 KiB budget).
+    let mut jit_child = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  jn = i64.const {j_name}
+  jl = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (jn, jl)
+  z = i64.const 0
+  br 1 (vjit, z)
+}}
+block 1 (vjit: i32, ok_n: i64) {{
+  lim = i64.const 8
+  done = i64.ge_s ok_n lim
+  br_if done 5 (ok_n) 2 (vjit, ok_n)
+}}
+block 2 (vjit: i32, ok_n: i64) {{
+  up = i64.const {u_off}
+  ul = i64.const {u_len}
+  c = call.cap 9 0 (i64, i64) -> (i64) vjit (up, ul)
+  ven = i64.const {enomem}
+  hit = i64.eq c ven
+  br_if hit 5 (ok_n) 3 (vjit, ok_n, c)
+}}
+block 3 (vjit: i32, ok_n: i64, c: i64) {{
+  vz = i64.const 0
+  neg = i64.lt_s c vz
+  br_if neg 6 (c) 4 (vjit, ok_n)
+}}
+block 4 (vjit: i32, ok_n: i64) {{
+  k1 = i64.const 1
+  n1 = i64.add ok_n k1
+  br 1 (vjit, n1)
+}}
+block 5 (ok_n: i64) {{
+  return ok_n
+}}
+block 6 (err: i64) {{
+  return err
+}}
+}}
+"#,
+        u_len = u_bytes.len(),
+        enomem = errno::ENOMEM,
+    ));
+    push_bytes(&mut jit_child, u_off, &u_bytes);
+    push_bytes(&mut jit_child, j_name, b"jit");
+
+    // Child 2: calls `ModuleLoader.from_bytes` up to 8 times until `-ENOMEM`, returning count.
+    let mut loader_child = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  ln = i64.const {l_name}
+  ll = i64.const 6
+  vld = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (ln, ll)
+  z = i64.const 0
+  br 1 (vld, z)
+}}
+block 1 (vld: i32, ok_n: i64) {{
+  lim = i64.const 8
+  done = i64.ge_s ok_n lim
+  br_if done 5 (ok_n) 2 (vld, ok_n)
+}}
+block 2 (vld: i32, ok_n: i64) {{
+  up = i64.const {u_off}
+  ul = i64.const {u_len}
+  c = call.cap 7 0 (i64, i64) -> (i64) vld (up, ul)
+  ven = i64.const {enomem}
+  hit = i64.eq c ven
+  br_if hit 5 (ok_n) 3 (vld, ok_n, c)
+}}
+block 3 (vld: i32, ok_n: i64, c: i64) {{
+  vz = i64.const 0
+  neg = i64.lt_s c vz
+  br_if neg 6 (c) 4 (vld, ok_n)
+}}
+block 4 (vld: i32, ok_n: i64) {{
+  k1 = i64.const 1
+  n1 = i64.add ok_n k1
+  br 1 (vld, n1)
+}}
+block 5 (ok_n: i64) {{
+  return ok_n
+}}
+block 6 (err: i64) {{
+  return err
+}}
+}}
+"#,
+        u_len = u_bytes.len(),
+        enomem = errno::ENOMEM,
+    ));
+    push_bytes(&mut loader_child, u_off, &u_bytes);
+    push_bytes(&mut loader_child, l_name, b"loader");
+
+    // Parent spawns `jit_child` twice sequentially under the SAME 640 KiB budget (proving the
+    // first child's Cranelift arenas bounded it AND refunded completely on child end so the
+    // second child compiles the exact same count), and does the same for `loader_child` via
+    // `ModuleLoader`!
+    let n_inst = 40960u64;
+    let n_jc = 40976u64;
+    let n_lc = 40992u64;
+    let n_jit = 41008u64;
+    let n_bud = 41024u64;
+    let rec_off = 32768u64;
+    let gr_off = 33024u64;
+
+    let mut parent = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  p0 = i64.const {n_inst}
+  l0 = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p0, l0)
+
+  p1 = i64.const {n_jc}
+  l1 = i64.const 4
+  vjc = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p1, l1)
+
+  p2 = i64.const {n_jit}
+  l2 = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p2, l2)
+
+  p3 = i64.const {n_bud}
+  l3 = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (p3, l3)
+
+  rec = i64.const {rec_off}
+  i32.store rec vjc offset={mod_at}
+  i32.store rec vbud offset={bud_at}
+  gr = i64.const {gr_off}
+  i32.store gr vjit offset=8
+
+  ; Run 1: child hits -ENOMEM after fitting arenas within 640 KiB.
+  c1 = call.cap 6 0 (i64) -> (i64) vinst (rec)
+  _s1, r1 = call.cap 6 1 (i64) -> (i64, i64) vinst (c1)
+
+  ; Run 2: after child 1 exits & refunds, child 2 must achieve the exact same count!
+  c2 = call.cap 6 0 (i64) -> (i64) vinst (rec)
+  _s2, r2 = call.cap 6 1 (i64) -> (i64, i64) vinst (c2)
+
+  k100 = i64.const 100
+  hi = i64.mul r1 k100
+  out = i64.add hi r2
+  return out
+}}
+}}
+"#,
+        mod_at = SpawnRec::MODULE_AT,
+        bud_at = SpawnRec::BUDGET_AT,
+    ));
+    push_bytes(&mut parent, n_inst, b"inst");
+    push_bytes(&mut parent, n_jc, b"jmod");
+    push_bytes(&mut parent, n_lc, b"lmod");
+    push_bytes(&mut parent, n_jit, b"jit");
+    push_bytes(&mut parent, n_bud, b"budget");
+    let rec = SpawnRec {
+        modh: 0,
+        budget: 0,
+        size_log2: 0,
+        grants_ptr: gr_off,
+        grants_n: 1,
+        args: (0, 0),
+        pager: u32::MAX,
+        region: -1,
+        child_off: 0,
+    };
+    push_bytes(&mut parent, rec_off, &rec.encode());
+    let mut gr = [0u8; 16];
+    gr[0..4].copy_from_slice(&(n_jit as u32).to_le_bytes());
+    gr[4..8].copy_from_slice(&3u32.to_le_bytes());
+    push_bytes(&mut parent, gr_off, &gr);
+
+    let mut cfg = RunConfig {
+        mode: RunMode::Parallel,
+        limits: Limits::default(),
+        // Cap OS mappings via `HostMemCaps` (`#3006`, `#3187` §7) so child 1 can fit only a
+        // subset of the 8 Cranelift arenas before hitting `-ENOMEM`, then must refund cleanly on
+        // child end so child 2 achieves the exact same count!
+        max_mappings: Some(4),
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "jmod".into(),
+                kind: GrantKind::Module(compile_cranelift(&jit_child).expect("compile jit child")),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    // Exact 1-window child budget (0 spare `Budget.mem`, like `forth_sandbox`)
+                    // proves Cranelift code-arena accounting lives in `HostMemCaps` + `va_pool`
+                    // without breaking Bytecode/Cranelift `Budget.mem` parity.
+                    mem: 64 * 1024,
+                    fuel: 50_000_000,
+                    tasks: 8,
+                    lanes: 4,
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    }
+    .with_jit_config(JitGrantConfig::new(4).with_quota(32, 4 << 20));
+    cfg.limits = Limits::default();
+    let out = run(
+        compile_cranelift(&parent).expect("compile parent"),
+        0,
+        &[],
+        cfg,
+    );
+    let ContextExit::Returned(vals) = out.exit else {
+        panic!("expected clean return, got {:?}", out.exit);
+    };
+    let r1 = vals[0] / 100;
+    let r2 = vals[0] % 100;
+    assert!(
+        (1..8).contains(&r1),
+        "Jit.compile Cranelift arenas must be bounded by HostMemCaps::max_mappings (got r1={r1})"
+    );
+    assert_eq!(
+        r1, r2,
+        "child 1 Cranelift code arenas must refund on child end so child 2 gets identical capacity"
+    );
+
+    // Also verify `ModuleLoader.from_bytes` charges Cranelift code arenas against `HostMemCaps`!
+    let mk_loader_cfg = |max_mappings: Option<u64>| RunConfig {
+        mode: RunMode::Parallel,
+        max_mappings,
+        limits: Limits {
+            mem: 16 << 20,
+            fuel: 50_000_000,
+            tasks: 8,
+            lanes: 4,
+        },
+        initial_grants: vec![InitialGrant {
+            name: "loader".into(),
+            kind: GrantKind::ModuleLoader,
+        }],
+        ..RunConfig::default()
+    };
+    let lout = run(
+        compile_cranelift(&loader_child).expect("compile loader child"),
+        0,
+        &[],
+        mk_loader_cfg(Some(4)),
+    );
+    let ContextExit::Returned(lvals) = lout.exit else {
+        panic!(
+            "expected clean return from loader_child, got {:?}",
+            lout.exit
+        );
+    };
+    assert!(
+        (1..8).contains(&lvals[0]),
+        "ModuleLoader.from_bytes Cranelift arenas must be bounded by HostMemCaps::max_mappings (got {})",
+        lvals[0]
+    );
+    // And with default HostMemCaps, all 8 compiles succeed.
+    let lout_big = run(
+        compile_cranelift(&loader_child).expect("compile loader child"),
+        0,
+        &[],
+        mk_loader_cfg(None),
+    );
+    assert_eq!(
+        lout_big.exit,
+        ContextExit::Returned(vec![8]),
+        "with default HostMemCaps all 8 ModuleLoader compiles succeed"
+    );
+}

@@ -644,6 +644,7 @@ fn describe_cap_entry(
 ) -> (String, String) {
     match &entry.kind {
         CapKind::Instantiator => ("Instantiator".into(), String::new()),
+        CapKind::DomainExit => ("Exit".into(), String::new()),
         CapKind::ModuleLoader => ("ModuleLoader".into(), String::new()),
         CapKind::Code(_) => ("Code".into(), String::new()),
         CapKind::Budget(b) => ("Budget".into(), format!("node#{}", b.id().0)),

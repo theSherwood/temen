@@ -57,9 +57,9 @@ block 0 (v0: i32) {
 }
 ";
 
-/// A child that imports `exit`, which no grant binds.
+/// A child that imports `tick`, which no grant binds (`exit` is default-bound on children since `#2755`).
 const CHILD_IMPORTS_EXIT: &str = "memory 16
-import 0 \"exit\" (i32) -> ()
+import 0 \"tick\" (i32) -> ()
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   vr = i64.const 42
@@ -685,10 +685,10 @@ fn named(len: i64, bytes: [u8; 4]) -> Result<i64, Trap> {
 fn unbound_names_the_first_import_nothing_binds_on_every_engine() {
     let over = |child| Powerbox { child, ..PLAIN };
     each_engine_over(
-        "a child importing exit, granted nothing",
+        "a child importing tick, granted nothing",
         &asking_unbound(0, BUF, 64, ""),
         over(CHILD_IMPORTS_EXIT),
-        named(4, *b"exit"),
+        named(4, *b"tick"),
     );
     each_engine_over(
         "a child importing nothing",
@@ -697,8 +697,8 @@ fn unbound_names_the_first_import_nothing_binds_on_every_engine() {
         Ok(0),
     );
     each_engine_over(
-        "a child importing exit, granted it empty",
-        &asking_unbound(1, BUF, 64, &rec::empty_grant(GRANT, NAME, "exit")),
+        "a child importing tick, granted it empty",
+        &asking_unbound(1, BUF, 64, &rec::empty_grant(GRANT, NAME, "tick")),
         over(CHILD_IMPORTS_EXIT),
         Ok(0),
     );
@@ -706,7 +706,7 @@ fn unbound_names_the_first_import_nothing_binds_on_every_engine() {
         "a buffer two bytes long takes two, and the length is the name's",
         &asking_unbound(0, BUF, 2, ""),
         over(CHILD_IMPORTS_EXIT),
-        named(4, [b'e', b'x', 0, 0]),
+        named(4, [b't', b'i', 0, 0]),
     );
     each_engine_over(
         "a buffer outside the window",
@@ -724,16 +724,16 @@ fn unbound_answers_as_the_spawn_does_on_every_engine() {
         child: CHILD_IMPORTS_EXIT,
         ..PLAIN
     };
-    let empty = rec::empty_grant(GRANT, NAME, "exit");
+    let empty = rec::empty_grant(GRANT, NAME, "tick");
     for (what, n, data, unbound, spawned) in [
         (
             "granted nothing",
             0,
             "",
-            named(4, *b"exit"),
+            named(4, *b"tick"),
             refused(SpawnRefusal::Unbound),
         ),
-        ("granted exit empty", 1, &empty[..], Ok(0), Ok(42)),
+        ("granted tick empty", 1, &empty[..], Ok(0), Ok(42)),
     ] {
         each_engine_over(what, &asking_unbound(n, BUF, 64, data), p, unbound);
         let rec = SpawnRec {

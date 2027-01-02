@@ -141,6 +141,16 @@ impl Engine {
         }
     }
 
+    /// Virtual address space / commit size of this engine's Cranelift JIT code arena (`#3006`,
+    /// `0` for `Engine::Bytecode`).
+    pub(crate) fn code_arena_bytes(&self) -> u64 {
+        match self {
+            Engine::Bytecode(_) => 0,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => c.code_arena_bytes(),
+        }
+    }
+
     /// Register `Engine::Cranelift` JIT code + DWARF with gdb/lldb via the GDB JIT interface
     /// (`#3203`). Unregisters cleanly when the returned guard is dropped.
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -575,10 +585,21 @@ pub type OnDomainCreated = Arc<dyn Fn(DomainId, DomainControl) + Send + Sync>;
 /// the child spawn.
 pub type ChildWindowFactory = Arc<dyn Fn(u8) -> Option<Arc<temen_mem::Region>> + Send + Sync>;
 
+/// Per-domain window and dispatch-table geometry passed to [`JitWasmEmitter`] (`#1296`) so a
+/// §14 child compiling a §22 unit emits against its own `(win_log2, table_log2)` rather than the
+/// root domain's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitEmitGeometry {
+    pub win_log2: Option<u8>,
+    pub table_log2: Option<u8>,
+}
+
 /// Optional browser wasm-JIT emitter invoked whenever a §22 guest-JIT unit is compiled, returning
 /// emitted wasm bytes (`Some`) so `CoopPump` can surface `PumpStep::JitInvoke` on invoke.
-/// Receives the unit IR and its reserved per-function `ref.func` dispatch-table slots (if any).
-pub type JitWasmEmitter = Arc<dyn Fn(&Module, Option<&[u32]>) -> Option<Arc<[u8]>> + Send + Sync>;
+/// Receives the unit IR, its reserved per-function `ref.func` dispatch-table slots (if any), and
+/// the invoking domain's [`JitEmitGeometry`].
+pub type JitWasmEmitter =
+    Arc<dyn Fn(&Module, Option<&[u32]>, JitEmitGeometry) -> Option<Arc<[u8]>> + Send + Sync>;
 
 /// Configuration for running a compiled [`Engine`] module in a [`DomainWorld`].
 pub struct RunConfig {
