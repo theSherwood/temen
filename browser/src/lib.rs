@@ -1650,7 +1650,11 @@ fn grant_onramp_caps_runtime_target(
             name,
             std::sync::Arc::from(data),
         )),
-        None if imports.iter().any(|im| im.name == "fs") => Some(temen_fs::MemFsHandle::new(false)),
+        None if imports.iter().any(|im| im.name == "fs")
+            && !staged.js.iter().any(|(n, _)| n == "fs") =>
+        {
+            Some(temen_fs::MemFsHandle::new(false))
+        }
         None => None,
     };
     let caps = OnrampCaps::with_fs_handle(fs_handle.clone());
@@ -1926,7 +1930,7 @@ fn onramp_run_with_engine(
         let window = m.memory.as_ref().unwrap().size_log2;
         let mut crossing: Vec<&str> = Vec::new();
         crossing.extend(ONRAMP_NESTED_CAPS);
-        crossing.extend(staged.js.iter().map(String::as_str));
+        crossing.extend(staged.js.iter().map(|(n, _)| n.as_str()));
         let mut names: Vec<&str> = Vec::new();
         let mut handles: Vec<i32> = Vec::new();
         for name in crossing {
@@ -5245,9 +5249,10 @@ struct Staged {
     /// ([`temen_onramp_stage_budget`]). Without one, a guest that spawns detached gets one window
     /// of `mem` ([`Host::grant_detached_spawn_caps`]).
     budget: Option<[i64; 3]>,
-    /// #2579 — JS capabilities, answered inside the call ([`temen_onramp_stage_js_cap`]); slot `i`
-    /// is the `i`-th.
-    js: Vec<String>,
+    /// #2579 / #3593 — JS capabilities, answered inside the call ([`temen_onramp_stage_js_cap`] /
+    /// [`temen_onramp_stage_js_cap_msg`]); slot `i` is the `i`-th, with optional `<slot>.msg`
+    /// `SharedRegion` size in bytes (`0` = plain `GuestMem`-backed JS capability).
+    js: Vec<(String, u64)>,
     /// #3515 — optional virtual window size override (`RunConfig::memory_size_log2`), staged via
     /// [`temen_onramp_stage_memory_log2`] for root guests that map shared regions above their
     /// declared `memory` size (zero eager allocation on `Region::Sparse`).
@@ -5465,6 +5470,20 @@ pub extern "C" fn temen_onramp_stage_memory_log2(log2: i32) -> i32 {
     0
 }
 
+fn stage_js_cap_inner(name_ptr: *const u8, name_len: usize, msg_size: u64) -> i32 {
+    let Ok(name) = core::str::from_utf8(link_slice(name_ptr, name_len)) else {
+        return -1;
+    };
+    STAGED.with(|s| {
+        let js = &mut s.borrow_mut().js;
+        if name.is_empty() || js.iter().any(|(n, _)| n == name) {
+            return -1;
+        }
+        js.push((name.to_string(), msg_size));
+        (js.len() - 1) as i32
+    })
+}
+
 /// #2579 — stage the JS capability `[name_ptr, name_len)` (UTF-8) for the next on-ramp open on this
 /// thread, and return its **slot**: the key the page's `js_cap_call(slot, op, args, n, mem)`
 /// dispatches on (the coop driver's `onCap`). It is answered inside the call, with the calling
@@ -5474,17 +5493,25 @@ pub extern "C" fn temen_onramp_stage_memory_log2(log2: i32) -> i32 {
 /// the call to the page and waits inside it.
 #[no_mangle]
 pub extern "C" fn temen_onramp_stage_js_cap(name_ptr: *const u8, name_len: usize) -> i32 {
-    let Ok(name) = core::str::from_utf8(link_slice(name_ptr, name_len)) else {
+    stage_js_cap_inner(name_ptr, name_len, 0)
+}
+
+/// #3593 — like [`temen_onramp_stage_js_cap`], but installs a Universal B (`#2962`, `#3570`)
+/// capability paired with a writable `<name>.msg` `SharedRegion` of `msg_size` bytes (must be a
+/// non-zero multiple of 4096). Inside `js_cap_call`, [`jspb::temen_jspb_read`] and
+/// [`jspb::temen_jspb_write`] access that `<name>.msg` region (bounds-checked, never touching
+/// `GuestMem`), and re-grants to child domains or fork twins automatically mint isolated per-child
+/// `<name>.msg` regions. Returns the slot index or `-1` on invalid arguments / duplicate name.
+#[no_mangle]
+pub extern "C" fn temen_onramp_stage_js_cap_msg(
+    name_ptr: *const u8,
+    name_len: usize,
+    msg_size: u32,
+) -> i32 {
+    if msg_size == 0 || !msg_size.is_multiple_of(4096) {
         return -1;
-    };
-    STAGED.with(|s| {
-        let js = &mut s.borrow_mut().js;
-        if name.is_empty() || js.iter().any(|n| n == name) {
-            return -1;
-        }
-        js.push(name.to_string());
-        (js.len() - 1) as i32
-    })
+    }
+    stage_js_cap_inner(name_ptr, name_len, u64::from(msg_size))
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -13,9 +13,9 @@ use temen_browser::jspb::{set_test_dispatch, temen_jspb_read, temen_jspb_write, 
 use temen_browser::{
     last_notes, onramp_exec, temen_coop_close, temen_coop_open, temen_coop_run,
     temen_onramp_stage_budget, temen_onramp_stage_clear, temen_onramp_stage_js_cap,
-    temen_onramp_stage_module, temen_run_value, temen_status, temen_trap_len, temen_trap_ptr,
-    PbOutcome, COOP_LEAF_ROOT, COOP_NO_REGIONS, COOP_RUN_DONE, COOP_RUN_TRAP, STATUS_OK,
-    STATUS_UNSUPPORTED,
+    temen_onramp_stage_js_cap_msg, temen_onramp_stage_module, temen_run_value, temen_status,
+    temen_trap_len, temen_trap_ptr, PbOutcome, COOP_LEAF_ROOT, COOP_NO_REGIONS, COOP_RUN_DONE,
+    COOP_RUN_TRAP, STATUS_OK, STATUS_UNSUPPORTED,
 };
 
 #[path = "../../crates/temen-runtime/tests/support/rec.rs"]
@@ -540,5 +540,112 @@ fn staged_grants_serve_one_open_and_a_clear_drops_them() {
         again.is_err(),
         "the open before took what was staged: {again:?}"
     );
+    set_test_dispatch(None);
+}
+
+fn msg_echo_servicer(_slot: u32, op: u32, args: &[i64], mem: *mut JsGuestMem) -> i64 {
+    if op != 0 {
+        return -22;
+    }
+    // Out-of-bounds read/write past the 8192-byte `<slot>.msg` region must fail closed.
+    if read(mem, 8190, 4).is_some() {
+        return -100;
+    }
+    let oob = [0xAAu8; 4];
+    let rc = unsafe { temen_jspb_write(mem, 8190, oob.as_ptr(), oob.len()) };
+    if rc == 0 {
+        return -101;
+    }
+    // Read input payload from `<slot>.msg` at `(args[0], args[1])` and write reply at `args[2]`.
+    let Some(bytes) = read(mem, args[0], args[1]) else {
+        return -102;
+    };
+    if bytes != b"hello" {
+        return -103;
+    }
+    let reply = [99u8];
+    let wrc = unsafe { temen_jspb_write(mem, args[2] as u64, reply.as_ptr(), reply.len()) };
+    if wrc != 0 {
+        return -104;
+    }
+    0
+}
+
+/// `#3593`: `temen_onramp_stage_js_cap_msg` pairs a JS capability with a `<slot>.msg`
+/// `SharedRegion`, exposes it through `temen_jspb_read` / `temen_jspb_write` (never touching
+/// `GuestMem`), fails closed past the region length, and validates staging arguments.
+#[test]
+fn universal_b_js_cap_msg_region_and_bounds() {
+    let _g = FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    temen_onramp_stage_clear();
+    let bad_name = "";
+    assert_eq!(
+        temen_onramp_stage_js_cap_msg(bad_name.as_ptr(), bad_name.len(), 4096),
+        -1
+    );
+    let svc = "js.svc";
+    assert_eq!(
+        temen_onramp_stage_js_cap_msg(svc.as_ptr(), svc.len(), 0),
+        -1,
+        "msg_size == 0 refused"
+    );
+    assert_eq!(
+        temen_onramp_stage_js_cap_msg(svc.as_ptr(), svc.len(), 4095),
+        -1,
+        "non-page-multiple msg_size refused"
+    );
+    assert_eq!(
+        temen_onramp_stage_js_cap_msg(svc.as_ptr(), svc.len(), 8192),
+        0
+    );
+    assert_eq!(
+        temen_onramp_stage_js_cap_msg(svc.as_ptr(), svc.len(), 8192),
+        -1,
+        "duplicate name refused"
+    );
+
+    set_test_dispatch(Some(msg_echo_servicer));
+    let guest = r#"memory 16
+data 16384 "js.svc"
+data 16400 "js.svc.msg"
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vsp = i64.const 16384
+  vsl = i64.const 6
+  vsvc = self.resolve vsp vsl
+  vmp = i64.const 16400
+  vml = i64.const 10
+  vmsg = self.resolve vmp vml
+  vlen = call.cap 4 2 () -> (i64) vmsg ()
+  vwin = i64.const 32768
+  vz = i64.const 0
+  vrw = i32.const 3
+  vmap = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vmsg (vwin, vz, vlen, vrw)
+  vh = i32.const 104
+  ve = i32.const 101
+  vl = i32.const 108
+  vo = i32.const 111
+  i32.store8 vwin vh offset=16
+  i32.store8 vwin ve offset=17
+  i32.store8 vwin vl offset=18
+  i32.store8 vwin vl offset=19
+  i32.store8 vwin vo offset=20
+  voff = i64.const 16
+  vinl = i64.const 5
+  vout = i64.const 128
+  vrc = call.cap 268435456 0 (i64, i64, i64) -> (i64) vsvc (voff, vinl, vout)
+  vreply = i32.load8_u vwin offset=128
+  vreply64 = i64.extend_i32_u vreply
+  vc100 = i64.const 100
+  vbase = i64.mul vlen vc100
+  v1 = i64.add vbase vreply64
+  v2 = i64.add v1 vrc
+  v3 = i64.add v2 vmap
+  return v3
+}
+}
+"#;
+    assert_eq!(coop_run(guest, COOP_NO_REGIONS), Ok(819299));
     set_test_dispatch(None);
 }

@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**372 exports** in 40 families — 341 referenced from JS, 31 referenced by nothing, 86 behind a `cfg`.
+**373 exports** in 40 families — 341 referenced from JS, 32 referenced by nothing, 86 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -26,7 +26,7 @@
 | `module` | 3 | 0 | 0 |
 | `nim` | 6 | 6 | 0 |
 | `notes` | 2 | 2 | 0 |
-| `onramp` | 31 | 30 | 0 |
+| `onramp` | 32 | 30 | 0 |
 | `par` | 22 | 22 | 18 |
 | `parse` | 4 | 4 | 0 |
 | `pg` | 9 | 9 | 0 |
@@ -300,6 +300,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_onramp_stage_budget`
 - `temen_onramp_stage_clear`
 - `temen_onramp_stage_js_cap`
+- `temen_onramp_stage_js_cap_msg` — *unreferenced*
 - `temen_onramp_stage_memory_log2`
 - `temen_onramp_stage_module`
 - `temen_onramp_stage_pic_lib`

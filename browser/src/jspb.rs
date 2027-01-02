@@ -74,16 +74,63 @@ impl temen_runtime::CapHandler for JsCapHandler {
     }
 }
 
+/// Universal B (`#3593`): JS capability paired with a `<slot>.msg` `SharedRegion`. Calls never
+/// touch `GuestMem`; `temen_jspb_read` / `temen_jspb_write` read and write `region` directly.
+struct JsMsgCapHandler {
+    slot: u32,
+    region: Arc<dyn temen_kernel::SharedBacking>,
+}
+
+impl temen_runtime::CapHandler for JsMsgCapHandler {
+    fn call(
+        &self,
+        _domain: temen_kernel::DomainId,
+        _ctx: temen_kernel::ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn temen_kernel::GuestMem>,
+    ) -> temen_kernel::CapOutcome {
+        temen_kernel::CapOutcome::Ready(vec![dispatch_region(
+            self.slot,
+            op,
+            args,
+            self.region.as_ref(),
+        )])
+    }
+}
+
 pub(crate) fn grant_js_caps_runtime(
-    names: &[String],
+    staged: &[(String, u64)],
     router: &mut temen_runtime::CapRouter,
     grants: &mut Vec<temen_runtime::InitialGrant>,
 ) {
-    if names.is_empty() {
+    if staged.is_empty() {
         return;
     }
     let handler: Arc<dyn temen_runtime::CapHandler> = Arc::new(JsCapHandler);
-    for (slot, name) in names.iter().enumerate() {
+    let empty_vtable: Arc<(Vec<String>, Vec<temen_ir::FuncType>)> =
+        Arc::new((Vec::new(), Vec::new()));
+    for (slot, (name, msg_size)) in staged.iter().enumerate() {
+        if *msg_size > 0 {
+            let slot_u32 = slot as u32;
+            grants.push(temen_runtime::InitialGrant {
+                name: name.clone(),
+                kind: temen_runtime::GrantKind::HostVtableWithMsg {
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
+                    vtable: Arc::clone(&empty_vtable),
+                    msg_size: *msg_size,
+                    make: Arc::new(move |region| {
+                        Arc::new(JsMsgCapHandler {
+                            slot: slot_u32,
+                            region,
+                        })
+                    }),
+                },
+            });
+            continue;
+        }
         let inner_handle = JS_CAP_HANDLE_BASE + slot as i32;
         router.route_handle(
             temen_ir::cap_id::GUEST_IMPL_BASE,
@@ -100,19 +147,25 @@ pub(crate) fn grant_js_caps_runtime(
     }
 }
 
-// ---- the calling guest's window, as seen from JS ----------------------------------------------
+// ---- the calling guest's window or `<slot>.msg` region, as seen from JS -----------------------
 
-/// An opaque handle to the calling guest's window, live only for the duration of one capability
-/// call. Reachable only through [`temen_jspb_read`] / [`temen_jspb_write`], each bounds-checked
-/// against the window and fail-closed — the raw window pointer never crosses to JS. (The C ABI's
-/// `TemenGuestMem` (F5) is the same shim for `temen-capi`'s function-pointer callbacks.)
-pub struct JsGuestMem {
-    mem: *const dyn temen_kernel::GuestMem,
+enum JsMemBacking {
+    Guest(*const (dyn temen_kernel::GuestMem + 'static)),
+    Region(*const (dyn temen_kernel::SharedBacking + 'static)),
 }
 
-/// Copy `len` bytes from guest window offset `ptr` into a cdylib buffer and return its pointer, for
-/// JS to read as `new Uint8Array(memory.buffer, p, len)`. Null (nothing copied) if `mem` is null or
-/// `[ptr, ptr+len)` is not wholly inside the window. Valid until the next call.
+/// An opaque handle to the calling guest's window (or its `<slot>.msg` `SharedRegion` for
+/// Universal B caps staged with `temen_onramp_stage_js_cap_msg`), live only for the duration of
+/// one capability call. Reachable only through [`temen_jspb_read`] / [`temen_jspb_write`], each
+/// bounds-checked and fail-closed — raw pointers never cross to JS.
+pub struct JsGuestMem {
+    backing: JsMemBacking,
+}
+
+/// Copy `len` bytes from guest window / `<slot>.msg` offset `ptr` into a cdylib buffer and return
+/// its pointer, for JS to read as `new Uint8Array(memory.buffer, p, len)`. Null (nothing copied)
+/// if `mem` is null or `[ptr, ptr+len)` is not wholly inside the window / region. Valid until the
+/// next call.
 ///
 /// # Safety
 /// `mem` is the handle passed to the in-flight capability call (or null).
@@ -122,20 +175,31 @@ pub unsafe extern "C" fn temen_jspb_read(mem: *mut JsGuestMem, ptr: u64, len: us
         return core::ptr::null();
     };
     let mut buf = vec![0u8; len];
-    match (&*shim.mem).read_bytes(ptr, &mut buf) {
-        Ok(()) => SCRATCH.with(|s| {
+    let ok = match shim.backing {
+        JsMemBacking::Guest(m) => (&*m).read_bytes(ptr, &mut buf).is_ok(),
+        JsMemBacking::Region(r) => {
+            let reg = &*r;
+            ptr.checked_add(len as u64)
+                .is_some_and(|end| end <= reg.len())
+                && reg.try_read_into(ptr, &mut buf)
+        }
+    };
+    if ok {
+        SCRATCH.with(|s| {
             let mut slot = s.get();
             stash(&mut slot, buf);
             s.set(slot);
             slot.0.cast_const()
-        }),
-        Err(_) => core::ptr::null(),
+        })
+    } else {
+        core::ptr::null()
     }
 }
 
-/// Copy `len` bytes from `[src, src+len)` in this module's memory into the guest window at `ptr`.
-/// `0` on success, `-1` (nothing written) if `mem`/`src` is null or the range is not wholly inside
-/// the window and writable — a read-only or unmapped page fails closed, like the built-ins.
+/// Copy `len` bytes from `[src, src+len)` in this module's memory into the guest window or
+/// `<slot>.msg` region at `ptr`. `0` on success, `-1` (nothing written) if `mem`/`src` is null or
+/// the range is not wholly inside the window/region and writable — a read-only or unmapped page
+/// fails closed, like the built-ins.
 ///
 /// # Safety
 /// `mem` is the handle passed to the in-flight capability call (or null); `src` points to at least
@@ -154,9 +218,19 @@ pub unsafe extern "C" fn temen_jspb_write(
         return -1;
     }
     let data = core::slice::from_raw_parts(src, len);
-    match (&*shim.mem).write_bytes(ptr, data) {
-        Ok(()) => 0,
-        Err(_) => -1,
+    let ok = match shim.backing {
+        JsMemBacking::Guest(m) => (&*m).write_bytes(ptr, data).is_ok(),
+        JsMemBacking::Region(r) => {
+            let reg = &*r;
+            ptr.checked_add(len as u64)
+                .is_some_and(|end| end <= reg.len())
+                && reg.try_write_from(ptr, data)
+        }
+    };
+    if ok {
+        0
+    } else {
+        -1
     }
 }
 
@@ -170,17 +244,35 @@ fn dispatch_kernel(
         Some(m) => {
             let mut shim = JsGuestMem {
                 // SAFETY: lifetime erased only for the synchronous `call_js` invocation.
-                mem: unsafe {
+                backing: JsMemBacking::Guest(unsafe {
                     core::mem::transmute::<
                         &dyn temen_kernel::GuestMem,
                         *const (dyn temen_kernel::GuestMem + 'static),
                     >(m)
-                },
+                }),
             };
             call_js(slot, op, args, &mut shim as *mut JsGuestMem)
         }
         None => call_js(slot, op, args, core::ptr::null_mut()),
     }
+}
+
+fn dispatch_region(
+    slot: u32,
+    op: u32,
+    args: &[i64],
+    region: &dyn temen_kernel::SharedBacking,
+) -> i64 {
+    let mut shim = JsGuestMem {
+        // SAFETY: lifetime erased only for the synchronous `call_js` invocation.
+        backing: JsMemBacking::Region(unsafe {
+            core::mem::transmute::<
+                &dyn temen_kernel::SharedBacking,
+                *const (dyn temen_kernel::SharedBacking + 'static),
+            >(region)
+        }),
+    };
+    call_js(slot, op, args, &mut shim as *mut JsGuestMem)
 }
 
 #[cfg(target_arch = "wasm32")]
