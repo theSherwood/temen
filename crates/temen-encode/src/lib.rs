@@ -426,6 +426,8 @@ pub mod wire {
 // module-level pool (`func_sig_pool` + `func_sigs`) while omitting duplicate `blocks[0].params`,
 // and run-length-encodes `br_table` target lists.
 const VERSION: u16 = 22;
+/// Public wire format version for downstream cache version coupling (`#3589`).
+pub const WIRE_VERSION: u16 = VERSION;
 
 /// Anti-OOM cap on the logical entry count of a single `br_table` (`#3493`).
 pub const MAX_BR_TABLE_LEN: usize = 1 << 16;

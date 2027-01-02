@@ -4848,11 +4848,18 @@ impl DomainWorld {
     /// `self.module_digest` fast path only while `image_epoch() == 0`, and hashes `m` after any
     /// `execve` / `self.exec_module` image replacement so exec'd binaries never collide with their
     /// pre-exec program ID (`#2376`).
-    pub(crate) fn current_module_digest(&self, m: &temen_ir::Module) -> [u8; 32] {
+    pub(crate) fn current_module_digest(
+        &self,
+        code_digest: Option<[u8; 32]>,
+        m: &temen_ir::Module,
+    ) -> [u8; 32] {
         if self.image_epoch() == 0 {
             if let Some(d) = self.module_digest {
                 return d;
             }
+        }
+        if let Some(d) = code_digest {
+            return d;
         }
         crate::durable::module_digest(m)
     }
@@ -16904,8 +16911,9 @@ impl CoopPump {
         is_root: bool,
     ) -> Option<(u32, [u8; 32], Arc<temen_ir::Module>)> {
         let img = world.image();
-        let m = img.code().source_module.clone()?;
-        let digest = world.current_module_digest(&m);
+        let code = img.code();
+        let m = code.source_module.clone()?;
+        let digest = world.current_module_digest(code.module_digest, &m);
         if is_root {
             if programs.is_empty() {
                 programs.push(ProgramSlot {

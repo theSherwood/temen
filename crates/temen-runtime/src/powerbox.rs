@@ -1248,7 +1248,7 @@ impl Runtime {
             Engine::Cranelift(_) => return None,
         };
         let m = code.source_module.clone()?;
-        let digest = world.current_module_digest(&m);
+        let digest = world.current_module_digest(code.module_digest, &m);
         let mut tbl = self
             .parallel_programs
             .lock()
@@ -8652,7 +8652,16 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     let (child_engine, linked_seed, linked_entry, child_digest) = match (child_engine, linked_prog)
     {
         (Some(eng), None) => {
-            let digest = eng.source_module().map(crate::durable::module_digest);
+            #[allow(clippy::infallible_destructuring_match)]
+            let digest = match &eng {
+                Engine::Bytecode(c) => c.module_digest.or_else(|| {
+                    c.source_module
+                        .as_deref()
+                        .map(crate::durable::module_digest)
+                }),
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                Engine::Cranelift(_) => eng.source_module().map(crate::durable::module_digest),
+            };
             (eng, None, None, digest)
         }
         (None, Some(prog)) => {

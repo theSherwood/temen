@@ -24,7 +24,7 @@ import { dirname } from 'node:path';
 const ROOT = dirname(fileURLToPath(import.meta.url));
 
 async function loadChromium() {
-  for (const s of ['playwright', '/opt/node22/lib/node_modules/playwright/index.js']) {
+  for (const s of [process.env.PLAYWRIGHT_PACKAGE, 'playwright', '/opt/node22/lib/node_modules/playwright/index.js'].filter(Boolean)) {
     try { const m = await import(s); return m.chromium ?? m.default?.chromium; } catch {}
   }
   throw new Error('playwright not found');
@@ -872,6 +872,7 @@ block 0 () {
       picLibs: [picLib],
       modules: { child_a: picProg(10, 6), child_b: picProg(100, 6) },
       budget: [-1n, -1n, -1n],
+      emitCache: true,
     });
     out.x2Pic = {
       rootVal: rRoot.value.toString(),
@@ -879,8 +880,97 @@ block 0 () {
       kidsVal: rKids.value.toString(),
       kidsTierups: rKids.tierups,
     };
+
+    // #3589: flush emitted PIC libs to IndexedDB, then verify a brand-new engine (empty in-memory
+    // caches) seeds the persisted PIC libs from IndexedDB and produces identical results.
+    const { seedStagedFromEmitCache } = await import('./emit-cache.js');
+    // Wait briefly for `par.js`'s finally-block `idbPutMany` transaction to commit.
+    await new Promise((r) => setTimeout(r, 150));
+    const eng2 = await loadEngine();
+    const u8_2 = () => new Uint8Array(eng2.memory.buffer);
+    const withTemp2 = (bytes, fn) => {
+      const p = eng2.ex.temen_par_alloc(bytes.length);
+      u8_2().set(bytes, p);
+      try { return fn(p, bytes.length); } finally { eng2.ex.temen_par_dealloc(p, bytes.length); }
+    };
+    withTemp2(picLib, (p, n) => eng2.ex.temen_onramp_stage_pic_lib(p, n));
+    for (const [nm, b] of [['child_a', picProg(10, 6)], ['child_b', picProg(100, 6)]]) {
+      withTemp2(new TextEncoder().encode(nm), (np, nl) =>
+        withTemp2(b, (mp, ml) => eng2.ex.temen_onramp_stage_module(np, nl, mp, ml)),
+      );
+    }
+    const seedRes = await seedStagedFromEmitCache(eng2.ex, eng2.memory, {
+      shared: true,
+      parks: true,
+      alloc: (n) => eng2.ex.temen_par_alloc(n),
+      dealloc: (p, n) => eng2.ex.temen_par_dealloc(p, n),
+      compileAsync: true,
+    });
+    const run2 = makeRunner(eng2);
+    const rWarm = await run2(picParent, {
+      onramp: true,
+      tierup: true,
+      budget: [-1n, -1n, -1n],
+    });
+    out.x2EmitCache = {
+      seeded: seedRes.seeded,
+      total: seedRes.total,
+      compiled: seedRes.compiledMods.size,
+      warmVal: rWarm.value.toString(),
+      warmTierups: rWarm.tierups,
+    };
   } catch (e) {
     out.x2Pic = { err: e.message };
+  }
+
+  // #3589: hybrid `capModule` + `onCap` fallback — `capModule` handles slot 0 inline inside the
+  // Worker (zero main-thread hops) and returns `undefined` for slot 1, which falls back cleanly to
+  // the main-thread `onCap` servicer.
+  try {
+    const hybridGuest = parse(`
+memory 16
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vz = i32.const 0
+  va = call.sym "fast" () -> (i64) vz ()
+  vb = call.sym "slow" () -> (i64) vz ()
+  vs = i64.add va vb
+  return vs
+}
+}
+`);
+    const stageJs = (name) => {
+      const nb = new TextEncoder().encode(name);
+      const np = ex.temen_par_alloc(nb.length);
+      u8().set(nb, np);
+      const rc = ex.temen_onramp_stage_js_cap(np, nb.length);
+      ex.temen_par_dealloc(np, nb.length);
+      return rc;
+    };
+    stageJs('fast');
+    stageJs('slow');
+    const modUrl = URL.createObjectURL(new Blob(
+      ['export function onCap(slot) { if (slot === 0) return 40n; return undefined; }\n'],
+      { type: 'text/javascript' },
+    ));
+    const mainSlots = [];
+    try {
+      const rHyb = await run(hybridGuest, {
+        onramp: true,
+        tierup: true,
+        capModule: modUrl,
+        onCap: (slot) => {
+          mainSlots.push(slot);
+          return slot === 1 ? 2n : -38n;
+        },
+      });
+      out.x2HybridCap = { value: rHyb.value.toString(), mainSlots };
+    } finally {
+      URL.revokeObjectURL(modUrl);
+    }
+  } catch (e) {
+    out.x2HybridCap = { err: e.message };
   }
 
   return out;
@@ -915,6 +1005,8 @@ const checks = {
   'card-worker honors real timed waits while main thread stays non-blocking (#2576)': res.workerWait && res.workerWait.ok && res.workerWait.status === 0 && res.workerWait.value === 2 && res.workerWait.ms >= 30 && res.workerWait.mainVal === 2,
   'x2 marshals scalar (i32, f64) -> f64 & negative i32 slot_types on child tier-up (#3557)': res.x2Scalar && res.x2Scalar.value === '1080' && res.x2Scalar.tierups >= 1,
   'x2 runs Stage 4 PIC root and detached PIC children with compile-once tier-up (#3557)': res.x2Pic && res.x2Pic.rootVal === '512' && res.x2Pic.rootTierups >= 1 && res.x2Pic.kidsVal === '326214' && res.x2Pic.kidsTierups >= 2,
+  'x2 persists emitted PIC libs to IndexedDB and seeds a fresh engine (#3589)': res.x2EmitCache && res.x2EmitCache.seeded >= 2 && res.x2EmitCache.compiled >= 2 && res.x2EmitCache.warmVal === '326214' && res.x2EmitCache.warmTierups >= 2,
+  'x2 hybrid capModule answers inline slots and falls back to main-thread onCap (#3589)': res.x2HybridCap && res.x2HybridCap.value === '42' && JSON.stringify(res.x2HybridCap.mainSlots) === '[1]',
 };
 for (const [name, ok] of Object.entries(checks)) console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}`);
 const ok = errors.length === 0 && Object.values(checks).every(Boolean);

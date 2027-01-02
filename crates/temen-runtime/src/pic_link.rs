@@ -713,6 +713,16 @@ impl LinkedProgram {
         matches!(self.backend, LinkedBackend::Bytecode { .. })
     }
 
+    /// The ordered bytecode [`temen_bytecode::Code`] units backing this Stage 4 PIC program
+    /// (`lib 0` is the program unit, followed by its linked shared libraries; `#3589`).
+    pub fn bytecode_libs(&self) -> Option<&[Arc<temen_bytecode::Code>]> {
+        match &self.backend {
+            LinkedBackend::Bytecode { libs, .. } => Some(libs.as_slice()),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            LinkedBackend::Cranelift { .. } => None,
+        }
+    }
+
     /// True if this linked program targets the Cranelift JIT backend.
     pub fn is_cranelift(&self) -> bool {
         !self.is_bytecode()

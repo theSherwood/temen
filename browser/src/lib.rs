@@ -1727,8 +1727,13 @@ fn grant_onramp_caps_runtime_target(
 
     jspb::grant_js_caps_runtime(&staged.js, &mut router, &mut grants);
 
-    for (name, child) in &staged.children {
-        if let Ok(child_eng) = temen_runtime::compile_bytecode(child) {
+    for (name, child, verified, digest) in &staged.children {
+        let eng = if *verified {
+            temen_runtime::compile_bytecode_verified_arc(std::sync::Arc::clone(child), *digest).ok()
+        } else {
+            temen_runtime::compile_bytecode(child).ok()
+        };
+        if let Some(child_eng) = eng {
             grants.push(temen_runtime::InitialGrant {
                 name: name.clone(),
                 kind: temen_runtime::GrantKind::Module(child_eng),
@@ -5215,6 +5220,13 @@ pub extern "C" fn temen_link_encode_libs(
     )
 }
 
+type StagedChild = (
+    String,
+    std::sync::Arc<temen_ir::Module>,
+    bool,
+    Option<[u8; 32]>,
+);
+
 /// What an embedder grants the next on-ramp open on its thread beyond the on-ramp powerbox
 /// ([`grant_onramp_caps`]). The open takes it ([`take_staged`]), so it serves that run alone.
 #[derive(Default)]
@@ -5222,7 +5234,7 @@ struct Staged {
     /// #2219, #2579 — modules, each granted as a `Module` under its name: a card's
     /// `//// child: NAME.c` programs ([`temen_link_child_libs`]), or an embedder's child images
     /// ([`temen_onramp_stage_module`]).
-    children: Vec<(String, temen_ir::Module)>,
+    children: Vec<StagedChild>,
     /// #3515 — compile-once Stage 4 PIC shared libraries (`.temeno` units staged via
     /// [`temen_onramp_stage_pic_lib`]), dynamically linked into PIC root and child modules.
     pic_libs: Vec<temen_runtime::CompiledLibrary>,
@@ -5240,6 +5252,17 @@ struct Staged {
     /// [`temen_onramp_stage_memory_log2`] for root guests that map shared regions above their
     /// declared `memory` size (zero eager allocation on `Region::Sparse`).
     memory_size_log2: Option<u8>,
+}
+
+/// `#3589`: domain-separated content digest for an `outline_cap_calls`-transformed module derived
+/// directly from its raw wire digest (`~1.5 ms` BLAKE3 on wire bytes instead of `~140 ms`
+/// re-encoding the decoded `Module` AST). Safe because `outline_cap_calls` is deterministic per
+/// build and [`temen_wasm_cache_version`] invalidates persistent caches across builds.
+fn outlined_wire_digest(wire_digest: [u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 50];
+    buf[..18].copy_from_slice(b"temen-outlined-v1\0");
+    buf[18..].copy_from_slice(&wire_digest);
+    temen_encode::digest256(&buf)
 }
 
 thread_local! {
@@ -5327,7 +5350,11 @@ fn take_staged() -> Staged {
 /// (#2219): how a card's `//// child: NAME.c` program reaches its parent. Public so a native test
 /// stages a card's child as the page does.
 pub fn stage_child_program(name: &str, module: temen_ir::Module) {
-    STAGED.with(|s| s.borrow_mut().children.push((name.to_string(), module)));
+    STAGED.with(|s| {
+        s.borrow_mut()
+            .children
+            .push((name.to_string(), std::sync::Arc::new(module), false, None))
+    });
 }
 
 /// #3515 — stage a compile-once Stage 4 PIC shared library (`.temeno` wire bytes at
@@ -5381,7 +5408,19 @@ pub extern "C" fn temen_onramp_stage_module(
                 // wrappers so a child's hot server/event loop stays emitted on the wasm-JIT tier
                 // (matching root modules).
                 temen_wasm_jit::outline_cap_calls(&mut m);
-                stage_child_program(name, m);
+                let digest = if temen_ir::uses_freeze(&m) {
+                    temen_runtime::module_digest(&m)
+                } else {
+                    outlined_wire_digest(temen_encode::digest256(bytes))
+                };
+                STAGED.with(|s| {
+                    s.borrow_mut().children.push((
+                        name.to_string(),
+                        std::sync::Arc::new(m),
+                        true,
+                        Some(digest),
+                    ));
+                });
                 return 0;
             }
         } else if pic_libs.is_empty() {
@@ -8162,7 +8201,12 @@ pub(crate) fn leaf_emitter(
             let wasm = emitted()
                 .get_or_insert_with(Default::default)
                 .get(key, || {
-                    let _emit_guard = WASM_EMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut gate_key = [0u8; 35];
+                    gate_key[0] = 3;
+                    gate_key[1..33].copy_from_slice(&o.digest);
+                    gate_key[33] = u8::from(shared);
+                    gate_key[34] = (o.entry & 0xff) as u8;
+                    let _emit_guard = acquire_emit_gate(gate_key);
                     emit_leaf(o, shared)
                 })?;
             Some(Emitted {
@@ -8436,9 +8480,13 @@ impl CachedProgram {
     }
 
     fn outlined_digest(&self) -> [u8; 32] {
-        *self
-            .outlined_digest
-            .get_or_init(|| temen_runtime::module_digest(&self.outlined()))
+        *self.outlined_digest.get_or_init(|| {
+            if temen_ir::uses_freeze(&self.module) {
+                temen_runtime::module_digest(&self.outlined())
+            } else {
+                outlined_wire_digest(self.digest)
+            }
+        })
     }
 
     fn outlined_engine(&self) -> Option<temen_runtime::Engine> {
@@ -8554,10 +8602,48 @@ fn coop_emit_for_cached(
     )
 }
 
-/// Serializes cold wasm-JIT emission across concurrent Executor 2 Web Workers: prevents a
-/// thundering herd of sibling vats from compiling the same large module/PIC library concurrently
-/// and keeps transient IR-decode / emit arenas from stacking inside shared `wasm32` linear memory.
-static WASM_EMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Bounded per-key emit gate (`#3589`): serializes cold Rust wasm-JIT emissions (`MAX_CONCURRENT_EMITS = 1`)
+/// so concurrent Executor 2 Workers neither stack transient IR-decode/emit arenas inside shared
+/// `wasm32` linear memory nor thrash `dlmalloc`'s single global lock, while still releasing the
+/// gate before V8's native background `WebAssembly.compile` runs.
+const MAX_CONCURRENT_EMITS: usize = 1;
+
+struct EmitGate {
+    in_flight: std::sync::Mutex<Vec<[u8; 35]>>,
+    cv: std::sync::Condvar,
+}
+
+static EMIT_GATE: EmitGate = EmitGate {
+    in_flight: std::sync::Mutex::new(Vec::new()),
+    cv: std::sync::Condvar::new(),
+};
+
+struct EmitGateGuard([u8; 35]);
+
+impl Drop for EmitGateGuard {
+    fn drop(&mut self) {
+        let mut g = EMIT_GATE
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = g.iter().position(|k| *k == self.0) {
+            g.swap_remove(pos);
+        }
+        EMIT_GATE.cv.notify_all();
+    }
+}
+
+fn acquire_emit_gate(key: [u8; 35]) -> EmitGateGuard {
+    let mut g = EMIT_GATE
+        .in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while g.contains(&key) || g.len() >= MAX_CONCURRENT_EMITS {
+        g = EMIT_GATE.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    g.push(key);
+    EmitGateGuard(key)
+}
 
 fn coop_emit_with_digest(
     digest: [u8; 32],
@@ -8582,7 +8668,12 @@ fn coop_emit_with_digest(
             return e.clone();
         }
     }
-    let _emit_guard = WASM_EMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gate_key = [0u8; 35];
+    gate_key[0] = 4;
+    gate_key[1..33].copy_from_slice(&digest);
+    gate_key[33] = u8::from(shared) | (u8::from(parks) << 1) | (u8::from(freezable) << 2);
+    gate_key[34] = win_log2;
+    let _emit_guard = acquire_emit_gate(gate_key);
     {
         let mut last = LAST_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, e)) = last.as_ref().filter(|(k, _)| *k == key) {
@@ -8753,6 +8844,25 @@ impl ModuleEmitPolicy {
         self
     }
 
+    pub(crate) const fn to_bits(self) -> u8 {
+        (self.shared as u8)
+            | ((self.parks as u8) << 1)
+            | ((self.sync_only_ifaces as u8) << 2)
+            | ((self.freezable as u8) << 3)
+    }
+
+    pub(crate) const fn from_bits(bits: u8) -> Option<Self> {
+        if (bits & !0x0f) != 0 {
+            return None;
+        }
+        Some(Self {
+            shared: (bits & 1) != 0,
+            parks: (bits & 2) != 0,
+            sync_only_ifaces: (bits & 4) != 0,
+            freezable: (bits & 8) != 0,
+        })
+    }
+
     #[cfg(any(test, all(target_arch = "wasm32", target_feature = "atomics")))]
     pub(crate) const fn parallel() -> Self {
         Self::coop(true, true)
@@ -8764,6 +8874,412 @@ struct CachedModuleEmit {
     eligible: std::sync::Arc<[bool]>,
     slot_types: Option<SlotTypes>,
     paged: bool,
+}
+
+const MOD_META_MAGIC: [u8; 4] = *b"TMOD";
+const MOD_META_VERSION: u32 = 1;
+
+impl CachedModuleEmit {
+    fn encode_meta(&self) -> Vec<u8> {
+        let n = self.eligible.len();
+        let mut out = Vec::with_capacity(16 + n.div_ceil(8) + 64);
+        out.extend_from_slice(&MOD_META_MAGIC);
+        out.extend_from_slice(&MOD_META_VERSION.to_le_bytes());
+        out.push(u8::from(self.paged));
+        out.push(u8::from(self.slot_types.is_some()));
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        let mut byte = 0u8;
+        for (i, &b) in self.eligible.iter().enumerate() {
+            if b {
+                byte |= 1 << (i & 7);
+            }
+            if (i & 7) == 7 {
+                out.push(byte);
+                byte = 0;
+            }
+        }
+        if (n & 7) != 0 {
+            out.push(byte);
+        }
+        if let Some(ref st) = self.slot_types {
+            out.extend_from_slice(&(st.len() as u32).to_le_bytes());
+            for (params, results) in st.iter() {
+                out.extend_from_slice(&(params.len() as u32).to_le_bytes());
+                out.extend_from_slice(params);
+                out.extend_from_slice(&(results.len() as u32).to_le_bytes());
+                out.extend_from_slice(results);
+            }
+        }
+        out
+    }
+
+    fn decode_meta(meta: &[u8], wasm: std::sync::Arc<[u8]>) -> Option<Self> {
+        if meta.len() < 14 || meta[..4] != MOD_META_MAGIC {
+            return None;
+        }
+        let ver = u32::from_le_bytes(meta[4..8].try_into().ok()?);
+        if ver != MOD_META_VERSION {
+            return None;
+        }
+        if meta[8] > 1 || meta[9] > 1 {
+            return None;
+        }
+        let paged = meta[8] != 0;
+        let has_st = meta[9] != 0;
+        let n = u32::from_le_bytes(meta[10..14].try_into().ok()?) as usize;
+        let nbytes = n.div_ceil(8);
+        let mut pos = 14usize;
+        if meta.len() < pos.checked_add(nbytes)? {
+            return None;
+        }
+        let mut eligible = Vec::with_capacity(n);
+        for i in 0..n {
+            eligible.push((meta[pos + (i >> 3)] & (1 << (i & 7))) != 0);
+        }
+        pos += nbytes;
+        let slot_types = if has_st {
+            if meta.len() < pos + 4 {
+                return None;
+            }
+            let st_len = u32::from_le_bytes(meta[pos..pos + 4].try_into().ok()?) as usize;
+            pos += 4;
+            if st_len != n {
+                return None;
+            }
+            let mut v = Vec::with_capacity(st_len);
+            for _ in 0..st_len {
+                if meta.len() < pos + 4 {
+                    return None;
+                }
+                let np = u32::from_le_bytes(meta[pos..pos + 4].try_into().ok()?) as usize;
+                pos += 4;
+                if meta.len() < pos.checked_add(np)? {
+                    return None;
+                }
+                let params = meta[pos..pos + np].to_vec();
+                pos += np;
+                if meta.len() < pos + 4 {
+                    return None;
+                }
+                let nr = u32::from_le_bytes(meta[pos..pos + 4].try_into().ok()?) as usize;
+                pos += 4;
+                if meta.len() < pos.checked_add(nr)? {
+                    return None;
+                }
+                let results = meta[pos..pos + nr].to_vec();
+                pos += nr;
+                v.push((params, results));
+            }
+            Some(std::sync::Arc::<[(Vec<u8>, Vec<u8>)]>::from(v))
+        } else {
+            None
+        };
+        if pos != meta.len() {
+            return None;
+        }
+        Some(Self {
+            wasm,
+            eligible: eligible.into(),
+            slot_types,
+            paged,
+        })
+    }
+}
+
+/// Zero-copy handle to emitted wasm bytes queued in [`EMIT_CACHE_OUTBOX`] (`#3589`).
+enum EmitCacheWasm {
+    Slice(std::sync::Arc<[u8]>),
+    Pic(std::sync::Arc<temen_wasm_jit::PicWasmLib>),
+}
+
+impl EmitCacheWasm {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Slice(b) => b,
+            Self::Pic(p) => &p.wasm,
+        }
+    }
+}
+
+/// Persistent emitted-wasm cache entry queued for JS/IndexedDB persistence on cache miss (`#3589`).
+struct EmitCacheOutboxEntry {
+    kind: u8,
+    key: [u8; 35],
+    emit_key: [u8; EMIT_KEY_LEN],
+    meta: Vec<u8>,
+    wasm: EmitCacheWasm,
+}
+
+static EMIT_CACHE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static EMIT_CACHE_OUTBOX: std::sync::Mutex<Vec<EmitCacheOutboxEntry>> =
+    std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    static CACHE_STAGED_KEYS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CACHE_POPPED: std::cell::RefCell<Option<EmitCacheOutboxEntry>> = const { std::cell::RefCell::new(None) };
+}
+
+fn push_emit_cache_miss(
+    kind: u8,
+    key: [u8; 35],
+    emit_key: [u8; EMIT_KEY_LEN],
+    meta: Vec<u8>,
+    wasm: EmitCacheWasm,
+) {
+    if !EMIT_CACHE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut outbox = EMIT_CACHE_OUTBOX.lock().unwrap_or_else(|e| e.into_inner());
+    if !outbox.iter().any(|e| e.key == key) {
+        outbox.push(EmitCacheOutboxEntry {
+            kind,
+            key,
+            emit_key,
+            meta,
+            wasm,
+        });
+    }
+}
+
+/// `#3589`: build-coupled version tag for persistent browser emitted-wasm caches (IndexedDB).
+/// Automatically invalidates cached wasm bytes when wire format, PIC codec, or emit ABI changes.
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_version() -> u32 {
+    0x3589_0001u32
+        ^ (temen_encode::WIRE_VERSION as u32)
+        ^ (temen_wasm_jit::PIC_META_CODEC_VERSION << 8)
+        ^ (MOD_META_VERSION << 16)
+}
+
+/// `#3589`: enable (`on != 0`) or disable recording newly emitted wasm modules/PIC libs into the
+/// outbox for asynchronous IndexedDB persistence. Disabled by default so tests stay hermetic.
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_enable(on: i32) {
+    EMIT_CACHE_ENABLED.store(on != 0, std::sync::atomic::Ordering::Relaxed);
+    if on == 0 {
+        EMIT_CACHE_OUTBOX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// `#3589`: compute the packed 72-byte cache-lookup records
+/// `[kind: u8, digest: [u8; 32], flags: u8, page_log2: u8, emit_key: [u8; 37]]`
+/// for all currently staged child modules and Stage 4 PIC libraries on this thread.
+/// Call after `temen_onramp_stage_pic_lib` / `temen_onramp_stage_module` and before
+/// `temen_par_powerbox_onramp` / `temen_coop_open`.
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_staged_keys_len(shared: i32, parks: i32) -> usize {
+    let shared_b = shared != 0;
+    let parks_b = parks != 0;
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
+    let policy = ModuleEmitPolicy::coop(shared_b, parks_b);
+    let mut buf = Vec::new();
+    let mut seen_pic: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    STAGED.with(|s| {
+        let st = s.borrow();
+        for (_, child, _, cached_digest) in &st.children {
+            if child.memory.is_none() {
+                continue;
+            }
+            let digest = cached_digest.unwrap_or_else(|| temen_runtime::module_digest(child));
+            let mut m_policy = policy;
+            if temen_ir::uses_freeze(child) {
+                m_policy = m_policy.with_freezable(true);
+            }
+            let ek = EmitKey {
+                digest,
+                entry: 0,
+                leaf: false,
+                parks: m_policy.parks,
+                paged: true,
+                shared: m_policy.shared,
+            }
+            .bytes();
+            buf.push(1u8);
+            buf.extend_from_slice(&digest);
+            buf.push(m_policy.to_bits());
+            buf.push(page_log2);
+            buf.extend_from_slice(&ek);
+        }
+        let mut push_pic_code = |code: &temen_runtime::BytecodeCode| {
+            let Some(pm) = code.pic_meta.as_ref() else {
+                return;
+            };
+            if !seen_pic.insert(pm.unit_digest) {
+                return;
+            }
+            let ek = EmitKey {
+                digest: pm.unit_digest,
+                entry: u32::from(page_log2),
+                leaf: false,
+                parks: false,
+                paged: true,
+                shared: shared_b,
+            }
+            .bytes();
+            buf.push(2u8);
+            buf.extend_from_slice(&pm.unit_digest);
+            buf.push(u8::from(shared_b));
+            buf.push(page_log2);
+            buf.extend_from_slice(&ek);
+        };
+        for (_, lp) in &st.linked_children {
+            if let Some(libs) = lp.bytecode_libs() {
+                for code in libs {
+                    push_pic_code(code);
+                }
+            }
+        }
+    });
+    let len = buf.len();
+    CACHE_STAGED_KEYS.with(|slot| *slot.borrow_mut() = buf);
+    len
+}
+
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_staged_keys_ptr() -> *const u8 {
+    CACHE_STAGED_KEYS.with(|slot| slot.borrow().as_ptr())
+}
+
+/// `#3589`: seed [`MODULE_WASM_CACHE`] with a previously persisted emitted module (`1` = seeded,
+/// `0` = rejected).
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_seed_module(
+    digest_ptr: *const u8,
+    policy_bits: u32,
+    page_log2: u32,
+    wasm_ptr: *const u8,
+    wasm_len: usize,
+    meta_ptr: *const u8,
+    meta_len: usize,
+) -> i32 {
+    if digest_ptr.is_null() || wasm_ptr.is_null() || meta_ptr.is_null() || wasm_len == 0 {
+        return 0;
+    }
+    let Some(policy) = ModuleEmitPolicy::from_bits(policy_bits as u8) else {
+        return 0;
+    };
+    let digest_slice = link_slice(digest_ptr, 32);
+    let Ok(digest): Result<[u8; 32], _> = digest_slice.try_into() else {
+        return 0;
+    };
+    let wasm: std::sync::Arc<[u8]> = std::sync::Arc::from(link_slice(wasm_ptr, wasm_len));
+    let meta = link_slice(meta_ptr, meta_len);
+    let Some(entry) = CachedModuleEmit::decode_meta(meta, wasm) else {
+        return 0;
+    };
+    let cache_key = (digest, policy, page_log2 as u8);
+    let mut guard = MODULE_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(Default::default)
+        .insert(cache_key, std::sync::Arc::new(entry));
+    1
+}
+
+/// `#3589`: seed [`PIC_WASM_CACHE`] with a previously persisted Stage 4 PIC library (`1` = seeded,
+/// `0` = rejected).
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_seed_pic(
+    digest_ptr: *const u8,
+    shared: i32,
+    page_log2: u32,
+    wasm_ptr: *const u8,
+    wasm_len: usize,
+    meta_ptr: *const u8,
+    meta_len: usize,
+) -> i32 {
+    if digest_ptr.is_null() || wasm_ptr.is_null() || meta_ptr.is_null() || wasm_len == 0 {
+        return 0;
+    }
+    let digest_slice = link_slice(digest_ptr, 32);
+    let Ok(digest): Result<[u8; 32], _> = digest_slice.try_into() else {
+        return 0;
+    };
+    let wasm = link_slice(wasm_ptr, wasm_len).to_vec();
+    let meta = link_slice(meta_ptr, meta_len);
+    let Some(lib) = temen_wasm_jit::PicWasmLib::decode_meta(meta, wasm) else {
+        return 0;
+    };
+    let key = (digest, shared != 0, page_log2 as u8);
+    let mut guard = PIC_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(Default::default)
+        .insert(key, std::sync::Arc::new(lib));
+    1
+}
+
+/// `#3589`: pop the next newly emitted cache entry from the outbox into this thread's scratch slot.
+/// Uses `try_lock` so the browser main thread never blocks on `Atomics.wait` while Workers run.
+/// Returns `1` (module), `2` (PIC library), or `0` (empty or momentarily contended).
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_take_next() -> i32 {
+    let next = match EMIT_CACHE_OUTBOX.try_lock() {
+        Ok(mut outbox) if !outbox.is_empty() => Some(outbox.remove(0)),
+        _ => None,
+    };
+    let kind = next.as_ref().map_or(0, |e| i32::from(e.kind));
+    CACHE_POPPED.with(|slot| *slot.borrow_mut() = next);
+    kind
+}
+
+/// `#3589`: drop this thread's popped outbox entry after JS finishes copying it.
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_clear_entry() {
+    CACHE_POPPED.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_entry_key_ptr() -> *const u8 {
+    CACHE_POPPED.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map_or(core::ptr::null(), |e| e.key.as_ptr())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_entry_key_len() -> usize {
+    CACHE_POPPED.with(|s| s.borrow().as_ref().map_or(0, |e| e.key.len()))
+}
+
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_entry_emit_key_ptr() -> *const u8 {
+    CACHE_POPPED.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map_or(core::ptr::null(), |e| e.emit_key.as_ptr())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_entry_meta_ptr() -> *const u8 {
+    CACHE_POPPED.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map_or(core::ptr::null(), |e| e.meta.as_ptr())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_entry_meta_len() -> usize {
+    CACHE_POPPED.with(|s| s.borrow().as_ref().map_or(0, |e| e.meta.len()))
+}
+
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_entry_wasm_ptr() -> *const u8 {
+    CACHE_POPPED.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map_or(core::ptr::null(), |e| e.wasm.as_slice().as_ptr())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn temen_wasm_cache_entry_wasm_len() -> usize {
+    CACHE_POPPED.with(|s| s.borrow().as_ref().map_or(0, |e| e.wasm.as_slice().len()))
 }
 
 type ModuleWasmCacheMap =
@@ -8820,7 +9336,12 @@ fn emit_module_cached(
             return Some(std::sync::Arc::clone(hit));
         }
     }
-    let _emit_guard = WASM_EMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gate_key = [0u8; 35];
+    gate_key[0] = 1;
+    gate_key[1..33].copy_from_slice(&digest);
+    gate_key[33] = policy.to_bits();
+    gate_key[34] = page_log2;
+    let _emit_guard = acquire_emit_gate(gate_key);
     {
         let guard = MODULE_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.as_ref().and_then(|c| c.get(&cache_key)) {
@@ -8878,6 +9399,24 @@ fn emit_module_cached(
         slot_types,
         paged,
     });
+    if EMIT_CACHE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        let ek = EmitKey {
+            digest,
+            entry: 0,
+            leaf: false,
+            parks: policy.parks,
+            paged,
+            shared: policy.shared,
+        }
+        .bytes();
+        push_emit_cache_miss(
+            1,
+            gate_key,
+            ek,
+            entry.encode_meta(),
+            EmitCacheWasm::Slice(std::sync::Arc::clone(&entry.wasm)),
+        );
+    }
     let mut guard = MODULE_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get_or_insert_with(Default::default)
@@ -8903,7 +9442,12 @@ fn compile_pic_lib_wasm_cached(
             return Some((pm.unit_digest, std::sync::Arc::clone(hit)));
         }
     }
-    let _emit_guard = WASM_EMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gate_key = [0u8; 35];
+    gate_key[0] = 2;
+    gate_key[1..33].copy_from_slice(&pm.unit_digest);
+    gate_key[33] = u8::from(shared);
+    gate_key[34] = page_log2;
+    let _emit_guard = acquire_emit_gate(gate_key);
     {
         let guard = PIC_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.as_ref().and_then(|m| m.get(&key)) {
@@ -8920,6 +9464,24 @@ fn compile_pic_lib_wasm_cached(
         )
         .ok()?,
     );
+    if EMIT_CACHE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        let ek = EmitKey {
+            digest: pm.unit_digest,
+            entry: u32::from(page_log2),
+            leaf: false,
+            parks: false,
+            paged: true,
+            shared,
+        }
+        .bytes();
+        push_emit_cache_miss(
+            2,
+            gate_key,
+            ek,
+            compiled.encode_meta(),
+            EmitCacheWasm::Pic(std::sync::Arc::clone(&compiled)),
+        );
+    }
     let mut guard = PIC_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get_or_insert_with(Default::default)
@@ -9253,7 +9815,7 @@ pub extern "C" fn temen_coop_open(
                 || staged
                     .children
                     .iter()
-                    .any(|(_, m)| temen_ir::uses_freeze(m))
+                    .any(|(_, m, _, _)| temen_ir::uses_freeze(m))
                 || staged.linked_children.iter().any(|(_, l)| {
                     l.merged_imports()
                         .iter()
@@ -9363,7 +9925,7 @@ pub extern "C" fn temen_coop_open(
         || staged
             .children
             .iter()
-            .any(|(_, m)| temen_ir::uses_freeze(m))
+            .any(|(_, m, _, _)| temen_ir::uses_freeze(m))
         || staged.linked_children.iter().any(|(_, l)| {
             l.merged_imports()
                 .iter()
@@ -10362,6 +10924,154 @@ block 0 (vf: i32, vx: i64) {
             s.event_paged(),
             "JitInvoke on paged root after unpaged module 1 TierUp must be paged"
         );
+    }
+
+    /// `#3589`: `ModuleEmitPolicy` bitfield and `CachedModuleEmit` metadata codec round-trip
+    /// losslessly and fail closed on unknown bits, bad magic/version, truncation, or trailing bytes.
+    #[test]
+    fn emit_cache_module_meta_codec_round_trips_and_fails_closed() {
+        for bits in 0u8..16 {
+            let p = ModuleEmitPolicy::from_bits(bits).expect("valid policy bits");
+            assert_eq!(p.to_bits(), bits);
+        }
+        assert!(ModuleEmitPolicy::from_bits(16).is_none());
+        assert!(ModuleEmitPolicy::from_bits(0xff).is_none());
+
+        let orig = CachedModuleEmit {
+            wasm: std::sync::Arc::from(&b"\0asm\x01\0\0\0"[..]),
+            eligible: std::sync::Arc::from(
+                &[true, false, true, true, false, false, true, false, true][..],
+            ),
+            slot_types: Some(std::sync::Arc::from(vec![
+                (vec![0, 1], vec![1]),
+                (vec![], vec![]),
+                (vec![2, 3], vec![0]),
+                (vec![1], vec![2]),
+                (vec![], vec![]),
+                (vec![], vec![]),
+                (vec![0], vec![0]),
+                (vec![], vec![]),
+                (vec![1, 1], vec![3]),
+            ])),
+            paged: true,
+        };
+        let encoded = orig.encode_meta();
+        let decoded = CachedModuleEmit::decode_meta(&encoded, std::sync::Arc::clone(&orig.wasm))
+            .expect("decode");
+        assert_eq!(decoded.paged, orig.paged);
+        assert_eq!(&*decoded.eligible, &*orig.eligible);
+        assert_eq!(decoded.slot_types.as_deref(), orig.slot_types.as_deref());
+
+        // Without slot_types.
+        let no_st = CachedModuleEmit {
+            wasm: std::sync::Arc::from(&b"\0asm"[..]),
+            eligible: std::sync::Arc::from(&[false, true][..]),
+            slot_types: None,
+            paged: false,
+        };
+        let enc_no_st = no_st.encode_meta();
+        let dec_no_st =
+            CachedModuleEmit::decode_meta(&enc_no_st, std::sync::Arc::clone(&no_st.wasm))
+                .expect("decode");
+        assert!(!dec_no_st.paged);
+        assert!(dec_no_st.slot_types.is_none());
+        assert_eq!(&*dec_no_st.eligible, &[false, true]);
+
+        // Fail-closed negatives: bad magic, bad version, non-boolean flag, truncated, trailing byte.
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(CachedModuleEmit::decode_meta(&bad_magic, std::sync::Arc::from(&[][..])).is_none());
+        let mut bad_ver = encoded.clone();
+        bad_ver[4] ^= 1;
+        assert!(CachedModuleEmit::decode_meta(&bad_ver, std::sync::Arc::from(&[][..])).is_none());
+        let mut bad_flag = encoded.clone();
+        bad_flag[8] = 2;
+        assert!(CachedModuleEmit::decode_meta(&bad_flag, std::sync::Arc::from(&[][..])).is_none());
+        assert!(CachedModuleEmit::decode_meta(
+            &encoded[..encoded.len() - 1],
+            std::sync::Arc::from(&[][..])
+        )
+        .is_none());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(CachedModuleEmit::decode_meta(&trailing, std::sync::Arc::from(&[][..])).is_none());
+    }
+
+    /// `#3589`: `outlined_wire_digest` is deterministic and domain-separated from the raw wire digest.
+    #[test]
+    fn outlined_wire_digest_is_deterministic_and_domain_separated() {
+        let raw = temen_encode::digest256(b"example-module-wire");
+        let d1 = outlined_wire_digest(raw);
+        let d2 = outlined_wire_digest(raw);
+        assert_eq!(d1, d2);
+        assert_ne!(d1, raw);
+        assert_ne!(d1, outlined_wire_digest(temen_encode::digest256(b"other")));
+    }
+
+    /// `#3589`: `temen_wasm_cache_seed_module` populates `MODULE_WASM_CACHE` and rejects malformed
+    /// metadata; `temen_wasm_cache_version` is non-zero and deterministic.
+    #[test]
+    fn wasm_cache_seed_module_ffi_validates_and_populates() {
+        let v1 = temen_wasm_cache_version();
+        assert_ne!(v1, 0);
+        assert_eq!(v1, temen_wasm_cache_version());
+
+        let digest = temen_encode::digest256(b"seed-module-test-3589");
+        let wasm = b"\0asm\x01\0\0\0";
+        let policy = ModuleEmitPolicy::parallel();
+        let entry = CachedModuleEmit {
+            wasm: std::sync::Arc::from(&wasm[..]),
+            eligible: std::sync::Arc::from(&[true][..]),
+            slot_types: None,
+            paged: true,
+        };
+        let meta = entry.encode_meta();
+        let ok = temen_wasm_cache_seed_module(
+            digest.as_ptr(),
+            u32::from(policy.to_bits()),
+            12,
+            wasm.as_ptr(),
+            wasm.len(),
+            meta.as_ptr(),
+            meta.len(),
+        );
+        assert_eq!(ok, 1);
+
+        // Corrupt metadata and invalid policy bits fail closed (return 0).
+        let bad_ok = temen_wasm_cache_seed_module(
+            digest.as_ptr(),
+            u32::from(policy.to_bits()),
+            12,
+            wasm.as_ptr(),
+            wasm.len(),
+            b"BAD!".as_ptr(),
+            4,
+        );
+        assert_eq!(bad_ok, 0);
+        let bad_pol = temen_wasm_cache_seed_module(
+            digest.as_ptr(),
+            0xff,
+            12,
+            wasm.as_ptr(),
+            wasm.len(),
+            meta.as_ptr(),
+            meta.len(),
+        );
+        assert_eq!(bad_pol, 0);
+
+        // Verify cache hit stored in MODULE_WASM_CACHE.
+        let hit = {
+            let guard = MODULE_WASM_CACHE.lock().unwrap();
+            guard
+                .as_ref()
+                .and_then(|m| m.get(&(digest, policy, 12)))
+                .cloned()
+        };
+        assert!(
+            hit.is_some(),
+            "seeded module must be present in MODULE_WASM_CACHE"
+        );
+        assert_eq!(&*hit.unwrap().wasm, &wasm[..]);
     }
 }
 

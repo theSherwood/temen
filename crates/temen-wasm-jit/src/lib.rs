@@ -150,7 +150,7 @@ pub use pic::{
     compile_library_wasm, compute_linked_pic_eligibility, pic_got_word_count, LinkedPicEligibility,
     PicGotCallTarget, PicLibSummary, PicWasmLib, PIC_GOT_DATA_BASE_OFF, PIC_GOT_DATA_TOP_OFF,
     PIC_GOT_HEADER_BYTES, PIC_GOT_HEADER_WORDS, PIC_GOT_REF_FUNC_BASE_OFF, PIC_GOT_TABLE_MASK_OFF,
-    PIC_GOT_TLS_BASE_OFF, PIC_IMPORT_BOUNCE_BASE,
+    PIC_GOT_TLS_BASE_OFF, PIC_IMPORT_BOUNCE_BASE, PIC_META_CODEC_VERSION,
 };
 
 mod freeze;

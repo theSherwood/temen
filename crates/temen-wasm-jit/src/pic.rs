@@ -651,6 +651,303 @@ fn pic_cap_or_dyn_import_may_park(f: &temen_ir::Func) -> bool {
     })
 }
 
+/// Magic header + version for [`PicWasmLib::encode_meta`] / [`PicWasmLib::decode_meta`] (`#3589`).
+const PIC_META_MAGIC: [u8; 4] = *b"TPIC";
+pub const PIC_META_CODEC_VERSION: u32 = 1;
+
+fn val_type_to_u8(t: ValType) -> u8 {
+    match t {
+        ValType::I32 => 0,
+        ValType::I64 => 1,
+        ValType::F32 => 2,
+        ValType::F64 => 3,
+        ValType::V128 => 4,
+        ValType::Ref => 5,
+        ValType::Cap => 6,
+    }
+}
+
+fn u8_to_val_type(b: u8) -> Option<ValType> {
+    match b {
+        0 => Some(ValType::I32),
+        1 => Some(ValType::I64),
+        2 => Some(ValType::F32),
+        3 => Some(ValType::F64),
+        4 => Some(ValType::V128),
+        5 => Some(ValType::Ref),
+        6 => Some(ValType::Cap),
+        _ => None,
+    }
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn put_bits(out: &mut Vec<u8>, bits: &[bool]) {
+    put_u32(out, bits.len() as u32);
+    let mut byte = 0u8;
+    for (i, &b) in bits.iter().enumerate() {
+        if b {
+            byte |= 1 << (i & 7);
+        }
+        if (i & 7) == 7 {
+            out.push(byte);
+            byte = 0;
+        }
+    }
+    if (bits.len() & 7) != 0 {
+        out.push(byte);
+    }
+}
+
+fn put_func_type(out: &mut Vec<u8>, ft: &FuncType) {
+    put_u32(out, ft.params.len() as u32);
+    for &p in &ft.params {
+        out.push(val_type_to_u8(p));
+    }
+    put_u32(out, ft.results.len() as u32);
+    for &r in &ft.results {
+        out.push(val_type_to_u8(r));
+    }
+}
+
+fn get_u8(cur: &mut &[u8]) -> Option<u8> {
+    let (&b, rest) = cur.split_first()?;
+    *cur = rest;
+    Some(b)
+}
+
+fn get_u32(cur: &mut &[u8]) -> Option<u32> {
+    if cur.len() < 4 {
+        return None;
+    }
+    let (head, rest) = cur.split_at(4);
+    *cur = rest;
+    Some(u32::from_le_bytes(head.try_into().ok()?))
+}
+
+fn get_str(cur: &mut &[u8]) -> Option<String> {
+    let len = get_u32(cur)? as usize;
+    if cur.len() < len {
+        return None;
+    }
+    let (head, rest) = cur.split_at(len);
+    *cur = rest;
+    core::str::from_utf8(head).ok().map(String::from)
+}
+
+fn get_bits(cur: &mut &[u8]) -> Option<Vec<bool>> {
+    let len = get_u32(cur)? as usize;
+    let nbytes = len.div_ceil(8);
+    if cur.len() < nbytes {
+        return None;
+    }
+    let (head, rest) = cur.split_at(nbytes);
+    *cur = rest;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push((head[i >> 3] & (1 << (i & 7))) != 0);
+    }
+    Some(out)
+}
+
+fn get_func_type(cur: &mut &[u8]) -> Option<FuncType> {
+    let np = get_u32(cur)? as usize;
+    if cur.len() < np {
+        return None;
+    }
+    let mut params = Vec::with_capacity(np);
+    for _ in 0..np {
+        params.push(u8_to_val_type(get_u8(cur)?)?);
+    }
+    let nr = get_u32(cur)? as usize;
+    if cur.len() < nr {
+        return None;
+    }
+    let mut results = Vec::with_capacity(nr);
+    for _ in 0..nr {
+        results.push(u8_to_val_type(get_u8(cur)?)?);
+    }
+    Some(FuncType { params, results })
+}
+
+impl PicWasmLib {
+    /// Serialize `emitted`, `layout`, and `summary` (everything except `wasm`) into a compact
+    /// deterministic binary blob for out-of-process persistent caching (`#3589`).
+    pub fn encode_meta(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4096);
+        out.extend_from_slice(&PIC_META_MAGIC);
+        put_u32(&mut out, PIC_META_CODEC_VERSION);
+        put_bits(&mut out, &self.emitted);
+        put_u32(&mut out, self.layout.data_syms.len() as u32);
+        for (name, tls) in &self.layout.data_syms {
+            put_str(&mut out, name);
+            out.push(u8::from(*tls));
+        }
+        put_u32(&mut out, self.layout.ref_syms.len() as u32);
+        for name in &self.layout.ref_syms {
+            put_str(&mut out, name);
+        }
+        put_u32(&mut out, self.layout.call_syms.len() as u32);
+        for &imp in &self.layout.call_syms {
+            put_u32(&mut out, imp);
+        }
+        put_u32(&mut out, self.layout.num_imports);
+        out.push(u8::from(self.layout.uses_data_top));
+
+        put_bits(&mut out, &self.summary.local_bad);
+        put_bits(&mut out, &self.summary.may_park);
+        put_bits(&mut out, &self.summary.resumes_fiber);
+        put_bits(&mut out, &self.summary.bounceable_leaf);
+        put_bits(&mut out, &self.summary.tierup_sig_ok);
+
+        put_u32(&mut out, self.summary.indirect_sigs.len() as u32);
+        for sigs in &self.summary.indirect_sigs {
+            put_u32(&mut out, sigs.len() as u32);
+            for ft in sigs {
+                put_func_type(&mut out, ft);
+            }
+        }
+        put_u32(&mut out, self.summary.direct_callees.len() as u32);
+        for callees in &self.summary.direct_callees {
+            put_u32(&mut out, callees.len() as u32);
+            for &c in callees {
+                put_u32(&mut out, c);
+            }
+        }
+        put_u32(&mut out, self.summary.sym_callees.len() as u32);
+        for callees in &self.summary.sym_callees {
+            put_u32(&mut out, callees.len() as u32);
+            for &c in callees {
+                put_u32(&mut out, c);
+            }
+        }
+        put_u32(&mut out, self.summary.func_sigs.len() as u32);
+        for ft in &self.summary.func_sigs {
+            put_func_type(&mut out, ft);
+        }
+        out
+    }
+
+    /// Reconstruct a [`PicWasmLib`] from a [`Self::encode_meta`] blob + cached `wasm` bytes.
+    /// Fails closed (`None`) on magic/version mismatch, truncation, or trailing garbage.
+    pub fn decode_meta(meta: &[u8], wasm: Vec<u8>) -> Option<Self> {
+        if meta.len() < 8 || meta[..4] != PIC_META_MAGIC {
+            return None;
+        }
+        let mut cur = &meta[4..];
+        if get_u32(&mut cur)? != PIC_META_CODEC_VERSION {
+            return None;
+        }
+        let emitted = get_bits(&mut cur)?;
+        let n_data = get_u32(&mut cur)? as usize;
+        let mut data_syms = Vec::with_capacity(n_data.min(4096));
+        for _ in 0..n_data {
+            let name = get_str(&mut cur)?;
+            let tls = get_u8(&mut cur)? != 0;
+            data_syms.push((name, tls));
+        }
+        let n_ref = get_u32(&mut cur)? as usize;
+        let mut ref_syms = Vec::with_capacity(n_ref.min(4096));
+        for _ in 0..n_ref {
+            ref_syms.push(get_str(&mut cur)?);
+        }
+        let n_call = get_u32(&mut cur)? as usize;
+        let mut call_syms = Vec::with_capacity(n_call.min(4096));
+        for _ in 0..n_call {
+            call_syms.push(get_u32(&mut cur)?);
+        }
+        let num_imports = get_u32(&mut cur)?;
+        let uses_data_top = get_u8(&mut cur)? != 0;
+
+        let local_bad = get_bits(&mut cur)?;
+        let may_park = get_bits(&mut cur)?;
+        let resumes_fiber = get_bits(&mut cur)?;
+        let bounceable_leaf = get_bits(&mut cur)?;
+        let tierup_sig_ok = get_bits(&mut cur)?;
+
+        let n_ind = get_u32(&mut cur)? as usize;
+        let mut indirect_sigs = Vec::with_capacity(n_ind.min(4096));
+        for _ in 0..n_ind {
+            let m = get_u32(&mut cur)? as usize;
+            let mut v = Vec::with_capacity(m.min(64));
+            for _ in 0..m {
+                v.push(get_func_type(&mut cur)?);
+            }
+            indirect_sigs.push(v);
+        }
+        let n_dir = get_u32(&mut cur)? as usize;
+        let mut direct_callees = Vec::with_capacity(n_dir.min(4096));
+        for _ in 0..n_dir {
+            let m = get_u32(&mut cur)? as usize;
+            let mut v = Vec::with_capacity(m.min(64));
+            for _ in 0..m {
+                v.push(get_u32(&mut cur)?);
+            }
+            direct_callees.push(v);
+        }
+        let n_sym = get_u32(&mut cur)? as usize;
+        let mut sym_callees = Vec::with_capacity(n_sym.min(4096));
+        for _ in 0..n_sym {
+            let m = get_u32(&mut cur)? as usize;
+            let mut v = Vec::with_capacity(m.min(64));
+            for _ in 0..m {
+                v.push(get_u32(&mut cur)?);
+            }
+            sym_callees.push(v);
+        }
+        let n_sigs = get_u32(&mut cur)? as usize;
+        let mut func_sigs = Vec::with_capacity(n_sigs.min(4096));
+        for _ in 0..n_sigs {
+            func_sigs.push(get_func_type(&mut cur)?);
+        }
+        if !cur.is_empty() {
+            return None;
+        }
+        let n = emitted.len();
+        if local_bad.len() != n
+            || may_park.len() != n
+            || resumes_fiber.len() != n
+            || bounceable_leaf.len() != n
+            || tierup_sig_ok.len() != n
+            || indirect_sigs.len() != n
+            || direct_callees.len() != n
+            || sym_callees.len() != n
+            || func_sigs.len() != n
+        {
+            return None;
+        }
+        Some(Self {
+            wasm,
+            emitted,
+            layout: PicLayout {
+                data_syms,
+                ref_syms,
+                call_syms,
+                num_imports,
+                uses_data_top,
+            },
+            summary: PicLibSummary {
+                local_bad,
+                may_park,
+                resumes_fiber,
+                indirect_sigs,
+                direct_callees,
+                sym_callees,
+                func_sigs,
+                bounceable_leaf,
+                tierup_sig_ok,
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,5 +1365,54 @@ block 0 (vx: i32) {
             compute_linked_pic_eligibility(&[(&lib, 0, &[])], &import_sigs, 4, false, true);
         assert_eq!(elig_park.eligible, vec![true, false, false, true]);
         assert_eq!(elig_park.func_bounce_slots, vec![1, 2]);
+    }
+
+    #[test]
+    fn pic_meta_codec_round_trips_and_rejects_corrupt_input() {
+        let src = r#"
+memory 18
+type 0 func (i32) -> (i32)
+import 0 func "sync_host" 0
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  va = call 1 (vx)
+  return va
+}
+}
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  vr = call.import 0 (vx)
+  return vr
+}
+}
+"#;
+        let lib =
+            compile_library_wasm(&parse_and_verify(src), false, 12, &["posix_fork"]).expect("pic");
+        let meta = lib.encode_meta();
+        let restored = PicWasmLib::decode_meta(&meta, lib.wasm.clone()).expect("decode_meta");
+        assert_eq!(restored.wasm, lib.wasm);
+        assert_eq!(restored.emitted, lib.emitted);
+        assert_eq!(restored.layout.data_syms, lib.layout.data_syms);
+        assert_eq!(restored.layout.ref_syms, lib.layout.ref_syms);
+        assert_eq!(restored.layout.call_syms, lib.layout.call_syms);
+        assert_eq!(restored.layout.num_imports, lib.layout.num_imports);
+        assert_eq!(restored.layout.uses_data_top, lib.layout.uses_data_top);
+        assert_eq!(restored.summary.local_bad, lib.summary.local_bad);
+        assert_eq!(restored.summary.may_park, lib.summary.may_park);
+        assert_eq!(restored.summary.resumes_fiber, lib.summary.resumes_fiber);
+        assert_eq!(restored.summary.indirect_sigs, lib.summary.indirect_sigs);
+        assert_eq!(restored.summary.direct_callees, lib.summary.direct_callees);
+        assert_eq!(restored.summary.sym_callees, lib.summary.sym_callees);
+        assert_eq!(restored.summary.func_sigs, lib.summary.func_sigs);
+        assert_eq!(
+            restored.summary.bounceable_leaf,
+            lib.summary.bounceable_leaf
+        );
+        assert_eq!(restored.summary.tierup_sig_ok, lib.summary.tierup_sig_ok);
+        // Truncated or bad-magic input fails closed.
+        assert!(PicWasmLib::decode_meta(&meta[..meta.len() - 1], Vec::new()).is_none());
+        let mut bad = meta.clone();
+        bad[0] ^= 0xff;
+        assert!(PicWasmLib::decode_meta(&bad, Vec::new()).is_none());
     }
 }

@@ -611,6 +611,8 @@ pub extern "C" fn temen_par_powerbox_onramp(
     if uses_pic {
         rt.cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    populate_x2_preemit_queue(&staged, linked.as_deref());
     rt.pb.set_stdin_blocking(fed_later != 0);
     let env = run_env();
     if !env.is_empty() {
@@ -1226,6 +1228,132 @@ fn x2_emit_len(programs: &std::sync::Mutex<Option<Programs>>, module: u32) -> us
 #[no_mangle]
 pub extern "C" fn temen_x2_program_len(module: u32) -> usize {
     x2_emit_len(&X2_PROGRAMS, module)
+}
+
+/// `#3589`: content-addressed 37-byte `EmitKey` for monolithic child program `module`
+/// ([`X2_PROGRAMS`]), written to this Worker's [`temen_x2_program_key_ptr`] so `worker.js` can
+/// check the engine-wide shared `WebAssembly.Module` cache before slicing bytes out of linear
+/// memory or invoking synchronous `new WebAssembly.Module`. Returns `37` or `0`.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_program_key(module: u32) -> usize {
+    let programs = X2_PROGRAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let key = programs.and_then(|p| {
+        let p = p.lock().unwrap_or_else(|e| e.into_inner());
+        p.get(&module)
+            .and_then(|e| e.as_ref())
+            .map(|e| e.key.bytes())
+    });
+    X2_KEY.with(|slot| *slot.borrow_mut() = key.unwrap_or([0; EMIT_KEY_LEN]));
+    key.map_or(0, |_| EMIT_KEY_LEN)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+static X2_PREEMIT_QUEUE: std::sync::Mutex<Vec<std::sync::Arc<temen_runtime::BytecodeCode>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Populate [`X2_PREEMIT_QUEUE`] with uncached Stage 4 PIC libraries from `staged.linked_children`
+/// (plus `root_linked` if any), sorted largest-first so a background pool Worker can emit them in
+/// parallel with root/sibling startup (`#3589`).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn populate_x2_preemit_queue(staged: &Staged, root_linked: Option<&temen_runtime::LinkedProgram>) {
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
+    let mut seen: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    let mut jobs: Vec<std::sync::Arc<temen_runtime::BytecodeCode>> = Vec::new();
+    let cached = PIC_WASM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut push_lp = |lp: &temen_runtime::LinkedProgram| {
+        let Some(libs) = lp.bytecode_libs() else {
+            return;
+        };
+        for code in libs {
+            let Some(pm) = code.pic_meta.as_ref() else {
+                continue;
+            };
+            if !seen.insert(pm.unit_digest) {
+                continue;
+            }
+            let key = (pm.unit_digest, true, page_log2);
+            if cached.as_ref().is_some_and(|m| m.contains_key(&key)) {
+                continue;
+            }
+            jobs.push(std::sync::Arc::clone(code));
+        }
+    };
+    if let Some(rl) = root_linked {
+        push_lp(rl);
+    }
+    for (_, lp) in &staged.linked_children {
+        push_lp(lp);
+    }
+    drop(cached);
+    // Largest libraries last so `Vec::pop()` pops largest-first (keeping peak transient decode
+    // slabs early before smaller emitted wasm blobs accumulate in linear memory).
+    jobs.sort_by_key(|c| c.pic_meta.as_ref().map_or(0, |pm| pm.raw_unit_ir.len()));
+    let mut q = X2_PREEMIT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    *q = jobs;
+}
+
+/// `#3589`: number of uncached Stage 4 PIC libraries queued for background pre-emit.
+/// Uses `try_lock` so the main thread never blocks.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_preemit_count() -> u32 {
+    X2_PREEMIT_QUEUE.try_lock().map_or(0, |q| q.len() as u32)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+thread_local! {
+    static X2_PREEMIT_LIB: std::cell::RefCell<Option<std::sync::Arc<temen_wasm_jit::PicWasmLib>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `#3589`: pop and emit one queued Stage 4 PIC library on a background Executor 2 Worker.
+/// On success (`> 0`), returns the emitted wasm byte length, stores the 32-byte `EmitKey` in
+/// [`temen_x2_program_key_ptr`], and pins the zero-copy `Arc<PicWasmLib>` for
+/// [`temen_x2_preemit_wasm_ptr`]. Returns `0` (and releases the pin) when the queue is empty.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_preemit_next() -> usize {
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
+    loop {
+        let job = {
+            let mut q = X2_PREEMIT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q.pop()
+        };
+        let Some(code) = job else {
+            X2_PREEMIT_LIB.with(|s| *s.borrow_mut() = None);
+            return 0;
+        };
+        if let Some((digest, lib)) = compile_pic_lib_wasm_cached(&code, true, page_log2) {
+            let key = EmitKey {
+                digest,
+                entry: u32::from(page_log2),
+                leaf: false,
+                parks: false,
+                paged: true,
+                shared: true,
+            }
+            .bytes();
+            let len = lib.wasm.len();
+            X2_KEY.with(|slot| *slot.borrow_mut() = key);
+            X2_PREEMIT_LIB.with(|s| *s.borrow_mut() = Some(lib));
+            return len;
+        }
+    }
+}
+
+/// `#3589`: pointer to the zero-copy emitted wasm bytes pinned by [`temen_x2_preemit_next`].
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_preemit_wasm_ptr() -> *const u8 {
+    X2_PREEMIT_LIB.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map_or(core::ptr::null(), |lib| lib.wasm.as_ptr())
+    })
 }
 
 /// #1414 5c: program `module`'s leaf image ([`X2_LEAVES`]), for the Worker to copy
