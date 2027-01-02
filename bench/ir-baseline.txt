@@ -2,12 +2,12 @@
 # `scripts/ci/ir-guard.sh`, which says how they are counted. Re-record with `--update`.
 rustc: rustc 1.97.0 (2d8144b78 2026-07-07)
 # kernel engine gate|report instructions
-alu bytecode gate 188.2
-call bytecode gate 381.4
-call_indirect bytecode gate 423.4
-mem bytecode gate 357.2
-hostcall bytecode gate 799.1
-tls bytecode gate 249.2
-alu tree-walker gate 290.0
-fiber_switch bytecode report 1531.2
-fiber_wait bytecode report 4540.3
+alu bytecode gate 184.2
+call bytecode gate 380.5
+call_indirect bytecode gate 420.5
+mem bytecode gate 349.2
+hostcall bytecode gate 812.7
+tls bytecode gate 245.2
+alu tree-walker gate 284.0
+fiber_switch bytecode report 1452.4
+fiber_wait bytecode report 4550.2
